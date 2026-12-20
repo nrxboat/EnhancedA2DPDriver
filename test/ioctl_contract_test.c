@@ -138,11 +138,11 @@ static int get_status(HANDLE h)
            st.EncoderCodec, st.BitrateKbps, st.LdacEqmidInUse,
            st.LhdcQualityInUse);
     printf("        stream=%u/%u/%u frames=%u sent=%u failed=%u fps=%u lagMs=%u resyncs=%u "
-           "sendMaxUs=%u sendAvgUs=%u wakes=%u cfgStatus=0x%08X\n",
+           "sendMaxUs=%u sendAvgUs=%u wakes=%u sinkDelay0.1ms=%u cfgStatus=0x%08X\n",
            st.StreamRate, st.StreamChannels, st.StreamBits,
            st.Frames, st.PacketsSent, st.PacketsFailed, st.FramesPerSec,
            st.MaxLagMs, st.Resyncs, st.SendMaxUs, st.SendAvgUs, st.WakesPerSec,
-           st.ConfigStatus);
+           st.SinkDelayTenthMs, st.ConfigStatus);
     CHECK(st.Size == sizeof(st) && st.Version == EAD_IOCTL_VERSION,
           "GET_STATUS returned bad header");
     return 1;

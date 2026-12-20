@@ -44,7 +44,7 @@
 | P0 | 发布链路 | 无生产签名、无安装包/服务/卸载流程；ARM64 仅声明未验证；许可与第三方署名未落地 |
 | P0 | 兼容性验证 | 仅单一机器 / 耳机 / Windows 11 26100 实测；无 Win10、多耳机、长稳测试 |
 | P1 | 驱动健壮性 | 蓝牙只启动一次、泵线程错误路径、跨线程状态同步、取消 BRB 误伤、控制设备全局单例 |
-| P2 | 编解码与协议 | 仅 SBC + LDAC + LHDC V5；无 AVRCP / Reconfigure / Delay Report；仅整数盒式抽取（无通用/非整数重采样与上采样）；SBC 配置固定 |
+| P2 | 编解码与协议 | 仅 SBC + LDAC + LHDC V5；无 AVRCP；已支持 GET_ALL_CAPABILITIES / RECONFIGURE / DELAY_REPORT 解析（0.1.0.42）；仅整数盒式抽取（无通用/非整数重采样与上采样）；SBC 配置固定 |
 | P2 | 产品体验 | 配置不持久化到驱动、应用不驻留/不自启、应用功能与多设备选择有限、无 APO/WMI/WPP |
 | P3 | 工程卫生 | 测试无 CI、脚本硬编码路径、文档漂移、未使用子模块与临时产物 |
 
@@ -170,9 +170,14 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 
 ### 4.2 协议能力
 
-- 不支持 `RECONFIGURE`、`GET_ALL_CAPABILITIES`；格式变化只能 CLOSE 后重连，
-  播放中切换格式会有可感知中断（`driver/A2dpSession.cpp:522-529`）。
-- 不发送 Delay Report，无音画同步/延迟调节。
+- 0.1.0.42 已支持 `GET_ALL_CAPABILITIES`（失败回退 `GET_CAPABILITIES`）与同编解码器
+  `RECONFIGURE`：播放中 PCM 格式变化时优先在当前编码器上重配（SBC/LDAC/LHDC），
+  位深变化或编码配置不变时仅重配编码器；硬件验证 OPPO LHDC 48→192 kHz、W820NB LDAC
+  48→96 kHz 均在一次会话内切换（`attempts` 不变、`failed=0`），OPPO SBC 48→192 kHz
+  复用同一 48 kHz 配置（抽取因子 1→4）。切换编解码器仍需 CLOSE 重连。
+- 0.1.0.42 解析 sink 发来的 `DELAY_REPORT`（SEID + 16-bit 大端，单位 0.1 ms）并写入
+  `EAD_STATUS.SinkDelayTenthMs`，应用状态提示显示“耳机报告延迟”；OPPO/W820NB 实测期间
+  未发送延迟报告（字段为 0，解析逻辑有字节字面量单测）；无音画同步/延迟补偿调节。
 - 无 AVRCP 交互：不做绝对音量、AVRCP 连接检查、媒体键同步。
 - 无编码器侧延迟上报，`GetHWLatency` 返回全零（`driver/MiniportWaveRT.cpp:374-385`）。
 
@@ -319,8 +324,8 @@ PipeWire 仅作协议参考，不复制其实现。
 3. **日常可用性**：驱动侧配置持久化/多设备控制面（4.7 / 3.6）与整数抽取（4.3，0.1.0.41）
    已完成；余下为通用重采样/非整数比与 88.2 kHz 支持（4.3）、SBC bitpool 用满对端能力（4.4）、
    AVRCP 绝对音量（4.2）。
-4. **最后产品化与能力扩展**：编解码器抽象层与 AAC/aptX（4.1）、AVDTP Reconfigure /
-   Delay Report（4.2）、APO/sysfx 与 WMI/WPP（4.5）、安装器/服务/许可/签名/ARM64（2.1–2.3）、
+4. **最后产品化与能力扩展**：编解码器抽象层与 AAC/aptX（4.1）、AVRCP 绝对音量（4.2）、
+   APO/sysfx 与 WMI/WPP（4.5）、安装器/服务/许可/签名/ARM64（2.1–2.3）、
    兼容性测试矩阵与 CI（2.4 / 5.1）。
 
 ---

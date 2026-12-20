@@ -792,17 +792,22 @@ public sealed partial class MainWindow : Window
         DriverConfigValue.Text =
             $"首选编码器：{PreferredName(st.PreferredCodec)}；LDAC 质量：{QualityName(st.LdacEqmidConfig)}；LHDC 质量：{LhdcQualityConfigName(st.LhdcQualityConfig)}；测试音：{(st.TestTone != 0 ? "开" : "关")}";
 
-        if (st.Streaming == 0 && st.PreferredCodec == 1 &&
-            st.StreamRate != 0 && st.StreamRate != 44100 && st.StreamRate != 48000)
-        {
-            SetStreamHint(InfoBarSeverity.Warning,
-                $"当前 Windows PCM 格式为 {st.StreamRate} Hz，但 SBC 仅支持 44100/48000 Hz，无法建立流；请把 Windows 声音格式改为 44100 或 48000 Hz，或把首选编码器切回“自动”/“仅 LDAC”/“仅 LHDC V5”。");
-        }
-        else if (st.Streaming == 0 && st.StreamRate != 0 && st.Attempts > 0 &&
-                 st.ConfigStatus != 0)
+        string resample = (st.StreamRate != 0 && st.SampleRate != 0 &&
+                           st.StreamRate != st.SampleRate &&
+                           st.StreamRate > st.SampleRate &&
+                           st.StreamRate % st.SampleRate == 0)
+            ? $"（PCM {st.StreamRate} Hz 按 {st.StreamRate / st.SampleRate}:1 抽取到 {st.SampleRate} Hz）"
+            : "";
+        string delay = st.SinkDelayTenthMs != 0
+            ? $" 耳机报告延迟约 {(st.SinkDelayTenthMs / 10.0).ToString("0.0", CultureInfo.InvariantCulture)} ms。"
+            : "";
+        uint pcmRate = st.StreamRate != 0 ? st.StreamRate : st.SampleRate;
+
+        if (st.Streaming == 0 && st.StreamRate != 0 && st.Attempts > 0 &&
+            st.ConfigStatus != 0)
         {
             SetStreamHint(InfoBarSeverity.Error,
-                $"当前 PCM 格式 {st.StreamRate} Hz / {st.StreamBits} bit 与耳机未能协商出可用编码器（请确认所选编码器支持该采样率：LHDC 最高 192 kHz，LDAC 最高 96 kHz，SBC 仅 44.1/48 kHz）。");
+                $"当前 PCM 格式 {st.StreamRate} Hz / {st.StreamBits} bit 与耳机未能协商出可用编码器（LHDC 最高 192 kHz，LDAC 最高 96 kHz，SBC 仅 44.1/48 kHz 编码；高采样率 PCM 会按整数抽取到编码采样率）。");
         }
         else if (st.Streaming == 0)
         {
@@ -812,17 +817,17 @@ public sealed partial class MainWindow : Window
         else if (st.NegotiatedCodec == 2)
         {
             SetStreamHint(InfoBarSeverity.Success,
-                $"LDAC 流正在传输：PCM 输入 {st.BitsPerSample} bit / {st.SampleRate} Hz，LDAC 编码按该位深工作。");
+                $"LDAC 流正在传输：PCM 输入 {st.BitsPerSample} bit / {pcmRate} Hz{resample}，LDAC 编码按该位深工作。{delay}");
         }
         else if (st.NegotiatedCodec == 3)
         {
             SetStreamHint(InfoBarSeverity.Success,
-                $"LHDC V5 流正在传输：PCM 输入 {st.BitsPerSample} bit / {st.SampleRate} Hz，编码器按协商位深转换后发送。");
+                $"LHDC V5 流正在传输：PCM 输入 {st.BitsPerSample} bit / {pcmRate} Hz{resample}，编码器按协商位深转换后发送。{delay}");
         }
         else if (st.NegotiatedCodec == 1)
         {
             SetStreamHint(InfoBarSeverity.Informational,
-                $"SBC 流正在传输：PCM 输入 {st.BitsPerSample} bit / {st.SampleRate} Hz，SBC 编码固定 16 bit（驱动内已转换）。");
+                $"SBC 流正在传输：PCM 输入 {st.BitsPerSample} bit / {pcmRate} Hz{resample}，SBC 编码固定 16 bit（驱动内已转换）。{delay}");
         }
         else
         {

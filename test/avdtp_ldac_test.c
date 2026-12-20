@@ -626,6 +626,93 @@ static void test_seid_command(void)
           "a 2-octet buffer is refused (BAD_LENGTH)");
 }
 
+static void test_reconfigure(void)
+{
+    /* RECONFIGURE = ACP SEID + Media Codec element only (no INT SEID, no
+     * Media Transport).  ACP SEID 2 -> 0x08. */
+    static const uint8_t want_sbc[9] = {
+        0x08,
+        0x07, 0x06, 0x00, 0x00, 0x31, 0x15, 0x02, 0x53
+    };
+    static const uint8_t want_ldac[13] = {
+        0x08,
+        0x07, 0x0A, 0x00, 0xFF,
+        0x2D, 0x01, 0x00, 0x00,
+        0xAA, 0x00,
+        0x20, 0x01
+    };
+    static const uint8_t want_lhdc[16] = {
+        0x08,
+        0x07, 0x0D, 0x00, 0xFF,
+        0x3A, 0x05, 0x00, 0x00,
+        0x35, 0x4C,
+        0x10, 0xF2, 0x11, 0x40, 0x00
+    };
+    uint8_t out[24];
+    avdtp_sbc_caps_t sbc;
+    avdtp_ldac_caps_t ldac;
+    avdtp_lhdc_caps_t lhdc;
+    int n;
+
+    printf("\n[5d] RECONFIGURE bodies — SEID + Media Codec only\n");
+
+    sbc.sampling_freq = (uint8_t)(AVDTP_SBC_SF_44100 | AVDTP_SBC_SF_48000);
+    sbc.channel_mode  = AVDTP_SBC_CM_JOINT_STEREO;
+    sbc.block_length  = AVDTP_SBC_BL_16;
+    sbc.subbands      = AVDTP_SBC_SUBBANDS_8;
+    sbc.allocation    = AVDTP_SBC_ALLOC_LOUDNESS;
+    sbc.min_bitpool   = 2;
+    sbc.max_bitpool   = 0x53;
+    n = avdtp_build_reconfigure_sbc(out, sizeof(out), 2, &sbc);
+    check(n == 9, "SBC reconfigure reports 9 octets");
+    check(n == 9 && memcmp(out, want_sbc, sizeof(want_sbc)) == 0,
+          "SBC reconfigure matches the byte literal");
+    check(avdtp_build_reconfigure_sbc(out, 8, 2, &sbc) == -AVDTP_ERR_BAD_LENGTH,
+          "an 8-octet SBC reconfigure buffer is refused");
+
+    ldac.sampling_freq = AVDTP_LDAC_SF_44100;
+    ldac.channel_mode  = AVDTP_LDAC_CM_STEREO;
+    n = avdtp_build_reconfigure_ldac(out, sizeof(out), 2, &ldac);
+    check(n == 13, "LDAC reconfigure reports 13 octets");
+    check(n == 13 && memcmp(out, want_ldac, sizeof(want_ldac)) == 0,
+          "LDAC reconfigure matches the byte literal");
+    check(avdtp_build_reconfigure_ldac(out, 12, 2, &ldac) == -AVDTP_ERR_BAD_LENGTH,
+          "a 12-octet LDAC reconfigure buffer is refused");
+
+    memset(&lhdc, 0, sizeof(lhdc));
+    lhdc.sampling_freq = AVDTP_LHDC_SF_48000;
+    lhdc.bitrate_and_depth = AVDTP_LHDC_MIN_BITRATE_400K |
+                             AVDTP_LHDC_MAX_BITRATE_900K |
+                             AVDTP_LHDC_DEPTH_24;
+    lhdc.frame_len_and_version = AVDTP_LHDC_FRAME_CONFIG;
+    lhdc.features = AVDTP_LHDC_FEATURE_LL;
+    n = avdtp_build_reconfigure_lhdc(out, sizeof(out), 2, &lhdc);
+    check(n == 16, "LHDC reconfigure reports 16 octets");
+    check(n == 16 && memcmp(out, want_lhdc, sizeof(want_lhdc)) == 0,
+          "LHDC reconfigure matches the byte literal");
+    check(avdtp_build_reconfigure_lhdc(out, 15, 2, &lhdc) == -AVDTP_ERR_BAD_LENGTH,
+          "a 15-octet LHDC reconfigure buffer is refused");
+}
+
+static void test_delay_report(void)
+{
+    static const uint8_t payload[3] = { 0x04, 0x12, 0x34 };
+    uint8_t seid = 0xFF;
+    uint16_t delay = 0;
+
+    printf("\n[5e] DELAY_REPORT payload — SEID + big-endian 0.1 ms delay\n");
+
+    check(avdtp_parse_delay_report(payload, sizeof(payload), &seid, &delay) == 0,
+          "3-octet delay report parses");
+    check(seid == 1, "ACP SEID decoded from octet 0 bits 7-2");
+    check(delay == 0x1234, "delay decoded big-endian (0x1234 * 0.1 ms)");
+    check(avdtp_parse_delay_report(payload, 2, &seid, &delay) == -AVDTP_ERR_BAD_LENGTH,
+          "a 2-octet delay report is refused (BAD_LENGTH)");
+    check(avdtp_parse_delay_report(NULL, 3, &seid, &delay) ==
+              -AVDTP_ERR_BAD_PAYLOAD_FORMAT,
+          "a NULL payload is refused");
+}
+
 int main(void)
 {
     printf("=== EadA2dp user-mode harness ===\n");
@@ -640,6 +727,8 @@ int main(void)
     test_set_configuration();
     test_set_configuration_ldac();
     test_set_configuration_lhdc();
+    test_reconfigure();
+    test_delay_report();
     test_seid_command();
 
     printf("\n=== %s (%d failing check%s) ===\n",

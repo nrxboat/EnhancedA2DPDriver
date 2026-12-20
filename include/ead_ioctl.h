@@ -103,7 +103,7 @@ typedef struct _EAD_STATUS {
     ULONG StreamBits;       /* KS stream PCM bit depth requested by the pump */
     ULONG LhdcQualityInUse; /* EAD_LHDC_QUALITY_* (was Reserved[0]) */
     ULONG LhdcQualityConfig;/* configured EAD_LHDC_QUALITY_* (was Reserved[1]) */
-    ULONG Reserved;         /* was Reserved[2] */
+    ULONG SinkDelayTenthMs; /* last AVDTP DELAY_REPORT, units of 0.1 ms (was Reserved[2]) */
 } EAD_STATUS;
 
 /* Per-device identity returned by IOCTL_EAD_GET_INFO so the configuration app

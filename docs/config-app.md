@@ -60,7 +60,8 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
   3 = 自动 ABR（从 HQ 开始，按链路健康度每秒评估并在 HQ/SQ/MQ 间升降，
   见 `docs/audio-pump.md` 0.1.0.27）。手动档位在流运行中约 1 秒内通过
   `ldacBT_set_eqmid()` 切换；ABR 模式下 `LdacEqmidInUse` 显示实际档位。
-  选择“仅 SBC”时应用会提示：SBC 仅支持 44.1/48 kHz（96 kHz 格式下无声）。
+  0.1.0.41 起 SBC 也支持 96/192 kHz 流：驱动按整数因子（2..8）抽取到 48 kHz 编码，
+  应用不再对“仅 SBC + 高采样率”告警，而在状态提示中显示重采样关系。
 - `LhdcQuality`：0 = AUTO（编码器从 400 kbps 起步并在协商 min/max 范围内调整）、
   1 = 400 kbps、2 = 500 kbps、3 = 900 kbps、4 = 1000 kbps；固定档位会被钳制到耳机
   在 `bitrate_and_depth` 中协商出的范围内。流运行中约 1 秒内通过
@@ -85,13 +86,15 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
 - 会话：`Streaming`、`NegotiatedCodec`（0 无 / 1 SBC / 2 LDAC / 3 LHDC V5）、`SampleRate`、
   `Channels`、`Attempts`；泵快照另带 `BitsPerSample`（端点打开的 PCM 位深
   16/24）。0.1.0.28 起还带 `StreamRate` / `StreamChannels` / `StreamBits`
-  （泵告知会话的 KS 流格式，未协商成功时也可用），应用在空闲状态也能显示
-  当前 Windows PCM 格式，并在“仅 SBC + 非 44.1/48 kHz”时给出明确提示。
+  （泵告知会话的 KS 流格式，未协商成功时也可用）；0.1.0.42 起末尾原 `Reserved`
+  改为 `SinkDelayTenthMs`（sink 最近一次 `DELAY_REPORT` 的延迟，单位 0.1 ms；
+  未收到时为 0）。播放中 PCM 格式变化时驱动优先用 `RECONFIGURE` 在同一编解码器上
+  切换，应用提示会显示“PCM x Hz 按 N:1 抽取到 y Hz”及耳机报告延迟。
 - 驱动当前配置：`PreferredCodec`、`LdacEqmidConfig`、`LhdcQualityConfig`、`TestTone`。
 - 泵/编码器：`PumpConfigured`、`EncoderCodec`、`BitrateKbps`、`LdacEqmidInUse`、
   `LhdcQualityInUse`、`Frames`、`PacketsSent`、`PacketsFailed`、`FramesPerSec`、
   `MaxLagMs`、`Resyncs`、`SendMaxUs`、`SendAvgUs`、`WakesPerSec`、`ConfigStatus`
-  （末次编码器配置 NTSTATUS，0 正常）。
+  （末次编码器配置 NTSTATUS，0 正常）、`SinkDelayTenthMs`（0.1.0.42）。
 
 泵不直接暴露对象给 IOCTL：`CAudioPump` 在启动/停止、配置尝试和每秒统计时把
 `EAD_PUMP_SNAPSHOT` 发布到 `CAdapterCommon` 的自旋锁保护区，IOCTL 只读该副本，

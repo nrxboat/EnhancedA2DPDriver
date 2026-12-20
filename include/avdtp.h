@@ -472,6 +472,11 @@ int avdtp_parse_capabilities(const uint8_t *payload, size_t len,
 int avdtp_parse_reject(const uint8_t *payload, size_t len,
                        uint8_t *acp_seid_or_zero, avdtp_error_code_t *err);
 
+/* Decode a DELAY_REPORT command payload: ACP SEID in octet 0 bits 7-2 and a
+ * 16-bit big-endian Delay value in units of 0.1 ms in octets 1-2. */
+int avdtp_parse_delay_report(const uint8_t *payload, size_t len,
+                             uint8_t *acp_seid, uint16_t *delay_tenth_ms);
+
 /* Build a SET_CONFIGURATION command body for SBC.
  * out must have room for 2 (ACP+INT SEID) + 2 (media transport) + 8 (SBC media
  * codec element: category + LOSC=6 + 6 payload octets) = 12 octets. */
@@ -494,6 +499,16 @@ int avdtp_build_set_configuration_ldac(uint8_t *out, size_t len,
 int avdtp_build_set_configuration_lhdc(uint8_t *out, size_t len,
                                        uint8_t acp_seid, uint8_t int_seid,
                                        const avdtp_lhdc_caps_t *lhdc);
+
+/* Build a RECONFIGURE command body: 1 octet ACP SEID followed by the Media
+ * Codec capability element (no INT SEID and no Media Transport).  The output
+ * sizes are 9 (SBC), 13 (LDAC) and 16 (LHDC V5) octets. */
+int avdtp_build_reconfigure_sbc(uint8_t *out, size_t len, uint8_t acp_seid,
+                                const avdtp_sbc_caps_t *sbc);
+int avdtp_build_reconfigure_ldac(uint8_t *out, size_t len, uint8_t acp_seid,
+                                 const avdtp_ldac_caps_t *ldac);
+int avdtp_build_reconfigure_lhdc(uint8_t *out, size_t len, uint8_t acp_seid,
+                                 const avdtp_lhdc_caps_t *lhdc);
 
 /* Build a command whose whole body is the ACP SEID: GET_CAPABILITIES, OPEN,
  * START, CLOSE, SUSPEND, ABORT.  Writes header + 1 octet, returns 0, or a

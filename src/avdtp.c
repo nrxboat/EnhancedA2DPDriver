@@ -287,6 +287,27 @@ int avdtp_parse_reject(const uint8_t *payload, size_t len,
 }
 
 /*-----------------------------------------------------------------------------
+ * DELAY_REPORT payload: 1 octet ACP SEID (bits 7-2) followed by a 16-bit
+ * big-endian Delay value in units of 0.1 ms (AVDTP 1.3 §8.21).
+ *---------------------------------------------------------------------------*/
+
+int avdtp_parse_delay_report(const uint8_t *payload, size_t len,
+                             uint8_t *acp_seid, uint16_t *delay_tenth_ms)
+{
+    if (payload == NULL || delay_tenth_ms == NULL) {
+        return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+    }
+    if (len < 3u) {
+        return -AVDTP_ERR_BAD_LENGTH;
+    }
+    if (acp_seid != NULL) {
+        *acp_seid = (uint8_t)((payload[0] & SEID_MASK) >> SEID_SHIFT);
+    }
+    *delay_tenth_ms = (uint16_t)(((uint16_t)payload[1] << 8) | payload[2]);
+    return 0;
+}
+
+/*-----------------------------------------------------------------------------
  * SET_CONFIGURATION
  *
  * Command payload:
@@ -300,30 +321,26 @@ int avdtp_parse_reject(const uint8_t *payload, size_t len,
 
 #define SETCFG_MT_ELEM_LEN      (1u + CAP_LOSC_LEN)                        /* 2 */
 #define SETCFG_MC_ELEM_LEN      (1u + CAP_LOSC_LEN + AVDTP_MC_HDR_LEN + AVDTP_SBC_CAP_LEN) /* 8 */
+#define SETCFG_LDAC_MC_ELEM_LEN \
+    (1u + CAP_LOSC_LEN + AVDTP_MC_HDR_LEN + AVDTP_VENDOR_HDR_LEN + AVDTP_LDAC_CAP_LEN)
+#define SETCFG_LHDC_MC_ELEM_LEN \
+    (1u + CAP_LOSC_LEN + AVDTP_MC_HDR_LEN + AVDTP_VENDOR_HDR_LEN + AVDTP_LHDC_CAP_LEN)
 
-int avdtp_build_set_configuration_sbc(uint8_t *out, size_t len,
-                                      uint8_t acp_seid, uint8_t int_seid,
-                                      const avdtp_sbc_caps_t *sbc)
+/* Media Codec capability elements, shared by SET_CONFIGURATION and
+ * RECONFIGURE.  Both commands carry the same element encoding; SET_CONFIG
+ * additionally has the INT SEID and Media Transport elements. */
+static int build_media_codec_sbc(uint8_t *out, size_t len,
+                                 const avdtp_sbc_caps_t *sbc)
 {
-    size_t need;
-    size_t off = 0;
     uint8_t b0, b1;
+    size_t off = 0;
 
     if (out == NULL || sbc == NULL) {
         return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
     }
-
-    need = 2u + SETCFG_MT_ELEM_LEN + SETCFG_MC_ELEM_LEN;   /* 12 octets */
-    if (len < need) {
+    if (len < SETCFG_MC_ELEM_LEN) {
         return -AVDTP_ERR_BAD_LENGTH;
     }
-
-    out[off++] = (uint8_t)((acp_seid & 0x3Fu) << SEID_SHIFT);
-    out[off++] = (uint8_t)((int_seid & 0x3Fu) << SEID_SHIFT);
-
-    /* Media Transport, no capability data. */
-    out[off++] = (uint8_t)AVDTP_CAT_MEDIA_TRANSPORT;
-    out[off++] = 0u;
 
     /* Media Codec, SBC.  LOSC counts everything after its own octet:
      * Media Type|RFA + Media Codec Type + the 4 SBC octets = 6. */
@@ -346,24 +363,9 @@ int avdtp_build_set_configuration_sbc(uint8_t *out, size_t len,
     return (int)off;
 }
 
-/*-----------------------------------------------------------------------------
- * SET_CONFIGURATION for the vendor-specific LDAC codec
- *
- * Media Codec element (A2DP 1.3.2 §4.7.2 + Sony's LDAC codec IE layout):
- *   category 0x07, LOSC = 2 + 6 + 2 = 10
- *   [Media Type|RFA = 0x00] [Codec Type = 0xFF]
- *   [Vendor ID = 2D 01 00 00] [Codec ID = AA 00]
- *   [sampling frequency bit] [channel mode bit]
- *---------------------------------------------------------------------------*/
-
-#define SETCFG_LDAC_MC_ELEM_LEN \
-    (1u + CAP_LOSC_LEN + AVDTP_MC_HDR_LEN + AVDTP_VENDOR_HDR_LEN + AVDTP_LDAC_CAP_LEN)
-
-int avdtp_build_set_configuration_ldac(uint8_t *out, size_t len,
-                                       uint8_t acp_seid, uint8_t int_seid,
-                                       const avdtp_ldac_caps_t *ldac)
+static int build_media_codec_ldac(uint8_t *out, size_t len,
+                                  const avdtp_ldac_caps_t *ldac)
 {
-    size_t need;
     size_t off = 0;
 
     if (out == NULL || ldac == NULL) {
@@ -372,18 +374,9 @@ int avdtp_build_set_configuration_ldac(uint8_t *out, size_t len,
     if (ldac->sampling_freq == 0 || ldac->channel_mode == 0) {
         return -AVDTP_ERR_INVALID_CAPABILITIES;
     }
-
-    need = 2u + SETCFG_MT_ELEM_LEN + SETCFG_LDAC_MC_ELEM_LEN;   /* 16 octets */
-    if (len < need) {
+    if (len < SETCFG_LDAC_MC_ELEM_LEN) {
         return -AVDTP_ERR_BAD_LENGTH;
     }
-
-    out[off++] = (uint8_t)((acp_seid & 0x3Fu) << SEID_SHIFT);
-    out[off++] = (uint8_t)((int_seid & 0x3Fu) << SEID_SHIFT);
-
-    /* Media Transport, no capability data. */
-    out[off++] = (uint8_t)AVDTP_CAT_MEDIA_TRANSPORT;
-    out[off++] = 0u;
 
     out[off++] = (uint8_t)AVDTP_CAT_MEDIA_CODEC;
     out[off++] = (uint8_t)(AVDTP_MC_HDR_LEN + AVDTP_VENDOR_HDR_LEN + AVDTP_LDAC_CAP_LEN);
@@ -404,6 +397,127 @@ int avdtp_build_set_configuration_ldac(uint8_t *out, size_t len,
     return (int)off;
 }
 
+static int build_media_codec_lhdc(uint8_t *out, size_t len,
+                                  const avdtp_lhdc_caps_t *lhdc)
+{
+    size_t off = 0;
+    uint8_t depth;
+
+    if (out == NULL || lhdc == NULL) {
+        return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+    }
+    if (lhdc->sampling_freq == 0 ||
+        (lhdc->frame_len_and_version & AVDTP_LHDC_FRAME_CONFIG) !=
+            AVDTP_LHDC_FRAME_CONFIG) {
+        return -AVDTP_ERR_INVALID_CAPABILITIES;
+    }
+    depth = (uint8_t)(lhdc->bitrate_and_depth & AVDTP_LHDC_DEPTH_MASK);
+    if (depth != AVDTP_LHDC_DEPTH_16 && depth != AVDTP_LHDC_DEPTH_24) {
+        return -AVDTP_ERR_INVALID_CAPABILITIES;
+    }
+    if (len < SETCFG_LHDC_MC_ELEM_LEN) {
+        return -AVDTP_ERR_BAD_LENGTH;
+    }
+
+    out[off++] = (uint8_t)AVDTP_CAT_MEDIA_CODEC;
+    out[off++] = (uint8_t)(AVDTP_MC_HDR_LEN + AVDTP_VENDOR_HDR_LEN +
+                           AVDTP_LHDC_CAP_LEN);
+    out[off++] = (uint8_t)(AVDTP_MEDIA_TYPE_AUDIO << 4);
+    out[off++] = AVDTP_CODEC_VENDOR;
+
+    /* A2DP 1.4 §4.7.2.1: both fields little-endian. */
+    out[off++] = (uint8_t)(AVDTP_LHDC_VENDOR_ID & 0xFFu);
+    out[off++] = (uint8_t)((AVDTP_LHDC_VENDOR_ID >> 8) & 0xFFu);
+    out[off++] = (uint8_t)((AVDTP_LHDC_VENDOR_ID >> 16) & 0xFFu);
+    out[off++] = (uint8_t)((AVDTP_LHDC_VENDOR_ID >> 24) & 0xFFu);
+    out[off++] = (uint8_t)(AVDTP_LHDC_CODEC_ID & 0xFFu);
+    out[off++] = (uint8_t)((AVDTP_LHDC_CODEC_ID >> 8) & 0xFFu);
+
+    out[off++] = (uint8_t)(lhdc->sampling_freq & AVDTP_LHDC_SF_MASK);
+    out[off++] = (uint8_t)((lhdc->bitrate_and_depth & ~AVDTP_LHDC_DEPTH_MASK) |
+                           depth);
+    out[off++] = AVDTP_LHDC_FRAME_CONFIG;
+    out[off++] = (uint8_t)(lhdc->features & AVDTP_LHDC_FEATURE_LL);
+    out[off++] = 0u;
+
+    return (int)off;
+}
+
+int avdtp_build_set_configuration_sbc(uint8_t *out, size_t len,
+                                      uint8_t acp_seid, uint8_t int_seid,
+                                      const avdtp_sbc_caps_t *sbc)
+{
+    size_t need;
+    size_t off = 0;
+    int rc;
+
+    if (out == NULL || sbc == NULL) {
+        return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+    }
+
+    need = 2u + SETCFG_MT_ELEM_LEN + SETCFG_MC_ELEM_LEN;   /* 12 octets */
+    if (len < need) {
+        return -AVDTP_ERR_BAD_LENGTH;
+    }
+
+    out[off++] = (uint8_t)((acp_seid & 0x3Fu) << SEID_SHIFT);
+    out[off++] = (uint8_t)((int_seid & 0x3Fu) << SEID_SHIFT);
+
+    /* Media Transport, no capability data. */
+    out[off++] = (uint8_t)AVDTP_CAT_MEDIA_TRANSPORT;
+    out[off++] = 0u;
+
+    rc = build_media_codec_sbc(out + off, len - off, sbc);
+    if (rc < 0) {
+        return rc;
+    }
+    return (int)(off + (size_t)rc);
+}
+
+/*-----------------------------------------------------------------------------
+ * SET_CONFIGURATION for the vendor-specific LDAC codec
+ *
+ * Media Codec element (A2DP 1.3.2 §4.7.2 + Sony's LDAC codec IE layout):
+ *   category 0x07, LOSC = 2 + 6 + 2 = 10
+ *   [Media Type|RFA = 0x00] [Codec Type = 0xFF]
+ *   [Vendor ID = 2D 01 00 00] [Codec ID = AA 00]
+ *   [sampling frequency bit] [channel mode bit]
+ *---------------------------------------------------------------------------*/
+
+int avdtp_build_set_configuration_ldac(uint8_t *out, size_t len,
+                                       uint8_t acp_seid, uint8_t int_seid,
+                                       const avdtp_ldac_caps_t *ldac)
+{
+    size_t need;
+    size_t off = 0;
+    int rc;
+
+    if (out == NULL || ldac == NULL) {
+        return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+    }
+    if (ldac->sampling_freq == 0 || ldac->channel_mode == 0) {
+        return -AVDTP_ERR_INVALID_CAPABILITIES;
+    }
+
+    need = 2u + SETCFG_MT_ELEM_LEN + SETCFG_LDAC_MC_ELEM_LEN;   /* 16 octets */
+    if (len < need) {
+        return -AVDTP_ERR_BAD_LENGTH;
+    }
+
+    out[off++] = (uint8_t)((acp_seid & 0x3Fu) << SEID_SHIFT);
+    out[off++] = (uint8_t)((int_seid & 0x3Fu) << SEID_SHIFT);
+
+    /* Media Transport, no capability data. */
+    out[off++] = (uint8_t)AVDTP_CAT_MEDIA_TRANSPORT;
+    out[off++] = 0u;
+
+    rc = build_media_codec_ldac(out + off, len - off, ldac);
+    if (rc < 0) {
+        return rc;
+    }
+    return (int)(off + (size_t)rc);
+}
+
 /*-----------------------------------------------------------------------------
  * SET_CONFIGURATION for the vendor-specific LHDC V5 codec
  *
@@ -415,8 +529,6 @@ int avdtp_build_set_configuration_ldac(uint8_t *out, size_t len,
  *   [features] [reserved]
  *---------------------------------------------------------------------------*/
 
-#define SETCFG_LHDC_MC_ELEM_LEN     (1u + CAP_LOSC_LEN + AVDTP_MC_HDR_LEN + AVDTP_VENDOR_HDR_LEN + AVDTP_LHDC_CAP_LEN)
-
 int avdtp_build_set_configuration_lhdc(uint8_t *out, size_t len,
                                        uint8_t acp_seid, uint8_t int_seid,
                                        const avdtp_lhdc_caps_t *lhdc)
@@ -424,6 +536,7 @@ int avdtp_build_set_configuration_lhdc(uint8_t *out, size_t len,
     size_t need;
     size_t off = 0;
     uint8_t depth;
+    int rc;
 
     if (out == NULL || lhdc == NULL) {
         return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
@@ -450,28 +563,91 @@ int avdtp_build_set_configuration_lhdc(uint8_t *out, size_t len,
     out[off++] = (uint8_t)AVDTP_CAT_MEDIA_TRANSPORT;
     out[off++] = 0u;
 
-    out[off++] = (uint8_t)AVDTP_CAT_MEDIA_CODEC;
-    out[off++] = (uint8_t)(AVDTP_MC_HDR_LEN + AVDTP_VENDOR_HDR_LEN +
-                           AVDTP_LHDC_CAP_LEN);
-    out[off++] = (uint8_t)(AVDTP_MEDIA_TYPE_AUDIO << 4);
-    out[off++] = AVDTP_CODEC_VENDOR;
+    rc = build_media_codec_lhdc(out + off, len - off, lhdc);
+    if (rc < 0) {
+        return rc;
+    }
+    return (int)(off + (size_t)rc);
+}
 
-    /* A2DP 1.4 §4.7.2.1: both fields little-endian. */
-    out[off++] = (uint8_t)(AVDTP_LHDC_VENDOR_ID & 0xFFu);
-    out[off++] = (uint8_t)((AVDTP_LHDC_VENDOR_ID >> 8) & 0xFFu);
-    out[off++] = (uint8_t)((AVDTP_LHDC_VENDOR_ID >> 16) & 0xFFu);
-    out[off++] = (uint8_t)((AVDTP_LHDC_VENDOR_ID >> 24) & 0xFFu);
-    out[off++] = (uint8_t)(AVDTP_LHDC_CODEC_ID & 0xFFu);
-    out[off++] = (uint8_t)((AVDTP_LHDC_CODEC_ID >> 8) & 0xFFu);
+/*-----------------------------------------------------------------------------
+ * RECONFIGURE
+ *
+ * Command payload (AVDTP 1.3 §8.9):
+ *   1 octet  ACP SEID (the remote SEP being reconfigured)
+ *   then capability elements: Media Codec [, Content Protection]
+ *
+ * There is no INT SEID and no Media Transport element: the stream is already
+ * configured, so only the codec parameters are restated.  The Media Codec
+ * element has the same encoding as in SET_CONFIGURATION.
+ *---------------------------------------------------------------------------*/
 
-    out[off++] = (uint8_t)(lhdc->sampling_freq & AVDTP_LHDC_SF_MASK);
-    out[off++] = (uint8_t)((lhdc->bitrate_and_depth & ~AVDTP_LHDC_DEPTH_MASK) |
-                           depth);
-    out[off++] = AVDTP_LHDC_FRAME_CONFIG;
-    out[off++] = (uint8_t)(lhdc->features & AVDTP_LHDC_FEATURE_LL);
-    out[off++] = 0u;
+int avdtp_build_reconfigure_sbc(uint8_t *out, size_t len, uint8_t acp_seid,
+                                const avdtp_sbc_caps_t *sbc)
+{
+    size_t need = 1u + SETCFG_MC_ELEM_LEN;
+    int rc;
 
-    return (int)off;
+    if (out == NULL || sbc == NULL) {
+        return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+    }
+    if (len < need) {
+        return -AVDTP_ERR_BAD_LENGTH;
+    }
+    out[0] = (uint8_t)((acp_seid & 0x3Fu) << SEID_SHIFT);
+    rc = build_media_codec_sbc(out + 1u, len - 1u, sbc);
+    if (rc < 0) {
+        return rc;
+    }
+    return (int)(1u + (size_t)rc);
+}
+
+int avdtp_build_reconfigure_ldac(uint8_t *out, size_t len, uint8_t acp_seid,
+                                 const avdtp_ldac_caps_t *ldac)
+{
+    size_t need = 1u + SETCFG_LDAC_MC_ELEM_LEN;
+    int rc;
+
+    if (out == NULL || ldac == NULL) {
+        return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+    }
+    if (ldac->sampling_freq == 0 || ldac->channel_mode == 0) {
+        return -AVDTP_ERR_INVALID_CAPABILITIES;
+    }
+    if (len < need) {
+        return -AVDTP_ERR_BAD_LENGTH;
+    }
+    out[0] = (uint8_t)((acp_seid & 0x3Fu) << SEID_SHIFT);
+    rc = build_media_codec_ldac(out + 1u, len - 1u, ldac);
+    if (rc < 0) {
+        return rc;
+    }
+    return (int)(1u + (size_t)rc);
+}
+
+int avdtp_build_reconfigure_lhdc(uint8_t *out, size_t len, uint8_t acp_seid,
+                                 const avdtp_lhdc_caps_t *lhdc)
+{
+    size_t need = 1u + SETCFG_LHDC_MC_ELEM_LEN;
+    int rc;
+
+    if (out == NULL || lhdc == NULL) {
+        return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+    }
+    if (lhdc->sampling_freq == 0 ||
+        (lhdc->frame_len_and_version & AVDTP_LHDC_FRAME_CONFIG) !=
+            AVDTP_LHDC_FRAME_CONFIG) {
+        return -AVDTP_ERR_INVALID_CAPABILITIES;
+    }
+    if (len < need) {
+        return -AVDTP_ERR_BAD_LENGTH;
+    }
+    out[0] = (uint8_t)((acp_seid & 0x3Fu) << SEID_SHIFT);
+    rc = build_media_codec_lhdc(out + 1u, len - 1u, lhdc);
+    if (rc < 0) {
+        return rc;
+    }
+    return (int)(1u + (size_t)rc);
 }
 
 /*-----------------------------------------------------------------------------

@@ -75,6 +75,7 @@ typedef struct _EAD_SESSION_STATE {
     ULONG                StreamRate;
     ULONG                StreamChannels;
     ULONG                StreamBits;
+    ULONG                SinkDelayTenthMs; /* last DELAY_REPORT, 0.1 ms units */
     L2CAP_CHANNEL_HANDLE Media;
 } EAD_SESSION_STATE;
 
@@ -140,8 +141,8 @@ public:
     /* The KS stream format the pump is about to encode (called from pump
      * Start before SetAudioActive).  Negotiation matches this rate/channels/
      * bit depth instead of assuming one fixed format; if it changes while a
-     * stream is already up, RunOnce closes the stream so the next attempt
-     * renegotiates for the new format. */
+     * stream is already up, RunOnce tries RECONFIGURE on the current codec
+     * and falls back to CLOSE/renegotiate if the sink rejects it. */
     void SetStreamFormat(_In_ ULONG Rate, _In_ ULONG Channels, _In_ ULONG Bits);
 
 private:
@@ -174,6 +175,10 @@ private:
                              _Out_writes_bytes_(Capacity) uint8_t *Payload,
                              _In_ size_t Capacity,
                              _Out_ size_t *PayloadLength);
+    BOOLEAN  TryReconfigure(_In_ ULONG Rate, _In_ ULONG Channels,
+                            _In_ ULONG Bits, _In_ ULONG FormatSerial);
+    void     NoteDelayReport(_In_reads_bytes_(Length) const uint8_t *Payload,
+                             _In_ size_t Length);
 
     BOOLEAN  Stopping() const { return m_Stop != 0; }
     BOOLEAN  WaitForAudio();
@@ -210,7 +215,16 @@ private:
     avdtp_sbc_caps_t     m_Config;
     avdtp_ldac_caps_t    m_LdacConfig;
     avdtp_lhdc_caps_t    m_LhdcConfig;
-    ULONG                m_ConfigSerial; /* bumped on each accepted SET_CONFIG */
+    /* Advertised masks of the selected SEPs, kept for RECONFIGURE. */
+    avdtp_sbc_caps_t     m_SbcAdvertised;
+    avdtp_ldac_caps_t    m_LdacAdvertised;
+    avdtp_lhdc_caps_t    m_LhdcAdvertised;
+    BOOLEAN              m_HaveSbcAdvertised;
+    BOOLEAN              m_HaveLdacAdvertised;
+    BOOLEAN              m_HaveLhdcAdvertised;
+    ULONG                m_SinkDelayTenthMs; /* last DELAY_REPORT, under lock */
+    ULONG                m_ConfigSerial; /* bumped on each accepted SET_CONFIG
+                                          * or RECONFIGURE */
     BOOLEAN              m_Configured;  /* SET_CONFIGURATION was accepted */
     BOOLEAN              m_Streaming;
     ULONG                m_Attempt;     /* negotiation attempts so far */

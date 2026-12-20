@@ -55,7 +55,7 @@ internal struct EadStatusData
     public uint StreamBits;
     public uint LhdcQualityInUse; // 0 auto, 1 400k, 2 500k, 3 900k, 4 1000k
     public uint LhdcQualityConfig; // configured value
-    public uint Reserved;
+    public uint SinkDelayTenthMs; // last AVDTP DELAY_REPORT, 0.1 ms units
 }
 
 [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

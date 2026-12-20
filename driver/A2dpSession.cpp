@@ -448,6 +448,13 @@ CA2dpSession::CA2dpSession()
     RtlZeroMemory(&m_Config, sizeof(m_Config));
     RtlZeroMemory(&m_LdacConfig, sizeof(m_LdacConfig));
     RtlZeroMemory(&m_LhdcConfig, sizeof(m_LhdcConfig));
+    RtlZeroMemory(&m_SbcAdvertised, sizeof(m_SbcAdvertised));
+    RtlZeroMemory(&m_LdacAdvertised, sizeof(m_LdacAdvertised));
+    RtlZeroMemory(&m_LhdcAdvertised, sizeof(m_LhdcAdvertised));
+    m_HaveSbcAdvertised = FALSE;
+    m_HaveLdacAdvertised = FALSE;
+    m_HaveLhdcAdvertised = FALSE;
+    m_SinkDelayTenthMs = 0;
     m_ConfigSerial = 0;
     m_Configured = FALSE;
     m_Streaming = FALSE;
@@ -485,8 +492,30 @@ void CA2dpSession::GetState(_Out_ EAD_SESSION_STATE *State) const
     State->StreamRate = self->m_FormatRate;
     State->StreamChannels = self->m_FormatChannels;
     State->StreamBits = self->m_FormatBits;
+    State->SinkDelayTenthMs = self->m_SinkDelayTenthMs;
     State->Media = self->m_Media;
     KeReleaseSpinLock(&self->m_StateLock, oldIrql);
+}
+
+/* Record the sink's last reported delay (DELAY_REPORT, units of 0.1 ms).
+ * The payload's ACP SEID names our source SEP; accept any non-zero SEID and
+ * keep the delay value.  Malformed reports are ignored (the command is still
+ * accepted so the sink does not tear the stream down). */
+void CA2dpSession::NoteDelayReport(_In_reads_bytes_(Length) const uint8_t *Payload,
+                                   _In_ size_t Length)
+{
+    uint8_t seid = 0;
+    uint16_t delay = 0;
+    KIRQL oldIrql;
+
+    if (Payload == NULL ||
+        avdtp_parse_delay_report(Payload, Length, &seid, &delay) != 0 ||
+        seid == 0) {
+        return;
+    }
+    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+    m_SinkDelayTenthMs = (ULONG)delay;
+    KeReleaseSpinLock(&m_StateLock, oldIrql);
 }
 
 BOOLEAN CA2dpSession::IsStreaming() const
@@ -727,6 +756,13 @@ void CA2dpSession::Run()
             RtlZeroMemory(&m_Config, sizeof(m_Config));
             RtlZeroMemory(&m_LdacConfig, sizeof(m_LdacConfig));
             RtlZeroMemory(&m_LhdcConfig, sizeof(m_LhdcConfig));
+            RtlZeroMemory(&m_SbcAdvertised, sizeof(m_SbcAdvertised));
+            RtlZeroMemory(&m_LdacAdvertised, sizeof(m_LdacAdvertised));
+            RtlZeroMemory(&m_LhdcAdvertised, sizeof(m_LhdcAdvertised));
+            m_HaveSbcAdvertised = FALSE;
+            m_HaveLdacAdvertised = FALSE;
+            m_HaveLhdcAdvertised = FALSE;
+            m_SinkDelayTenthMs = 0;
             KeReleaseSpinLock(&m_StateLock, oldIrql);
         }
 
@@ -767,6 +803,227 @@ void CA2dpSession::Run()
     }
 
     EadDiagRecord(EAD_DIAG_THREAD_EXIT, STATUS_SUCCESS, m_Attempt, 0);
+}
+
+static BOOLEAN EadSbcCfgEqual(const avdtp_sbc_caps_t *A,
+                              const avdtp_sbc_caps_t *B)
+{
+    return (A->sampling_freq == B->sampling_freq &&
+            A->channel_mode == B->channel_mode &&
+            A->block_length == B->block_length &&
+            A->subbands == B->subbands &&
+            A->allocation == B->allocation &&
+            A->min_bitpool == B->min_bitpool &&
+            A->max_bitpool == B->max_bitpool) ? TRUE : FALSE;
+}
+
+static BOOLEAN EadLdacCfgEqual(const avdtp_ldac_caps_t *A,
+                               const avdtp_ldac_caps_t *B)
+{
+    return (A->sampling_freq == B->sampling_freq &&
+            A->channel_mode == B->channel_mode) ? TRUE : FALSE;
+}
+
+static BOOLEAN EadLhdcCfgEqual(const avdtp_lhdc_caps_t *A,
+                               const avdtp_lhdc_caps_t *B)
+{
+    return (A->sampling_freq == B->sampling_freq &&
+            A->bitrate_and_depth == B->bitrate_and_depth &&
+            A->frame_len_and_version == B->frame_len_and_version &&
+            A->features == B->features &&
+            A->reserved == B->reserved) ? TRUE : FALSE;
+}
+
+/* Switch an already-open stream to a new KS stream format without closing
+ * it: AVDTP RECONFIGURE on the same codec (§8.9).  If the new stream format
+ * needs the same codec configuration (for example only the PCM bit depth
+ * changed, or a 192 kHz stream becomes 96 kHz while the codec stays at
+ * 96 kHz), no signalling is needed at all; only the encoder is reinitialised
+ * through a bumped ConfigSerial.  Returns FALSE when the stream should be
+ * closed and renegotiated (codec cannot carry the new format, or the sink
+ * rejected every candidate). */
+BOOLEAN CA2dpSession::TryReconfigure(_In_ ULONG Rate, _In_ ULONG Channels,
+                                     _In_ ULONG Bits, _In_ ULONG FormatSerial)
+{
+    uint8_t command[64];
+    uint8_t payload[64];
+    size_t payloadLength = 0;
+    int built;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    EAD_CODEC codec;
+    avdtp_sbc_caps_t sbcCfg;
+    avdtp_ldac_caps_t ldacCfg;
+    avdtp_lhdc_caps_t lhdcCfg;
+    KIRQL oldIrql;
+
+    if (Rate == 0 || Channels != 2 ||
+        (Bits != 16 && Bits != 24 && Bits != 32)) {
+        return FALSE;
+    }
+
+    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+    codec = m_Codec;
+    sbcCfg = m_Config;
+    ldacCfg = m_LdacConfig;
+    lhdcCfg = m_LhdcConfig;
+    KeReleaseSpinLock(&m_StateLock, oldIrql);
+
+    if (codec == EAD_CODEC_SBC) {
+        avdtp_sbc_caps_t candidates[EAD_MAX_SBC_CANDIDATES];
+        ULONG count;
+        ULONG ci;
+
+        if (!m_HaveSbcAdvertised) {
+            return FALSE;
+        }
+        count = EadBuildSbcCandidates(&m_SbcAdvertised, Rate, Channels,
+                                      candidates, EAD_MAX_SBC_CANDIDATES);
+        if (count == 0) {
+            return FALSE;
+        }
+        for (ci = 0; ci < count; ci++) {
+            if (EadSbcCfgEqual(&candidates[ci], &sbcCfg)) {
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                m_ConfigFormatSerial = FormatSerial;
+                m_ConfigSerial++;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+                return TRUE;
+            }
+            m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
+            built = avdtp_build_reconfigure_sbc(
+                        command + AVDTP_HDR_LEN,
+                        sizeof(command) - AVDTP_HDR_LEN,
+                        m_RemoteSeid, &candidates[ci]);
+            if (built <= 0 ||
+                avdtp_build_header(command, sizeof(command), m_Tl,
+                                   AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
+                                   AVDTP_SIG_RECONFIGURE) != 0) {
+                return FALSE;
+            }
+            built += AVDTP_HDR_LEN;
+            status = RequestResponse(AVDTP_SIG_RECONFIGURE, m_Tl, command,
+                                     (size_t)built, payload, sizeof(payload),
+                                     &payloadLength);
+            if (NT_SUCCESS(status)) {
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                m_Config = candidates[ci];
+                m_ConfigSerial++;
+                m_ConfigFormatSerial = FormatSerial;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+                return TRUE;
+            }
+            if (status != STATUS_NOT_SUPPORTED) {
+                return FALSE;
+            }
+        }
+        return FALSE;
+    }
+
+    if (codec == EAD_CODEC_LDAC) {
+        avdtp_ldac_caps_t next;
+        uint8_t sf;
+
+        if (!m_HaveLdacAdvertised) {
+            return FALSE;
+        }
+        sf = EadSelectLdacSf(Rate, m_LdacAdvertised.sampling_freq);
+        if (sf == 0) {
+            return FALSE;
+        }
+        next = ldacCfg;
+        next.sampling_freq = sf;
+        if (EadLdacCfgEqual(&next, &ldacCfg)) {
+            KeAcquireSpinLock(&m_StateLock, &oldIrql);
+            m_ConfigFormatSerial = FormatSerial;
+            m_ConfigSerial++;
+            KeReleaseSpinLock(&m_StateLock, oldIrql);
+            return TRUE;
+        }
+        m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
+        built = avdtp_build_reconfigure_ldac(
+                    command + AVDTP_HDR_LEN,
+                    sizeof(command) - AVDTP_HDR_LEN,
+                    m_RemoteSeid, &next);
+        if (built <= 0 ||
+            avdtp_build_header(command, sizeof(command), m_Tl,
+                               AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
+                               AVDTP_SIG_RECONFIGURE) != 0) {
+            return FALSE;
+        }
+        built += AVDTP_HDR_LEN;
+        status = RequestResponse(AVDTP_SIG_RECONFIGURE, m_Tl, command,
+                                 (size_t)built, payload, sizeof(payload),
+                                 &payloadLength);
+        if (!NT_SUCCESS(status)) {
+            return FALSE;
+        }
+        KeAcquireSpinLock(&m_StateLock, &oldIrql);
+        m_LdacConfig = next;
+        m_ConfigSerial++;
+        m_ConfigFormatSerial = FormatSerial;
+        KeReleaseSpinLock(&m_StateLock, oldIrql);
+        return TRUE;
+    }
+
+    if (codec == EAD_CODEC_LHDC) {
+        avdtp_lhdc_caps_t tries[2];
+        ULONG tryCount = 0;
+        ULONG ti;
+        avdtp_lhdc_caps_t cand;
+
+        if (!m_HaveLhdcAdvertised) {
+            return FALSE;
+        }
+        if (EadBuildLhdcCandidate(&m_LhdcAdvertised, Rate, Bits, TRUE, &cand)) {
+            tries[tryCount++] = cand;
+        }
+        if (EadBuildLhdcCandidate(&m_LhdcAdvertised, Rate, Bits, FALSE, &cand)) {
+            if (tryCount == 0 || !EadLhdcCfgEqual(&cand, &tries[0])) {
+                tries[tryCount++] = cand;
+            }
+        }
+        if (tryCount == 0) {
+            return FALSE;
+        }
+        for (ti = 0; ti < tryCount; ti++) {
+            if (EadLhdcCfgEqual(&tries[ti], &lhdcCfg)) {
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                m_ConfigFormatSerial = FormatSerial;
+                m_ConfigSerial++;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+                return TRUE;
+            }
+            m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
+            built = avdtp_build_reconfigure_lhdc(
+                        command + AVDTP_HDR_LEN,
+                        sizeof(command) - AVDTP_HDR_LEN,
+                        m_RemoteSeid, &tries[ti]);
+            if (built <= 0 ||
+                avdtp_build_header(command, sizeof(command), m_Tl,
+                                   AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
+                                   AVDTP_SIG_RECONFIGURE) != 0) {
+                return FALSE;
+            }
+            built += AVDTP_HDR_LEN;
+            status = RequestResponse(AVDTP_SIG_RECONFIGURE, m_Tl, command,
+                                     (size_t)built, payload, sizeof(payload),
+                                     &payloadLength);
+            if (NT_SUCCESS(status)) {
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                m_LhdcConfig = tries[ti];
+                m_ConfigSerial++;
+                m_ConfigFormatSerial = FormatSerial;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+                return TRUE;
+            }
+            if (status != STATUS_NOT_SUPPORTED) {
+                return FALSE;
+            }
+        }
+        return FALSE;
+    }
+
+    return FALSE;
 }
 
 void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut)
@@ -878,13 +1135,23 @@ void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut)
         {
             ULONG fmtSerial;
             ULONG cfgSerial;
+            ULONG fmtRate;
+            ULONG fmtChannels;
+            ULONG fmtBits;
             KIRQL oldIrql;
 
             KeAcquireSpinLock(&m_StateLock, &oldIrql);
             fmtSerial = m_FormatSerial;
             cfgSerial = m_ConfigFormatSerial;
+            fmtRate = m_FormatRate;
+            fmtChannels = m_FormatChannels;
+            fmtBits = m_FormatBits;
             KeReleaseSpinLock(&m_StateLock, oldIrql);
             if (fmtSerial != cfgSerial) {
+                if (TryReconfigure(fmtRate, fmtChannels, fmtBits, fmtSerial)) {
+                    EAD_DPF("AVDTP: stream reconfigured for new format\n");
+                    continue;
+                }
                 EAD_DPF("AVDTP: stream format changed, closing for renegotiation\n");
                 status = STATUS_SUCCESS;
                 break;
@@ -975,6 +1242,7 @@ void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut)
             avdtp_msg_type_t  replyType;
 
             if (signal == AVDTP_SIG_DELAY_REPORT) {
+                NoteDelayReport(payload, payloadLength);
                 replySignal = AVDTP_SIG_DELAY_REPORT;
                 replyType = AVDTP_MSG_RESPONSE_ACCEPT;
             } else {
@@ -1447,6 +1715,7 @@ NTSTATUS CA2dpSession::RequestResponse(_In_ uint8_t ExpectedSignal,
             return STATUS_CANCELLED;
         }
         if (signal == AVDTP_SIG_DELAY_REPORT) {
+            NoteDelayReport(Payload, payloadLength);
             replySignal = AVDTP_SIG_DELAY_REPORT;
             replyType = AVDTP_MSG_RESPONSE_ACCEPT;
         } else {
@@ -1643,58 +1912,58 @@ NTSTATUS CA2dpSession::Negotiate()
         }
 #endif
 
+        /* GET_ALL_CAPABILITIES returns every service capability (including
+         * Delay Reporting); fall back to GET_CAPABILITIES for sinks that
+         * reject it.  AVDTP 1.3 §8.8. */
         m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
         built = avdtp_build_seid_command(command, sizeof(command), m_Tl,
-                                         AVDTP_SIG_GET_CAPABILITIES, candSeid);
+                                         AVDTP_SIG_GET_ALL_CAPABILITIES,
+                                         candSeid);
         if (built <= 0) {
             continue;
         }
-
-        status = RequestResponse(AVDTP_SIG_GET_CAPABILITIES, m_Tl, command,
+        status = RequestResponse(AVDTP_SIG_GET_ALL_CAPABILITIES, m_Tl, command,
                                  (size_t)built, payload, sizeof(payload),
                                  &payloadLength);
+#ifdef EAD_BRINGUP_DIAG
+        if (NT_SUCCESS(status) && diagCapAllOff != 0 && payloadLength != 0 &&
+            diagCapAllLen + payloadLength <= sizeof(diagCapAllDump)) {
+            ULONG copyLen = (ULONG)payloadLength;
+            RtlCopyMemory(diagCapAllDump + diagCapAllLen, payload, copyLen);
+            diagCapAllDump[diagCapAllOff + 4] = (uint8_t)(copyLen & 0xFFu);
+            diagCapAllDump[diagCapAllOff + 5] =
+                (uint8_t)((copyLen >> 8) & 0xFFu);
+            diagCapAllLen += copyLen;
+        }
+#endif
+        if (!NT_SUCCESS(status)) {
+            m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
+            built = avdtp_build_seid_command(command, sizeof(command), m_Tl,
+                                             AVDTP_SIG_GET_CAPABILITIES,
+                                             candSeid);
+            if (built <= 0) {
+                continue;
+            }
+            status = RequestResponse(AVDTP_SIG_GET_CAPABILITIES, m_Tl, command,
+                                     (size_t)built, payload, sizeof(payload),
+                                     &payloadLength);
+#ifdef EAD_BRINGUP_DIAG
+            if (NT_SUCCESS(status) && diagCapOff != 0 &&
+                payloadLength != 0 &&
+                diagCapLen + payloadLength <= sizeof(diagCapDump)) {
+                ULONG copyLen = (ULONG)payloadLength;
+                RtlCopyMemory(diagCapDump + diagCapLen, payload, copyLen);
+                diagCapDump[diagCapOff + 4] = (uint8_t)(copyLen & 0xFFu);
+                diagCapDump[diagCapOff + 5] =
+                    (uint8_t)((copyLen >> 8) & 0xFFu);
+                diagCapLen += copyLen;
+            }
+#endif
+        }
         if (!NT_SUCCESS(status)) {
             lastCapsStatus = status;
             continue;
         }
-#ifdef EAD_BRINGUP_DIAG
-        if (diagCapOff != 0 && payloadLength != 0 &&
-            diagCapLen + payloadLength <= sizeof(diagCapDump)) {
-            ULONG copyLen = (ULONG)payloadLength;
-            RtlCopyMemory(diagCapDump + diagCapLen, payload, copyLen);
-            diagCapDump[diagCapOff + 4] = (uint8_t)(copyLen & 0xFFu);
-            diagCapDump[diagCapOff + 5] = (uint8_t)((copyLen >> 8) & 0xFFu);
-            diagCapLen += copyLen;
-        }
-        {
-            uint8_t allCmd[8];
-            uint8_t allPayload[512];
-            size_t allLen = 0;
-            int allBuilt;
-
-            m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
-            allBuilt = avdtp_build_seid_command(allCmd, sizeof(allCmd), m_Tl,
-                                                AVDTP_SIG_GET_ALL_CAPABILITIES,
-                                                candSeid);
-            if (allBuilt > 0) {
-                NTSTATUS allStatus = RequestResponse(
-                    AVDTP_SIG_GET_ALL_CAPABILITIES, m_Tl, allCmd,
-                    (size_t)allBuilt, allPayload, sizeof(allPayload), &allLen);
-                if (NT_SUCCESS(allStatus) && allLen != 0 &&
-                    diagCapAllOff != 0 &&
-                    diagCapAllLen + allLen <= sizeof(diagCapAllDump)) {
-                    ULONG copyLen = (ULONG)allLen;
-                    RtlCopyMemory(diagCapAllDump + diagCapAllLen, allPayload,
-                                  copyLen);
-                    diagCapAllDump[diagCapAllOff + 4] =
-                        (uint8_t)(copyLen & 0xFFu);
-                    diagCapAllDump[diagCapAllOff + 5] =
-                        (uint8_t)((copyLen >> 8) & 0xFFu);
-                    diagCapAllLen += copyLen;
-                }
-            }
-        }
-#endif
 
         if (avdtp_parse_capabilities(payload, payloadLength, &capabilities) != 0) {
             lastCapsStatus = STATUS_INVALID_BUFFER_SIZE;
@@ -1727,6 +1996,8 @@ NTSTATUS CA2dpSession::Negotiate()
                         ldacSeid = candSeid;
                         ldacScore = score;
                         haveLdac = TRUE;
+                        m_LdacAdvertised = *ldac;
+                        m_HaveLdacAdvertised = TRUE;
                     }
                 }
             }
@@ -1774,6 +2045,8 @@ NTSTATUS CA2dpSession::Negotiate()
                         lhdcSeid = candSeid;
                         lhdcScore = score;
                         haveLhdc = TRUE;
+                        m_LhdcAdvertised = *lhdc;
+                        m_HaveLhdcAdvertised = TRUE;
                     }
                 }
             }
@@ -1792,6 +2065,8 @@ NTSTATUS CA2dpSession::Negotiate()
                     if (!haveSbc ||
                         sbc->max_bitpool > sbcAdvertised.max_bitpool) {
                         sbcAdvertised = *sbc;
+                        m_SbcAdvertised = *sbc;
+                        m_HaveSbcAdvertised = TRUE;
                         sbcSeid = candSeid;
                         haveSbc = TRUE;
                     }

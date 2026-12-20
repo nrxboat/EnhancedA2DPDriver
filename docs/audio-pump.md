@@ -10,7 +10,10 @@ confirmed normal by the user.  **0.1.0.41 adds integer decimation** for
 higher-rate KS streams (verified on hardware 2026-12-21: OPPO SBC 192 kHz
 stream → 48 kHz 4:1, 96 kHz → 48 kHz 2:1; LHDC 192 kHz exact regression;
 W820NB LDAC 192 kHz → 96 kHz 2:1, 990 kbps, `failed=0`; 1 kHz test tone
-confirmed audible normal by the user).
+confirmed audible normal by the user).  **0.1.0.42** negotiates with
+GET_ALL_CAPABILITIES (GET_CAPABILITIES fallback), reconfigures the open stream
+in place with AVDTP RECONFIGURE when the KS format changes (same codec), and
+parses sink DELAY_REPORT values into `EAD_STATUS.SinkDelayTenthMs`.
 
 This is the last software piece between a WASAPI client and the headset: the
 SBC codec and the media packetiser are now compiled **into the kernel driver**
