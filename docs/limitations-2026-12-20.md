@@ -67,7 +67,7 @@
 ### 2.5 命名与所替代产品的命名过近 —— 已解决
 
 - 2026-12-20 已完整改名为 **Enhanced A2DP Driver (EAD)**：驱动/服务 `EadA2dp`、
-  控制设备 `\.\EadCtl`、配置应用 `EadConfig`、配置目录 `%LOCALAPPDATA%\EAD`、
+  控制设备 `\\.\EadCtl`、配置应用 `EadConfig`、配置目录 `%LOCALAPPDATA%\EAD`、
   AUMID `EnhancedA2dpDriver.Config`、快捷方式 `Enhanced A2DP Driver 配置.lnk`。
 - `LdacEqmid` 仍保留为 Sony `libldac` API 术语（`ldacBT.h` 的 eqmid），不属于旧产品命名。
 
