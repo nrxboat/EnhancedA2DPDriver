@@ -2,6 +2,7 @@
 
 Written 2026-10-16 at the end of a long session, for whoever picks this up next.
 Read this first, then `docs/portcls-skeleton-plan.md` and `docs/brb-l2cap-contract.md`.
+Current gaps and improvement order (0.1.0.30, 2026-12-20): `docs/limitations-2026-12-20.md`.
 
 ---
 

@@ -194,7 +194,8 @@ pnputil /add-driver EadA2dp.inf /install
 | **M5** | LC3（LE Audio 路径） | ⬜ |
 
 现状细节、已踩过的坑（`HANDOFF.md` §7）与下一步见 [`HANDOFF.md`](HANDOFF.md)；
-最新一次审核与根因结论见 [`docs/code-review-2026-12-20.md`](docs/code-review-2026-12-20.md)。
+最新一次审核与根因结论见 [`docs/code-review-2026-12-20.md`](docs/code-review-2026-12-20.md)；
+已知不足与改进优先级见 [`docs/limitations-2026-12-20.md`](docs/limitations-2026-12-20.md)。
 
 ### M1 绑定问题 —— 已解决（原为成败点）
 
@@ -272,4 +273,4 @@ completedMinusPlayedOutInUs   已确认、耳机尚未播
   不复制任何第三方实现的代码、数据表或常量。
 - 配置应用界面遵循 Microsoft Fluent / WinUI 3 设计规范，图标为项目自绘，造型参考
   Microsoft Fluent UI System Icons（MIT）。
-- SBC/AAC-LC/LC3 编码器按公开规范独立实现。
+- SBC 编码器按公开规范独立实现；AAC-LC / LC3 尚未实现（见 M3 / M5）。
