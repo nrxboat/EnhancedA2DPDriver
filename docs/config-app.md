@@ -1,0 +1,184 @@
+# 配置应用与控制接口（0.1.0.24）
+
+目标：不看注册表诊断值，也能在普通用户权限下查看当前码流状态并切换编码器偏好、
+LDAC 质量档和测试音。
+
+## 驱动控制接口
+
+驱动在 `StartDevice` 创建一个独立的控制设备（不是 PortCls FDO，因此可以使用自己的
+安全描述符，普通用户无需管理员即可打开）：
+
+```
+内核设备名    \Device\EadCtl
+Win32 路径    \\.\EadCtl
+SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
+```
+
+- 设备在 PnP `IRP_MN_REMOVE_DEVICE` 时注销符号链接并删除；控制设备持有一份
+  `CAdapterCommon` 引用，移除时先拆除控制设备再释放 adapter common。
+- `DriverEntry` 在 `PcInitializeAdapterDriver` 之后保存 PortCls 原先的
+  `IRP_MJ_CREATE` / `IRP_MJ_CLEANUP` / `IRP_MJ_CLOSE` / `IRP_MJ_DEVICE_CONTROL`
+  分发函数，并用包装函数替换：只有控制设备的请求由本模块处理，其他设备对象
+  （KS 滤波器、PortCls 内部对象）仍链到原处理函数。
+- 接口契约在 `include/ead_ioctl.h`（驱动与 C 测试共用；C# 应用在
+  `app/EadConfig/EadNative.cs` 中镜像同样的布局和常量）。
+  `test/ioctl_contract_test.c` 校验结构大小（CONFIG 48 / STATUS 124 / 内部
+  snapshot 72 字节）和三个 `CTL_CODE` 数值（0.1.0.25 起 STATUS 增加
+  `BitsPerSample` 字段，占用原 Reserved 槽位，结构大小不变）。
+
+| IOCTL | 代码 | 输入 | 输出 |
+|---|---|---|---|
+| `IOCTL_EAD_GET_STATUS` | `0x00226000` | — | `EAD_STATUS` |
+| `IOCTL_EAD_SET_CONFIG` | `0x0022E004` | `EAD_CONFIG` | 可选的当前 `EAD_CONFIG` |
+| `IOCTL_EAD_GET_CONFIG` | `0x00226008` | — | `EAD_CONFIG` |
+
+所有 IOCTL 都是 `METHOD_BUFFERED`，结构全部由 `ULONG` 组成并带 `Size`/`Version`
+校验（版本 1）。`SET_CONFIG` 校验取值范围：`PreferredCodec` 0..2，`LdacEqmid`
+0..2，`TestTone` 0..1；非法组合返回 `STATUS_INVALID_PARAMETER`，结构版本不符返回
+`STATUS_REVISION_MISMATCH`。
+
+### 配置语义
+
+`EAD_CONFIG`：
+
+- `PreferredCodec`：0 = 自动（优先 LDAC，失败回退 SBC）；1 = 仅 SBC；2 = 仅 LDAC。
+  在下一次 AVDTP 协商（建立新流）时生效。R5 下停止播放约 2 秒后会话关闭流，
+  重新播放即重新协商。
+- `LdacEqmid`：0 = HQ（44.1 kHz 909 kbps）、1 = SQ（606 kbps）、2 = MQ（303 kbps）、
+  3 = 自动 ABR（从 HQ 开始，按链路健康度每秒评估并在 HQ/SQ/MQ 间升降，
+  见 `docs/audio-pump.md` 0.1.0.27）。手动档位在流运行中约 1 秒内通过
+  `ldacBT_set_eqmid()` 切换；ABR 模式下 `LdacEqmidInUse` 显示实际档位。
+  选择“仅 SBC”时应用会提示：SBC 仅支持 44.1/48 kHz（96 kHz 格式下无声）。
+- `TestTone`：1 = 用泵内生成的 1 kHz 方波替换 WaveRT 缓冲内容，下一帧即生效；
+  用于不播放音乐时验证链路。
+
+驱动只在内存中保存配置，PnP 重新启动后恢复默认（自动 / HQ / 测试音关）。
+应用把配置保存到 `%LOCALAPPDATA%\EAD\config.json`，启动并在控制设备
+可用时自动 `SET_CONFIG` 下发。
+
+`-diag` 构建中的原有旋钮仍可用：`M2ForceSbc=1` 强制仅 SBC；
+`M2LdacEqmid=0/1/2` 在设置时覆盖应用配置（未设置时使用应用配置）。
+
+### 状态快照
+
+`EAD_STATUS` 汇总：
+
+- 会话：`Streaming`、`NegotiatedCodec`（0 无 / 1 SBC / 2 LDAC）、`SampleRate`、
+  `Channels`、`Attempts`；泵快照另带 `BitsPerSample`（端点打开的 PCM 位深
+  16/24）。0.1.0.28 起还带 `StreamRate` / `StreamChannels` / `StreamBits`
+  （泵告知会话的 KS 流格式，未协商成功时也可用），应用在空闲状态也能显示
+  当前 Windows PCM 格式，并在“仅 SBC + 非 44.1/48 kHz”时给出明确提示。
+- 驱动当前配置：`PreferredCodec`、`LdacEqmidConfig`、`TestTone`。
+- 泵/编码器：`PumpConfigured`、`EncoderCodec`、`BitrateKbps`、`LdacEqmidInUse`、
+  `Frames`、`PacketsSent`、`PacketsFailed`、`FramesPerSec`、`MaxLagMs`、`Resyncs`、
+  `SendMaxUs`、`SendAvgUs`、`WakesPerSec`、`ConfigStatus`（末次编码器配置
+  NTSTATUS，0 正常）。
+
+泵不直接暴露对象给 IOCTL：`CAudioPump` 在启动/停止、配置尝试和每秒统计时把
+`EAD_PUMP_SNAPSHOT` 发布到 `CAdapterCommon` 的自旋锁保护区，IOCTL 只读该副本，
+避免控制设备与音频流生命周期竞争。
+
+## 应用
+
+`app/EadConfig/`：C# + .NET 8 + WinUI 3，unpackaged 且 self-contained
+（`WindowsPackageType=None`，`WindowsAppSDKSelfContained=true`；依赖
+`Microsoft.WindowsAppSDK 1.8.260921001` 与 `Microsoft.Windows.SDK.BuildTools
+10.0.26100.9457`）。
+
+界面（2026-12-20 按 Windows 11 / Fluent 设计规范重做）：
+
+- 参考 Microsoft Learn 的 [Design guidelines — Windows apps](https://learn.microsoft.com/windows/apps/design/guidelines-overview)
+  与 [Guidelines for app settings](https://learn.microsoft.com/windows/apps/design/app-settings/guidelines-for-app-settings)
+  （以及 [Mica material](https://learn.microsoft.com/windows/apps/design/style/mica)、
+  [Typography in Windows](https://learn.microsoft.com/windows/apps/design/signature-experiences/typography)）：
+  Mica 作为窗口底层材质 + 透明自定义
+  标题栏（`ExtendsContentIntoTitleBar`/`SetTitleBar`），卡片使用系统
+  `CardBackgroundFillColorDefaultBrush`/`CardStrokeColorDefaultBrush`、8 px 圆角，
+  单列滚动、最大宽度 1000 epx，4 px 间距节奏，Segoe UI Variable 类型层级
+  （Title / BodyStrong / Body / Caption），所有颜色使用主题资源（Light/Dark 均适配，
+  标题栏按钮颜色随 `ActualTheme` 更新）。
+- 应用图标（2026-12-20 重做）：按 Microsoft「Design guidelines for Windows app
+  icons」与 Fluent 产品图标思路绘制——透明底单一物体隐喻：冷灰蓝头梁、Fluent 蓝
+  双色耳罩、橙色三段声波条，不使用通用的圆角底板 + 白色图形。造型与配色参考
+  [Microsoft Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons)（MIT，`Headphones Color`、`Headphones Sound
+  Wave`）和 Windows 11 自带应用（设置、录音机、媒体播放器、WinUI 3 Gallery），
+  图形为本项目自绘。`Assets/EadConfig.ico` 含
+  16/20/24/32/40/48/64/128/256 九个帧：16 px 用两段声波的
+  `EadIcon.micro.svg`（三段在小尺寸下会糊成一块），20/24 px 用去掉双色壳层
+  与投影并加粗的 `EadIcon.small.svg`，32 px 及以上用完整版
+  `EadIcon.svg`。`Assets/AppIcon.png`（256 px 完整版）与
+  `Assets/AppIconTitleBar.png`（256 px 小尺寸加粗版，供 28 px 自定义标题栏在
+  Mica 深/浅背景上使用）由 `build_icons.py` 一并生成。
+  `<ApplicationIcon>` 把 ICO 嵌入 exe；`MainWindow.ApplyWindowIcon()` 调用
+  `AppWindow.SetIcon()` 设置窗口图标；`App` 构造函数调用
+  `SetCurrentProcessExplicitAppUserModelID("EnhancedA2dpDriver.Config")`，给未打包应用
+  固定的任务栏身份——否则 Windows 按 exe 路径分组并缓存旧任务栏图标，重建 exe
+  后任务栏仍会显示旧图标。自定义标题栏用 `AppIconTitleBar.png` 替换原来的
+  AccentFill 蓝牙 `FontIcon`。桌面快捷方式 `Enhanced A2DP Driver 配置.lnk` 的
+  `IconLocation` 指向 `…\win-x64\Assets\EadConfig.ico,0`（不再指向 `exe,0`，
+  避免 Explorer 对旧 exe 图标的缓存）。矢量源与重建脚本在
+  `Assets/icon-src/`（Python + Pillow，用 Edge/Chrome headless 栅格化；
+  `Assets/icon-src` 已从 WinUI 默认的 `Assets/**` Content 中移除）。
+- 页头：页面标题 + 右侧连接状态胶囊（绿点已连接 / 红点未连接，Tooltip 显示
+  控制设备路径或错误）；无管理员权限说明保留在页脚。
+- 当前状态卡：大号当前编码（LDAC/SBC/无）+ 传输中/空闲徽章、编码格式摘要行
+  （采样率/码率/PCM 输入位深）、两列键值信息（PCM 输入格式、LDAC 使用中质量档、
+  编码器配置状态、控制设备配置），底部为 `InfoBar` 状态提示（空闲=Informational，
+  LDAC 传输中=Success，SBC+不支持采样率/协商失败=Warning/Error）。
+- 设置区：以 SettingsCard 风格卡片呈现「首选编码器」「LDAC 质量」「测试音」。
+  按设置页规范取消独立“应用”按钮，更改立即 `SET_CONFIG` 并保存到
+  `%LOCALAPPDATA%\EAD\config.json`（成功/警告/失败通过 `InfoBar` 反馈，
+  成功 3 秒后自动收起）；驱动控制设备未连接时先在本地保存，连接恢复后自动下发。
+  页脚提供「打开 Windows 声音设置」HyperlinkButton（`ms-settings:sound`）。
+- 实时统计卡：帧率、最大延迟、唤醒/秒、发送耗时平均/最大、Resync、累计编码帧、
+  已发/失败包、协商尝试次数，3 列网格；每秒轮询一次（每次打开/关闭控制设备，
+  PnP 禁用/重启用时自动重连）。
+- 交互验证（2026-12-20，驱动仍为 0.1.0.30，仅应用改动）：深色/浅色主题截图
+  检查通过；用 UI Automation 切换「仅 SBC → 仅 LDAC」、LDAC 质量
+  `ABR → HQ`、测试音开→关，驱动 `GET_CONFIG`/`config.json` 均即时变化并恢复为
+  `ldac / hq / 测试音关`。应用图标验证（2026-12-20，仅应用改动）：exe 内
+  `PrivateExtractIcons` 可提取全部 9 个尺寸帧（16 px 为两段声波、20/24 px 为
+  加粗三段、32 px 以上为完整版），运行中窗口 `WM_GETICON` 返回 40×40 图标句柄，
+  深色主题标题栏、桌面快捷方式和通过快捷方式启动后的任务栏按钮截图均显示新图标
+  （任务栏按钮在加显式 AUMID 前曾命中 Explorer 的旧图标缓存）。
+
+构建：
+
+```bat
+EadA2dp\app\build-app.bat
+```
+
+产物：
+
+```
+app\EadConfig\bin\x64\Release\net8.0-windows10.0.19041.0\win-x64\EadConfig.exe
+```
+
+（整个输出目录 200+ MB，因为包含自包含 .NET 与 Windows App SDK 运行库；
+`bin/` 与 `obj/` 已加入 `.gitignore`。）
+
+命令行契约/联调工具：`test\build-ioctl-test.bat` → `test\build\ioctl_contract_test.exe`
+（无参数校验契约；`--live` 读取配置与状态；`--set P E T` 下发配置）。
+
+## 硬件验证（2026-12-20，0.1.0.24）
+
+- 0.1.0.24 安装后服务 Running、节点绑定正常；普通权限运行
+  `ioctl_contract_test.exe --live` 成功打开 `\\.\EadCtl`，读到默认配置
+  （auto / HQ / 测试音关）与状态结构，证明 SDDL 无需管理员即可访问。
+- 配置应用界面显示正常；在应用中把 LDAC 质量切到 SQ 后，驱动侧
+  `GET_CONFIG` 变为 `eqmid=1`，诊断值 `M2LdacEq 1` / `M2LdacBitrate 606` /
+  `M2PumpConfig 0xAC440201`，流保持 LDAC 44.1 kHz 立体声，`M2Failed 0`、
+  `M2Rate 344`、`M2LagMs 3`；切回后设置持久化到
+  `%LOCALAPPDATA%\EAD\config.json`。
+- 用户确认：SQ 声音正常；测试音开关正常；首选编码器切“仅 SBC”后显示 SBC
+  并正常出声，切回“自动”重新播放回到 LDAC；关闭重开应用后 SQ 设置保留并
+  自动下发。
+- 小修正：`AppSettings` 的计算属性加 `[JsonIgnore]`，`config.json` 只保留
+  `PreferredCodec` / `LdacQuality` / `TestTone` 三项。
+- 0.1.0.27 硬件验证：应用新增“自动（ABR）”档可正常下发并在流中看到
+  HQ（990 kbps）→ SQ（660 kbps）→ HQ（990 kbps）的自动变化（配合
+  `-diag` 旋钮 `M2AbrForceBad=1/0`）。
+- 桌面快捷方式：`Enhanced A2DP Driver 配置.lnk` 指向应用构建输出
+  `app\EadConfig\bin\x64\Release\net8.0-windows10.0.19041.0\win-x64\EadConfig.exe`，
+  `IconLocation` 指向同目录 `Assets\EadConfig.ico,0`
+  （通过 `app\build-app.bat` 重新构建后路径不变）。

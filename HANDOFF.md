@@ -1,0 +1,403 @@
+# HANDOFF — Enhanced A2DP Driver (EAD)
+
+Written 2026-10-16 at the end of a long session, for whoever picks this up next.
+Read this first, then `docs/portcls-skeleton-plan.md` and `docs/brb-l2cap-contract.md`.
+
+---
+
+## 1. What this project is, and the source rules
+
+A **from-scratch Windows A2DP source driver**, built from public specifications and
+public Microsoft libraries. The goal is to give Windows better Bluetooth audio
+codecs than the in-box stack offers.
+
+**Source rules — do not cross them:**
+
+- Protocol constants, message layouts and codec tables come from public Bluetooth SIG
+  specifications (A2DP 1.3.2/1.4 incl. SBC Annex B, AVDTP 1.3), Microsoft public
+  documentation / WDK headers, and public Microsoft samples
+  (`microsoft/Windows-driver-samples` / `sysvad`, MIT).
+- LDAC uses the unmodified AOSP `libldac` (Apache-2.0) submodule.
+- **Do not copy code, tables, or constants from any third-party implementation.**
+  Behavior/architecture notes are for interoperability only.
+
+---
+
+## 2. State at a glance
+
+| Thing | Status |
+|---|---|
+| Can we take the A2DP device node from in-box `BthA2dp`? | **YES — measured, not inferred** |
+| Codec availability | LDAC (Apache-2.0) ✅, LC3 (Apache-2.0) ✅, aptX/HD (LGPL) ⚠️, SBC (spec) ✅, aptX LL ❌, LHDC ❌ |
+| LDAC encoder building on Windows | ✅ `ldacBT_enc.lib` |
+| SBC 2-frames-per-packet (0.1.0.30) | ✅ **PASSED on hardware 2026-12-20**: 48 kHz SBC at 375 single-frame packets/s showed BRB stalls (`M2SendMaxUs 8704`, avg 518 µs); two-frame packets (247 bytes, count 2, timestamp +256, `M2Frames 19500 / M2Sent 9749`) dropped SendMax to 217 µs / avg 101 µs, `M2Wakes 973`, `M2Failed 0`, and the user confirmed the occasional pops disappeared. `M2SbcFrames=1/2` diag override for A/B. |
+| Stream-format status + script hardening (0.1.0.28/0.1.0.29) | ✅ **installed/verified enough**: endpoint formats stay 16/24-bit × 44.1/48/96 kHz (88.2 kHz was tried in 0.1.0.28 and removed — the EDIFIER W820NB does not advertise 88.2 in its LDAC mask, so it produced no matching codec / STATUS_NOT_SUPPORTED); `EAD_STATUS` reports `StreamRate/Channels/Bits` (desired KS format, used by the app for idle display and SBC-vs-96k / unsupported-rate hints); `run-m1-test.ps1` uses `pnputil /restart-device` (no persistent Disable-PnpDevice) and stops with reboot instructions when `setupapi.dev.log` shows `CR_REMOVE_VETOED` / reboot needed. `docs/audio-pump.md` 0.1.0.28/29 |
+| LDAC ABR (0.1.0.27) | ✅ **PASSED on hardware 2026-12-20**: config `LdacEqmid=3` (app "自动（ABR）") accepted; at 48 kHz/24-bit LDAC started at HQ 990 kbps; `M2AbrForceBad=1` stepped down to SQ (660 kbps, mixed 2-frame-HQ/3-frame-SQ packets) and clearing it recovered to HQ 990 kbps with 0 failed sends. `CAudioPump::AbrTick` steps down on failed sends/resyncs/send>5 ms/avg>1.5 ms/fps<75%, steps up after 20 healthy seconds (2-window warmup); manual HQ/SQ/MQ and `M2LdacEqmid` override still work. App shows PCM input vs Bluetooth codec format separately and hints that SBC is 44.1/48 kHz only. Note: a pnputil driver update can be vetoed by query-remove (`CR_REMOVE_VETOED`) and requires a reboot to swap the running image. `docs/audio-pump.md` 0.1.0.27 |
+| High-rate endpoint formats (0.1.0.25/0.1.0.26) | ✅ **PASSED on hardware 2026-12-20**: `Tables.h` advertises 16/24-bit × 44.1/48/96 kHz stereo; pump Start calls `CA2dpSession::SetStreamFormat` and negotiation matches the stream rate (LDAC uses the exact sampling mask bit, SBC only 44.1/48 with 24→16 conversion in the pump; format change closes and renegotiates the stream); LDAC S16/S24/S32, test tone/level format-aware, IOCTL status adds `BitsPerSample` (snapshot 72 B). 0.1.0.26 implements full `DataRangeIntersection` so Sound settings exposes 24-bit formats. Verified: 16-bit 96k LDAC 990 kbps; 24-bit 96k (`M2PumpStream 96000/2/24`, 990 kbps, 750 fs/s, 4 input frames/packet, 0 failed, 0 resyncs) and 24-bit 48k sound normal. `docs/audio-pump.md` |
+| Config interface + app (0.1.0.24) | ✅ **PASSED on hardware 2026-12-20**: control device `\\.\EadCtl` (SDDL allows authenticated users read/write, no admin) with `IOCTL_EAD_GET_STATUS/GET_CONFIG/SET_CONFIG` (`include/ead_ioctl.h`, 48/124-byte structs; `test/ioctl_contract_test.c` checks sizes and CTL_CODE values); `DriverEntry` wraps PortCls create/cleanup/close/device-control dispatch and chains non-control devices back; session honours preferred codec (auto/SBC/LDAC), pump honours LDAC quality (live via `ldacBT_set_eqmid`) and test tone; pump publishes status snapshots under a spin lock. App: `app/EadConfig` (C# .NET 8 + WinUI 3 unpackaged self-contained, config persisted in `%LOCALAPPDATA%\EAD\config.json`); UI reworked 2026-12-20 to Fluent/Windows 11 guidance (Mica + custom title bar, card layout, status InfoBar, immediate apply, sound-settings link; Fluent transparent-background headphone+sound-wave app icon (size-specific 16/20/24 px variants) embedded in exe, window icon, title bar, desktop shortcut and taskbar (explicit AUMID `EnhancedA2dpDriver.Config` avoids Explorer stale-icon cache); app-only change, driver stays 0.1.0.30). `docs/config-app.md` |
+| LDAC in the driver (M3) | ✅ **PASSED on hardware 2026-12-20 (0.1.0.23)**: `M2Codec 2`, 44100 Hz stereo, `M2LdacStatus 0`, `M2LdacBitrate 909` (HQ), `M2Frames 6237`/`M2Sent 3118`, `M2Failed 0`, 673-byte packets (RTP seq/ts +256, payload header 0x02, frame headers `AA 15 18`), user confirms normal sound. Vendored libldac compiled into the kernel (`LdacSupport.c` supplies malloc/calloc/free + CRT stubs; FP state saved around init/encode); AVDTP scans every idle audio SNK SEP, prefers LDAC (44.1 kHz stereo/dual) and falls back to SBC; media channel MTU 679. `docs/audio-pump.md` 0.1.0.23 |
+| AVDTP signalling layer | ✅ written, compiles, byte-literal conformance-tested (§5 item 1 resolved) |
+| SBC encoder | ✅ **written and round-trip verified 2026-10-24** — `src/sbc_encoder.c` + `src/sbc_tables.c`, six configs pass against an independently written spec decoder (`test/sbc_test.c`), SNR 46–70 dB, gain 1.0000, codec delay 9·M+1 samples. `docs/sbc-implementation.md` |
+| A2DP media packetisation | ✅ **written and byte-literal tested 2026-10-24** — `src/a2dp_media.c`: RFC 3550 12-byte RTP header + Figure 4.3 payload header, one SBC frame per packet, fragmentation with equal-size fragments when the L2CAP MTU is tight (`test/a2dp_media_test.c`) |
+| Bluetooth transport + AVDTP session (M2a) | ✅ **PASSED on hardware 2026-10-24** — `M2Stage=12` (streaming) with `M2Info0=1` (remote SEID) and `M2Info1=52` (bitpool, the sink's advertised maximum), while the session retried 131 times before the headset became reachable (the retry loop works). Path: QI profile interface → `IOCTL_INTERNAL_BTH_SUBMIT_BRB` → signalling channel → DISCOVER → GET_CAPABILITIES → SET_CONFIGURATION → OPEN → transport channel → START. 0.1.0.6 fixed the rejected open (`ConfigIn.Mtu` is Min/**Preferred**/Max and Preferred was zero → `0xC000000D`); it also retries the open with a minimal BRB as a bisect. `docs/bth-transport.md` records the finding |
+| Full code review (2026-10-24) | ✅ **A1–A4, B7–B9, C10–C14 fixed; B5 deferred to the pump; B6 needs hardware** — findings in `docs/code-review-2026-10-24.md`, per-item fix report for external audit in `docs/fix-report-2026-10-24.md`, and the third-party re-audit with its 9 findings in `docs/fix-audit-2026-10-24.md`. Fixed a notification-list race (A1), a divide-by-zero reachable from a malformed WAVEFORMATEX (A2), AVDTP transaction-label matching (A3), BRB cancellation on teardown (A4), peer-command replies (B7), `/GS-` (B8), dead WPP INF values (B9); re-audit follow-ups: ABORT acknowledgements per §8.16.2 (F1), analyzer script repaired + every project file now passes `/analyze` warning-free (F2/F3/F6) |
+| Version control | ✅ **git repo since 2026-10-24** — initial import + review fixes; `.gitignore` keeps local reference material (`_tools/`), build output and the test PFX out of history; vendored `libldac` is a pinned submodule |
+| Audio pump (M2c) | ✅ **WORKS on hardware (0.1.0.19, 2026-12-20): AVDTP negotiation → 344 SBC frames/s → clean audio through the headset** (`M2Resyncs 0`, `M2LagMs 3`, `M2Wakes 975`, send 60 µs avg). The long crackle hunt, four stacked causes: (1) **SBC CRC-8** did not match A2DP Figure 12.2 (review R1, fixed 0.1.0.16 — sink rejected every frame); (2) **WaveRT notification timer** fired once per second instead of once per millisecond (R2, fixed 0.1.0.16); (3) **pump woke at the 15.6 ms system tick** so it sent 5-frame bursts with gaps (0.1.0.17 — high-resolution 1 ms EX_TIMER + position refresh); (4) **pump read the WaveRT block the engine was recycling**, then a resync set the read position at an unaligned byte offset (0.1.0.18 read half a notification block ahead; 0.1.0.19 rounds every `m_Encoded` to `nBlockAlign` and resyncs only when the play cursor nears the end of the encoder's block). Also fixed in 0.1.0.16: R4 pending-BRB bookkeeping (8-slot table). History: **integrated; first hardware run silent, cause found** — per-stream thread consumes the WaveRT cyclic buffer at the position the KS client sees, `sbc_encode_frame` (with `KeSaveFloatingPointState`) → `a2dp_media_pack_frame` → `SendMedia`. Instrumented counters showed the engine rendering **48 kHz** while AVDTP negotiated **44.1 kHz** (`M2PumpStatus 0xC0000001`, `M2PumpStream 0xBB800210`, `M2PumpConfig 0xAC440234`); the endpoint advertised 44.1–48 kHz and mono, so the engine was free to pick a rate the codec cannot carry. Fixed in 0.1.0.8 by advertising **44.1 kHz stereo only** (`driver/Tables.h`) to match the session's preference. `docs/audio-pump.md`; no resampler by design. R5 (stream lifecycle follows audio state) and the JOINT_STEREO default are in 0.1.0.20 (awaiting hardware confirmation) |
+| Driver skeleton | ✅ **written and building** — `driver/*.cpp` + `build-driver.bat`; `EadA2dp.sys` links clean (0 warnings), Inf2Cat errors None |
+| First live load (M1) | ✅ **PASSED 2026-10-23** — three bugs fixed: miniport→port unknown for `PcRegisterPhysicalConnection`; missing creator `AddRef` on `CAdapterCommon` (the four crashes); portcls's kernel `IID_IUnknown` ≠ COM-standard (fixed by handing out the port pointer + accepting both IUnknown values in our QIs).  Hardware: service **Running**, BthA2dp stopped, endpoint "扬声器 (Enhanced A2DP Driver…)" — `docs/crash-investigation.md` §7 addendum |
+| BRB/L2CAP contract | ✅ documented in `docs/brb-l2cap-contract.md` |
+| Build toolchain | ✅ WDK 10.0.26100 installed |
+| Dev machine | ✅ restored (2026-10-16: `recover-now.ps1` in Safe Mode — verifier reset, package+service deleted, test signing off; audio on in-box BthA2dp). Retest is **user-gated**; re-arm with `instrument.ps1` only when approved |
+
+---
+
+## 3. The architecture, in one paragraph
+
+Windows creates a PnP device node for a paired headset's A2DP AudioSink service, with
+compatible ID `BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}`. Microsoft's in-box
+`BthA2dp.sys` binds it. **A third-party INF declaring that same ID wins the node** —
+proven. Our replacement driver then owns the audio endpoint and the whole
+AVDTP/L2CAP path. This binding mechanism follows Microsoft's published A2DP source INF
+and Windows Bluetooth driver documentation.
+
+---
+
+## 4. Validated facts — do not re-derive these
+
+**Binding (M1) — the load-bearing result of the whole project.**
+A minimal WDM stub (`test/bindtest.sys`) declaring that ID in its INF model line
+**fully replaced** the in-box driver. Final measured state:
+
+```
+Win32_SystemDriver:  BindTest Running/Started=True   BthA2dp Stopped/Started=False
+device node:         Service=BindTest  DriverNodeStrongName=oem4.inf:...:BindTest_Install:1.0.0.0:...
+                     ProblemCode=0
+```
+
+The `DriverVer` tie-break went our way as predicted: ours `10/13/2026` vs Microsoft's
+`03/31/2024`. Also established: **PnP loads the driver with no KS filter registration at
+all**, so the audio/KS layer can be added incrementally.
+
+**AVDTP SBC wire format — settled and byte-verified (2026-10-16).** LOSC is the
+length of everything after the LOSC octet (AVDTP 1.3 §8.20.2), so the SBC media
+codec element is `07 06 00 00 <SF|CM> <BL|SB|AM> <min> <max>` — the Media Type|RFA
+octet (0x00) and the Media Codec Type octet (0x00) are inside LOSC (Table 8.52,
+A2DP 1.3.2 §4.3.2 Figure 4.1). AAC is `07 08 00 02 …`; vendor (LDAC) is
+`07 0A 00 FF …`. The service category is a **full octet** (`0x07`), not a shifted
+field. Verified against the spec text, sysvad (`CorrectLosc() = 6`), and the
+disassembly of the in-box `BthA2dp.sys` (10.0.26100.9711, sha256 `c7ac7b6f…`,
+three element-build sites). Guarded by the byte-literal vectors in
+`test/avdtp_ldac_test.c` (34 checks, /W4 clean).
+
+**Microsoft's in-box A2DP driver is not SBC-only.** `BthA2dp.sys` strings include
+`BluetoothAacEnable`, `AacOutputBitrate`, `AacUse48kHz`, `AacNumberOfChannels`,
+`eBluetoothAptxEnable`, `BluetoothAptXAdaptiveEnable`. **No LDAC at all.** So the real
+gap is LDAC, which is exactly what the target headset (EDIFIER W820NB 双金标版) supports.
+
+**Microsoft's `BthA2dp.sys` design**, recovered from imports and trace strings:
+classic WDM + **raw KS** (`KsCreateFilterFactory`, no `portcls.sys`, no WDFLDR). Data
+moves via a class `CPcmPin` with a **timer/DPC-driven pump** (`SetTimer`, `Timer DPC`,
+`Pump`) walking KS leading-edge stream pointers — **not DMA**. Latency is tracked as
+three deltas: `writtenMinusSubmittedInUs`, `submittedMinusCompletedInUs`,
+`completedMinusPlayedOutInUs`, with a congestion backoff controller
+(`BackoffIncrement/Decrement/Floor*`, `StabilityIncrement`, `L2capOverflow`). **This
+buffering/clock-drift engineering is the real content of this product, not the codecs.**
+
+**Registry/AVDTP contract:** `HKLM\SYSTEM\CurrentControlSet\Control\Bluetooth\Audio\A2dp\{Source,Sink}`
+and `...\Audio\AVRCP\CT`. ETW provider `Microsoft-Windows-BTH-AudioClassDriver`.
+
+**The sideband A2DP path is ruled out for this hardware.** Microsoft documents "Audio
+Sideband A2DP Offload" (`a2dpsidebandaudio.h`, `sidebandaudio.h`) — it needs an audio
+DSP plus a physical sideband bus (I2S/PCM/SLIMbus) to a controller supporting
+`HCI_VS_MSFT_Avdtp_*`. Verified absent: `GUID_SIDEBANDAUDIO_A2DP_SUPPORT_INTERFACE` is
+not present on this machine. **But `sysvad` implements that path in software and its
+audio-endpoint half is our reference — see §6.**
+
+---
+
+## 5. Open items, in priority order
+
+1. **✅ RESOLVED — LOSC, 2026-10-16.** It is **6**, settled from the spec: AVDTP 1.3
+   §8.20.2 defines LOSC as "only the length of the service capability following this
+   LOSC information element", and Table 8.52 places `Media Type | RFA` and
+   `Media Codec Type` after the LOSC octet — both counted. SBC = 1 + 1 + 4 = 6
+   (Microsoft's `CorrectLosc()` was right). Fixed in `src/avdtp.c`/`include/avdtp.h`,
+   together with two more wire bugs the new byte-literal vectors immediately exposed:
+   the service-category octet was written shifted (0x1C; it is a full octet, 0x07,
+   Table 8.47) and the SBC field constants were 0..3 index codes where the spec wants
+   single-bit masks (A2DP Figure 4.1 note). The first literal run failed on all of it;
+   the current run is 34/34 green.
+2. **✅ RESOLVED — driver skeleton written, 2026-10-16.** PortCls + WaveRT as
+   decided: `driver/Adapter.cpp` (adapter common, power management, subdevice
+   install, physical connection), `driver/MiniportWaveRT.cpp` (stream with
+   software position, `IPortWaveRTStream` buffer allocation, ExTimer-driven
+   notification as the hardware stand-in), `driver/MiniportTopology.cpp`,
+   `driver/Tables.h`, `driver/guids.cpp`. `driver/build-driver.bat` links
+   `EadA2dp.sys` (29696 bytes; imports exactly ntoskrnl + HAL + portcls);
+   Inf2Cat passes.  The stream's mapped buffer and the notification path are
+   the seams the pump attaches to.  **The first live load bugchecked the
+   machine** (see §7 #10/#11 and `docs/crash-investigation.md`); the
+   instrumented retest is armed and is the next deliberate step.
+3. **Then the audio pump** — replaces the DMA/position source. Shape is already known
+   (`CPcmPin`, above). Until AVDTP is wired, the pump can drain to nowhere; that is
+   enough for an endpoint to appear, be selectable, and be opened by WASAPI.
+4. **Then AVDTP + L2CAP/BRB** using `docs/brb-l2cap-contract.md`.
+5. **Upgrade the harness from self-consistency to conformance.** See §7.
+
+---
+
+## 6. The reference implementation (this unblocks the skeleton)
+
+`microsoft/Windows-driver-samples` → `audio/sysvad`, gated by `SYSVAD_A2DP_SIDEBAND`.
+It contains a **complete A2DP headphone audio endpoint**:
+
+```
+sysvad/A2dpHpDevice.cpp/.h                  A2dpHpDevice : ISidebandDeviceCommon, CUnknown
+sysvad/EndpointsCommon/a2dphpminwavert.cpp  the A2DP endpoint's WaveRT miniport
+sysvad/EndpointsCommon/a2dphptopo.cpp/.h
+sysvad/EndpointsCommon/a2dphpspeakertopo.cpp/.h
+sysvad/EndpointsCommon/a2dphpminipairs.h    ENDPOINT_MINIPAIR declaration
+sysvad/EndpointsCommon/a2dphpspeakerwavtable.h / ...toptable.h   KS descriptor tables
+sysvad/EndpointsCommon/minwavert.cpp/.h  minwavertstream.cpp/.h  base WaveRT miniports
+sysvad/EndpointsCommon/mintopo.cpp/.h
+sysvad/EndpointsCommon/A2dpHpDeviceFormats.h
+sysvad/ToneGenerator.cpp        how a hardware-less stream sources data
+sysvad/BthhfpDevice.cpp, UsbHsDevice.cpp   same pattern, other transports
+```
+
+**Framework decision (revised three times; this is where it landed): PortCls + WaveRT,
+modeled on `a2dphpminwavert.cpp`.** WaveRT gives zero-copy and lower latency. Its
+position register can be software-maintained, which is what a hardware-less endpoint
+needs.
+
+---
+
+## 7. Mistakes made in this session — read this before writing code
+
+I was wrong **thirteen** times. Every one came from the same root cause: **reasoning from a
+model, a method signature, or a memory of how something works, instead of checking
+evidence.** Nine were caught by a test, a lookup, or the user; the last four only by the
+hardware runs they broke. The list is here so it does not repeat.
+
+| # | What I claimed | Reality | Caught by |
+|---|---|---|---|
+| 1 | LDAC can't be implemented — algorithm not public | Sony open-sourced it; `libldac`, Apache-2.0, in AOSP | user pushed back |
+| 2 | Sideband A2DP offload is the supported path for this | It's a hardware offload needing a DSP + sideband bus | reading the doc I'd skimmed |
+| 3 | `Service=BindTest` means we won and audio will break | It records the *assignment*, not the *running state*. Audio was fine | user: "音频好像还能用" |
+| 4 | `Disable-PnpDevice` failure was harmless | The disable had **persisted**; the failed enable left the node disabled across reboots and broke the user's audio | measuring the node |
+| 5 | A test-signed `.sys` is enough for `pnputil` | A signed **catalog** is also required, and `Inf2Cat.exe` is in `bin\<ver>\x86`, not x64 | pnputil rejecting it |
+| 6 | PortCls assumes hardware DMA → use raw KS; then WaveRT needs hardware → use WaveCyclic | Microsoft's own A2DP endpoint is **PortCls + WaveRT** | reading `sysvad` (user told me to go look) |
+| 7 | My SBC field order might be reversed vs Microsoft's | It matches — the Microsoft ABI allocates bitfields **LSB-first** | reading the header properly |
+| 8 | The service category was a 6-bit field in bits 7-2, marked `[V]` without evidence | It is a full octet — `0x07` = Media Codec (AVDTP Table 8.47); sysvad writes `SvcCategory = 0x7` | the first byte-literal harness vector, immediately |
+| 9 | `Service=EadA2dp`, `Problem=0`, endpoints named after our device — M1 passed | All three were assignments and renames: pnputil had left a **reboot-pending install (3010)**, the live device restart had failed, and BthA2dp was still running the hardware; the "our" endpoints were the old driver's, renamed because our INF renamed the *device* | `driverquery` + `sc query`: EadA2dp Stopped (1077 never started), BthA2dp Running |
+| 10 | A freshly built, statically reviewed driver is safe to load on the live machine | It bugchecked **BAD_POOL_CALLER 0xC2/0x99** (invalid pool free) during the first live `StartDevice`; the triage minidump's stack was zeroed and the load-path audit (refcounts vs sysvad, vtable/adjustor wiring, GUIDs, `/analyze`) came back clean — the evidence died with the crash | the user's BSOD.  Instrument (Verifier + complete dump) **before** the next load attempt |
+| 11 | Arm Driver Verifier and install the driver in the same session — verifier will cover the first load | `pnputil /add-driver /install` **restarts the device in the calling session**; crash #2 landed 15 ms after setupapi's `Restarting device` — long before verifier could exist. Instrumentation must be its own step *and* its own boot, with the trigger a deliberate later action | the setupapi/System timeline after crash #2 |
+| 12 | The skeleton's subdevice plumbing followed the shapes I remembered rather than the documented conventions | Two convention bugs written into the skeleton: `InstallSubdevice` handed out the **miniport** unknown where PortCls resolves subdevices by QI-ing for a **port-side** IID (so `PcRegisterPhysicalConnection` returned 0xC000000D — the driver could never start), and `StartDevice` gave `CAdapterCommon` **no creator `AddRef`** although stdunk's `CUnknown` starts at refcount 0 (so the failure path freed an object PortCls still held → every crash, incl. the boot loop). The samples do both correctly (`OutPortUnknown`; `(*Unknown)->AddRef()`) | the boot-loop dump + verifier pool log, analyzed end-to-end |
+| 13 | The kernel-mode `IID_IUnknown` is the COM-standard GUID | **km/punknown.h defines it as `{00000000-0000-0000-0000-C00000000046}`** (one extra `00` byte before `c0`) and portcls.sys compares against *that* value — a QI for the COM-standard IID is rejected with `0xC000000D`.  The install then failed at its last step; a registry step-probe (ProbeStep 0x205 vs ProbeQI1=0) localised it, and the portcls constant was read byte-for-byte from the dump | the probe build + the dump's `portcls!IID_IUnknown` bytes |
+
+**Working rules that follow:**
+
+- Check the reference implementation before designing. Method signatures state a
+  contract, not an intent.
+- When two implementations disagree, check for a mechanical reason (bitfield order, endianness)
+  before concluding the other one is wrong.
+- A device property describes configuration; the running state is separate. Verify
+  state, don't infer it from a property. Corollary (cost another cycle on
+  2026-10-16, §7 #9): when a driver install is **reboot-pending**, the assigned
+  service and driver version update while the OLD driver keeps running — and if the
+  new INF renamed the device, even the old driver's audio endpoints wear the new
+  name. Gate every verdict on `driverquery` / `sc query` showing the new service
+  **Running**.
+- A resource created with a fallible partner (disable/enable, lock/unlock) needs the
+  partner in a `finally`, or a failure silently leaves the bad state in place.
+- **Instrumentation has an ordering, not just an existence.** For a load-time fault,
+  the debugger must already be active (its own reboot) *before* the trigger action
+  runs; anything armed in the same session as the trigger does not exist at fault
+  time (§7 #11).
+- **A self-consistent round-trip is not a conformance test.** The harness showed SBC
+  "8/8 fields round-tripped" while *three* real wire-format bugs (the LOSC question, the
+  shifted service-category octet, index codes where the spec wants single-bit masks) sat
+  behind the green result. The moment the vectors asserted against byte literals from
+  the spec and Microsoft's own artifacts, all three failed. Assert against byte
+  literals, not against our own builder's output.
+
+---
+
+## 8. File map
+
+```
+EnhancedA2dpDriver/
+  README.md                        scope, codec reality, build & signing path, milestones
+  HANDOFF.md                       this file
+  build.bat                        compiles src/avdtp.c and src/sbc_tables.c
+  docs/
+    portcls-skeleton-plan.md       THE recipe: framework decision history, method sets,
+                                   base structs, entry points, sysvad reference, LOSC item
+    brb-l2cap-contract.md          L2CAP/BRB contract from bthddi.h + the A2DP BRB sequence
+    crash-investigation.md         THE crash runbook: armed state, ruled-out list with
+                                   artifacts, cdb analysis recipe, evidence inventory
+                                   (read this first before triggering another load)
+  driver/
+    EadA2dp.h                 shared header: includes, pool tag, DPF, pin
+                                   enums, factories, helpers, operator new decl
+    Tables.h                       KS descriptor tables (formats, ranges, pins,
+                                   connections, wave + topology filter descriptors)
+    Adapter.h / Adapter.cpp        PortClassDeviceContext view, CAdapterCommon
+                                   (IAdapterPowerManagement), DriverEntry /
+                                   AddDevice / StartDevice / PnpHandler,
+                                   InstallSubdevice, pool new/delete
+    MiniportWaveRT.h / .cpp        CMiniportWaveRT + CMiniportWaveRTStream —
+                                   software position, ExTimer notification, no DMA
+    MiniportTopology.h / .cpp      CMiniportTopology (bridge pins only)
+    guids.cpp                      IID_*/CLSID_Port* definitions (portcls.h
+                                   declares these without defining them)
+    build-driver.bat               cl/link straight against the WDK km headers
+                                   and libs; see §12 for the flags that matter
+    sign-package.ps1               sign .sys -> Inf2Cat -> sign catalog (no
+                                   elevation); output lands in build\stage
+    run-m1-test.ps1                elevated M1 runtime test phases
+                                   prepare/observe/cleanup/status
+    m1-test.cmd                    self-elevating launcher for the above;
+                                   transcripts at build\m1-<phase>.log
+    instrument.ps1                 arm / verifier / disarm / status — the crash
+                                   instrumentation (Verifier + dump config)
+    recover.ps1 / gather2.ps1      elevated one-shot recovery; read-only forensics
+    EadA2dp.inf               BTHENUM binding, KS interfaces, no vendor
+                                   identifiers.  Contains the measured
+                                   device-tree evidence and the DriverVer
+                                   tie-break note.  Inf2Cat-validated
+                                   (DriverVer kept <= the UTC day).
+  include/
+    avdtp.h                        AVDTP structures + codec capability schema
+    sbc.h                          SBC frame format + encoder interface
+  src/
+    avdtp.c                        AVDTP header/discover/capabilities/SET_CONFIGURATION
+                                   (compiles clean at /W4; vendor + SBC parsing verified)
+    sbc_tables.c                   scale-factor table filled; filter + alloc-offset tables
+                                   DELIBERATELY absent — transcribe from A2DP Annex B
+  test/
+    bindtest.c/.inf                the M1 stub driver (proven)
+    bindtest.ps1                   prepare / observe / cleanup / status harness
+    avdtp_ldac_test.c              user-mode harness (LDAC rate + byte-literal
+                                   conformance: SBC cap/config, LDAC vendor, DISCOVER)
+    build-*.bat, sign-bindtest.ps1, msvc_compat.h, shims/unistd.h
+third_party/libldac/              Sony LDAC, Apache-2.0, AOSP clone (encoder only)
+_tools/specs/                      local copies of public Bluetooth SIG specs (AVDTP 1.3,
+                                   A2DP 1.3.2) used for section citations; not build inputs
+```
+
+---
+
+## 9. Known doc drift (fix when convenient)
+
+- `README.md`'s architecture diagram still says **KMDF + PortCls**. The decision is
+  **PortCls + WaveRT** (PortCls is WDM-based, not KMDF; `bindtest` was plain WDM).
+- `driver/EadA2dp.inf` declares `NTamd64` **and** `NTarm64`. Only the x64 half has
+  been exercised. The archived genuine INF was ARM64-only while shipping an x64 binary —
+  our INF is at least self-consistent, but the ARM64 claim is untested.
+- `src/sbc_tables.c` documents that the filter and allocation-offset tables must be
+  transcribed from A2DP Annex B and must **not** be guessed, derived from another
+  implementation, or extracted from a compiled encoder. Keep that rule.
+- The LDAC code is **encode-only**; there is no Apache-2.0 LDAC decoder, so
+  encode→decode round-trip verification is not possible. Quality verification has to
+  wait for real hardware.
+
+---
+
+## 10. Environment
+
+- WDK **10.0.26100** installed via winget (`Microsoft.WindowsWDK.10.0.26100`).
+  `bthddi.h`, `portcls.h`, `ntddk.h`, `ks.h` present. **`ks.h`/`ksmedia.h` live in
+  `Include\10.0.26100.0\shared\`, NOT `km\`.**
+- `Inf2Cat.exe` is in `bin\10.0.26100.0\x86\` — **not x64**.
+- VS 2026 Community 18.10 at `C:\Program Files\Microsoft Visual Studio\18\Community`.
+- Build with `cmd.exe //c <script>.bat` from Git Bash — `//c` because MSYS rewrites `/c`.
+- No Bluetooth samples are installed locally; use the GitHub repo.
+
+---
+
+## 11. Device/test facts for the dev machine
+
+- Target headset: **EDIFIER W820NB 双金标版** (supports LDAC). A2DP node instance:
+  `BTHENUM\{0000110B-...}_LOCALMFG&0046\B&8B3D9EE&0&0CAEBDE190ED_C00000000`
+- Its **HardwareId** is `BTHENUM\{0000110b-...}_LOCALMFG&0046`; the bare GUID is only a
+  **CompatibleId**. Microsoft's own A2DP INF declares the bare GUID, and so must we.
+- Testing a driver install requires **admin + a reboot** (`bcdedit /set testsigning on`),
+  and test signing is a machine-wide security downgrade — always run the cleanup
+  phase afterwards. Secure Boot, if enabled, blocks test signing.
+- **The real driver has its own test flow** (2026-10-16): `driver\sign-package.ps1`
+  (non-elevated: signs the .sys, regenerates the catalog over the signed image
+  with Inf2Cat, signs the catalog; stage lands in `driver\build\stage`), then
+  `driver\m1-test.cmd prepare|observe|cleanup|status` (a self-elevating launcher
+    for `run-m1-test.ps1`; transcripts in `driver\build\m1-<phase>.log`).
+    Crash-triage instrumentation: `driver\instrument.ps1` (`arm|verifier|disarm|status`;
+    transcripts `driver\build\instrument-*.log`).
+  - `prepare` trusts the test cert and enables test signing -> **reboot** ->
+    `observe` installs via pnputil, re-enumerates the node, and reports three
+    verdicts: node binding, driver service state, and whether the audio stack
+    enumerated an EAD endpoint.
+  - Expected while installed: the headset goes silent — the skeleton drains to
+    nowhere by design.
+  - `cleanup` removes the package, re-binds BthA2dp, untrusts the cert and
+    turns test signing off -> reboot.
+  - **Status 2026-10-16, end of session — instrumented retest ARMED; the
+    runbook is `docs/crash-investigation.md` (read it first).** Two crashes
+    so far, both BAD_POOL_CALLER `0xC2/0x99`, both within ~15 ms of the
+    driver's first live load — the trigger is `pnputil /add-driver /install`,
+    which **restarts the device in the calling session** (crash #2 hit 15 ms
+    after setupapi's `Restarting device`).  Evidence: `_tools\crash.dmp` /
+    `crash-analysis.txt` (crash #1, stack zeroed) and `_tools\crash2.dmp` /
+    `crash2-analysis.txt` (crash #2, stack garbage — its `nvlddmkm` blame is
+    an artifact, **not** a lead).  Ruled out, with artifacts: delete/thunk
+    machinery, refcount discipline, GUIDs (8/8 vs portcls.h), PortCls
+    extension size (0x1A8 measured from portcls.sys), `/analyze`.  Source
+    hardened meanwhile (topology intersection NULL guard; the
+    `IAdapterCommon` "sample-parity" change was reverted — not a WDK type in
+    this kit; the staged package **is** this build).
+  - **RESOLVED (2026-10-16, later in the day).**  The retest was armed and
+    run; it bugchecked and then boot-looped — and the resulting 31.9 GB
+    complete dump yielded the full root cause: two `driver/Adapter.cpp`
+    convention bugs (the miniport's IUnknown passed where
+    `PcRegisterPhysicalConnection` resolves a port-side IID; and no creator
+    `AddRef` on `CAdapterCommon`, whose stdunk `CUnknown` starts at refcount
+    0).  Both **fixed, rebuilt and re-signed**; `build\stage` holds the fixed
+    build.  Machine recovered with `driver\recover-now.ps1` (Safe Mode:
+    verifier `/reset`, package+service deleted, test signing off, dump config
+    restored; the 31.9 GB dump copied to `_tools\retest.dmp`).  **Nothing of
+    ours is installed; no instrumentation is active.**
+  - **A hardware retest has NOT been attempted and is user-gated.**  If one
+    is approved, re-arm from scratch (`instrument.ps1 -Phase arm` → reboot →
+    `-Phase verifier` → reboot → `run-m1-test.ps1 -Phase observe`); never
+    skip instrumentation, and never leave the machine on test signing +
+    verifier.  Full evidence chain: `docs/crash-investigation.md` §7.
+  - The old stub-driver flow (`test\bindtest.ps1`, `test\sign-bindtest.ps1`)
+    remains for the M1 binding experiment it was written for.
+
+## 12. Driver build facts (learned the hard way, 2026-10-16)
+
+- This VS install has **no WDK integration** (`MSBuild\Microsoft\VC` has no
+  WindowsKernelModeDriver props), so `driver/build-driver.bat` drives cl/link
+  directly: `/kernel /GS- /GR- /W4` + `NTDDI_VERSION=0x0A00000C`
+  (NTDDI_WIN10_NI) + the `km` and `shared` includes.  Zero warnings at /W4.
+- **Never pass a bare `/NODEFAULTLIB`**: the km `ntoskrnl.lib` / `ks.lib` are
+  umbrella archives whose real imports arrive through `/DEFAULTLIB` directives
+  inside them; suppressing defaults breaks `KeQueryPerformanceCounter` and
+  friends.  Exclude only the CRT by name (libcmt/libcpmt/msvcrt/…).
+- `KeQueryPerformanceCounter` links from **`wdm.lib`** (HAL-backed), not from
+  ntoskrnl.lib.
+- `portcls.h` **declares** `IID_*` / `CLSID_Port*` without defining them — the
+  driver carries `driver/guids.cpp` (values transcribed from portcls.h).
+  `KSCATEGORY_*` / `KSNODETYPE_*` come from `ksguid.lib`; note
+  `KSNODETYPE_HEADSET_SPEAKERS` is **not** in ksguid.lib, so the topology's
+  line-out pin uses `KSNODETYPE_SPEAKER`.
+- `stdunk.lib` provides only `operator delete(void*)`; deleting-destructors
+  reference the **sized** `operator delete(void*, size_t)` — define that one
+  only (defining both is LNK2005 against stdunk.lib).
+- Link with `/DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry` — the automatic
+  driver entry selection did not pick DriverEntry on this toolchain.
+- Inf2Cat's 22.9.7 checks DriverVer against **UTC**: built 2026-10-16 早晨 UTC+8
+  = 2026-10-15 UTC, so `10/16/2026` fails as "postdated" while the UTC day has
+  not caught up.  Keep the INF date at or below the current UTC day.
+- `PCFILTER_DESCRIPTOR` / `PCPIN_DESCRIPTOR` are **structs** in this kit, not
+  pointers (the `P*` naming is historical); `KSDATAFORMAT_WAVEFORMATEXTENSIBLE`'s
+  WAVEFORMATEX lives at `.WaveFormatExt.Format`.

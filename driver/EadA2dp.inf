@@ -1,0 +1,267 @@
+;=============================================================================
+; EadA2dp.inf
+;
+; A clean-room A2DP Source function driver for Windows.
+;
+; It binds the Bluetooth A2DP AudioSink service device node that Windows
+; creates for a paired headset, i.e. the same node that the in-box
+; Microsoft A2DP source driver (BthA2dp.sys) binds.  Installing this INFs
+; a different function driver for that node.
+;
+; Status: milestone M1 skeleton.  Wave and Topology filters only; system
+; effects (sysfx/APO) registration is intentionally omitted here because
+; the FX CLSIDs must resolve to real APO COM objects or endpoint creation
+; fails.  See the commented block at the end for how to add it in M3.
+;
+; All GUIDs and identifiers below are private to this project.
+;=============================================================================
+
+[Version]
+Signature       = "$Windows NT$"
+Class           = MEDIA
+ClassGUID       = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider        = %ProviderName%
+DriverVer       = 12/20/2026,0.1.0.30
+CatalogFile     = EadA2dp.cat
+PnpLockDown     = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+EadA2dp.sys = 1,,
+
+[DestinationDirs]
+EadA2dp_CopyFiles = 13          ; 13 = "run from driver store"
+
+;=============================================================================
+; Install section
+;
+; THE ID BELOW IS VALIDATED AGAINST THE LIVE DEVICE TREE, not assumed.
+;
+; Observed on the development machine for a paired A2DP headset:
+;
+;   InstanceId     BTHENUM\{0000110B-...}_LOCALMFG&0046\B&8B3D9EE&0&0CAEBDE190ED_C00000000
+;   HardwareIds    BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}_LOCALMFG&0046
+;   CompatibleIds  BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+;                  BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}_GENERIC
+;   Bound to       BthA2dp  (microsoft_bluetooth_a2dp_src.inf, Microsoft)
+;
+; Two consequences that matter:
+;
+;  1. `BTHENUM\{0000110b-...}` is a COMPATIBLE ID, not the hardware ID.  The
+;     hardware ID carries a `_LOCALMFG&<radio-mfg>` suffix specific to the
+;     local Bluetooth radio.  Declaring the bare GUID is therefore not a
+;     hardware-ID match.
+;
+;  2. That is exactly what Microsoft's own source driver does.  Their
+;     microsoft_bluetooth_a2dp_src.inf declares the identical bare GUID in its
+;     model line, so this driver and the in-box driver match on the same ID at
+;     the same rank.  The mechanism is confirmed; only rank tie-breaking is
+;     left to observe.
+;
+; DriverVer matters for that tie-break: Windows prefers the more recent
+; DriverVer when ranks are equal, and Microsoft's source INF is dated
+; 03/31/2024.  Keep this date current and later than the in-box INF's.
+;
+; Decorations select the driver by OS build:
+;   NT<arch>.10.0...16299   Windows 10 1709+  (KS + WDMAUDIO registration)
+;   NT<arch>.10.0...22000   Windows 11        (same, future sysfx CapX hook)
+; Both x64 and ARM64 are declared, so one package serves both.
+;
+; Not yet mirrored from Microsoft's base INF: they add
+;   Include = ks.inf, wdmaudio.inf, BtaMpm.inf
+;   Needs   = ..., BtaMPM.CopyFilesOnly, mssysfx.CopyFilesAndRegisterCapX
+; The BtaMpm include (Bluetooth Audio Multiprofile Manager) should be added
+; once an endpoint is being built, not before it can run.
+;=============================================================================
+
+[Manufacturer]
+%ProviderName% = EadA2dp,NTamd64.10.0...16299,NTamd64.10.0...22000,NTarm64.10.0...16299,NTarm64.10.0...22000
+
+[EadA2dp.NTamd64.10.0...16299]
+%DeviceDescription% = EadA2dp10,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+
+[EadA2dp.NTamd64.10.0...22000]
+%DeviceDescription% = EadA2dp11,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+
+[EadA2dp.NTarm64.10.0...16299]
+%DeviceDescription% = EadA2dp10,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+
+[EadA2dp.NTarm64.10.0...22000]
+%DeviceDescription% = EadA2dp11,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+
+;-----------------------------------------------------------------------------
+; Windows 10 install section
+;-----------------------------------------------------------------------------
+[EadA2dp10]
+Include     = ks.inf,wdmaudio.inf
+Needs       = KS.Registration,WDMAUDIO.Registration
+CopyFiles   = EadA2dp_CopyFiles
+AddReg      = EadA2dp_AddReg
+AddProperty = EadA2dp_AddProperty
+
+;-----------------------------------------------------------------------------
+; Windows 11 install section
+;-----------------------------------------------------------------------------
+[EadA2dp11]
+Include     = ks.inf,wdmaudio.inf
+Needs       = KS.Registration,WDMAUDIO.Registration
+CopyFiles   = EadA2dp_CopyFiles
+AddReg      = EadA2dp_AddReg
+AddProperty = EadA2dp_AddProperty
+
+[EadA2dp_CopyFiles]
+EadA2dp.sys,,,0x100               ; 0x100 = COPYFLG_IN_USE_TRY_RENAME
+
+[EadA2dp_AddReg]
+HKR,,Driver,,EadA2dp.sys
+
+[EadA2dp_AddProperty]
+; Marks the endpoint so the audio stack treats it as a render endpoint.
+HKR,%PKEY_AudioEndpoint_FormFactor%,,%AudioEndpointFormFactor_Headphones%
+
+[EadA2dp_EpProperties_AddReg]
+; Opt into event-driven mode.  Microsoft's base A2DP INF sets this; without it
+; the audio engine falls back to polling, which costs latency the codec work
+; cannot win back.
+HKR,"EP\\0",%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,%REG_DWORD%,0x1
+
+; NOTE: Microsoft's base INF writes these under "MSEP\\n" and its comments say
+; explicitly that "MSEP\\n is reserved for Microsoft inbox inf use ONLY" and
+; that "3rd party driver INF should use EP\\n instead".  "EP\\0" above follows
+; that instruction; do not copy MSEP from the in-box INF.
+
+;-----------------------------------------------------------------------------
+; Service registration
+;-----------------------------------------------------------------------------
+[EadA2dp10.Services]
+AddService = EadA2dp,0x00000002,EadA2dp_ServiceInstall
+
+[EadA2dp11.Services]
+AddService = EadA2dp,0x00000002,EadA2dp_ServiceInstall
+
+[EadA2dp_ServiceInstall]
+DisplayName   = %ServiceDescription%
+ServiceType   = 1                      ; SERVICE_KERNEL_DRIVER
+StartType     = 3                      ; SERVICE_DEMAND_START
+ErrorControl  = 1                      ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\EadA2dp.sys
+; No Parameters values: the driver traces with DbgPrint, not WPP.  (This INF
+; used to register WPP recorder pages, which did nothing because the code is
+; not WPP-instrumented.  Add them back together with real WPP macros.)
+
+;=============================================================================
+; KS filter interfaces
+;
+; Two filters are exposed, matching the standard PortCls audio topology for a
+; render device:
+;
+;   Topology  KSCATEGORY_AUDIO + KSCATEGORY_TOPOLOGY   (mixer / jack / volume)
+;   Wave      KSCATEGORY_AUDIO + KSCATEGORY_RENDER     (the render pin)
+;
+; User mode reaches both through the standard KS proxy (CLSID_Proxy), which is
+; why no custom proxy CLSID appears here.  That is what makes WASAPI and
+; DirectSound see this driver as an ordinary audio endpoint.
+;=============================================================================
+
+[EadA2dp10.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_Topology%,EadA2dp10_Topology
+AddInterface = %KSCATEGORY_TOPOLOGY%,%KSNAME_Topology%,EadA2dp10_Topology
+AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_Wave%,EadA2dp_Wave
+AddInterface = %KSCATEGORY_RENDER%,%KSNAME_Wave%,EadA2dp_Wave
+
+[EadA2dp11.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_Topology%,EadA2dp11_Topology
+AddInterface = %KSCATEGORY_TOPOLOGY%,%KSNAME_Topology%,EadA2dp11_Topology
+AddInterface = %KSCATEGORY_AUDIO%,%KSNAME_Wave%,EadA2dp_Wave
+AddInterface = %KSCATEGORY_RENDER%,%KSNAME_Wave%,EadA2dp_Wave
+
+[EadA2dp10_Topology]
+; EP properties attach to the KSCATEGORY_AUDIO interface, not the device key —
+; HKR in an interface AddReg section resolves to that interface's key.
+AddReg = EadA2dp_Topology_AddReg, EadA2dp_EpProperties_AddReg
+
+[EadA2dp11_Topology]
+AddReg = EadA2dp_Topology_AddReg, EadA2dp_EpProperties_AddReg
+
+[EadA2dp_Topology_AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%TopologyName%
+HKR,"EP\\0",%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+
+[EadA2dp_Wave]
+AddReg = EadA2dp_Wave_AddReg
+
+[EadA2dp_Wave_AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%WaveName%
+
+;=============================================================================
+; Strings
+;=============================================================================
+
+[Strings]
+ProviderName        = "Enhanced A2DP Driver Project"        ; DO NOT CHANGE
+DiskName            = "Enhanced A2DP Driver Installation Disk" ; DO NOT CHANGE
+
+DeviceDescription   = "Enhanced A2DP Driver Bluetooth Stereo Device"
+ServiceDescription  = "Enhanced A2DP Driver Bluetooth Stereo Service"
+TopologyName        = "Enhanced A2DP Driver Topology"
+WaveName            = "Enhanced A2DP Driver Wave"
+
+; Non-localized
+KSNAME_Wave         = "Wave"
+KSNAME_Topology     = "Topology"
+
+KSNODETYPE_ANY      = "{00000000-0000-0000-0000-000000000000}"
+KSCATEGORY_AUDIO    = "{6994ad04-93ef-11d0-a3cc-00a0c9223196}"
+KSCATEGORY_RENDER   = "{65e8773e-8f56-11d0-a3b9-00a0c9223196}"
+KSCATEGORY_TOPOLOGY = "{dda54a40-1e4c-11d1-a050-405705c10000}"
+
+; PKEY_AudioEndpoint_FormFactor = {1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0
+PKEY_AudioEndpoint_FormFactor               = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},0"
+AudioEndpointFormFactor_Headphones          = 3
+
+PKEY_AudioEndpoint_Association              = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},2"
+
+; PKEY_AudioEndpoint_Supports_EventDriven_Mode = {1da5d803-d492-4edd-8c23-e0c0ffee7f0e},7
+PKEY_AudioEndpoint_Supports_EventDriven_Mode = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},7"
+
+; Standard KS proxy, required for KS device interfaces (Microsoft-documented).
+Proxy.CLSID     = "{17cca71b-ecd7-11d0-b908-00a0c9223196}"
+
+REG_DWORD       = 0x00010001
+REG_MULTI_SZ    = 0x00010000
+
+;=============================================================================
+; M3: system effects (sysfx / APO) registration
+;
+; Uncomment once the APO COM objects exist and are registered.  Registering
+; CLSIDs that do not resolve to instantiable APOs makes endpoint creation
+; fail, which is why this block is off for M1.
+;
+; The FX CLSIDs below are private to this project:
+;   stream FX {0F880B5F-2132-482C-9FCF-D5ECDCAD7180}
+;   mode FX   {AD62E82E-D320-4C53-B48C-F424F676B637}
+;   FX UI     {ECDE42D2-C344-4C81-A4AE-6C04CD135344}
+;
+; Windows 10 form:
+;
+; [EadA2dp10_Topology]
+; AddReg = EadA2dp_Topology_AddReg, EadA2dp10_SysFx_AddReg
+;
+; [EadA2dp10_SysFx_AddReg]
+; HKR,"FX\\0",%PKEY_ItemNameDisplay%,,%FX_FriendlyName%
+; HKR,"FX\\0",%PKEY_FX_StreamEffectClsid%,,%FX10_STREAM_CLSID%
+; HKR,"FX\\0",%PKEY_FX_ModeEffectClsid%,,%FX10_MODE_CLSID%
+; HKR,"FX\\0",%PKEY_FX_UiClsid%,,%FX_UI_CLSID%
+; HKR,"FX\\0",%PKEY_FX_Association%,,%KSNODETYPE_ANY%
+; HKR,"FX\\0",%PKEY_SFX_ProcessingModes_Supported_For_Streaming%,%REG_MULTI_SZ%,%AUDIO_SIGNALPROCESSINGMODE_DEFAULT%
+; HKR,"FX\\0",%PKEY_MFX_ProcessingModes_Supported_For_Streaming%,%REG_MULTI_SZ%,%AUDIO_SIGNALPROCESSINGMODE_DEFAULT%
+;
+; Windows 11 additionally needs the mssysfx CapX registration:
+;
+; [EadA2dp11]
+; Needs = KS.Registration,WDMAUDIO.Registration,mssysfx.CopyFilesAndRegisterCapX
+;=============================================================================

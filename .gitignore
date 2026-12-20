@@ -1,0 +1,21 @@
+# Build outputs
+build/
+bin/
+obj/
+*.obj
+*.sys
+*.cat
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.log
+
+# Signing material — the PFX contains a private key; never commit it.
+*.pfx
+*.cer
+
+# Local scratch/reference material
+_tools/
+_strings/

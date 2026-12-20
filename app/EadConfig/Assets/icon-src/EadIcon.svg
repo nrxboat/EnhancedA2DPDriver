@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Enhanced A2DP Driver 配置 — 应用图标（32 px 及以上）
+  Windows 11 / Fluent 产品图标风格：透明底上的单一物体隐喻 —— 冷灰蓝头梁、
+  Fluent 蓝双色耳罩、橙色三段声波条。参考 Microsoft Fluent UI System Icons
+  （MIT：Headphones Color、Headphones Sound Wave）与 Windows 11 自带应用图标。
+  20/24 px 使用 EadIcon.small.svg，16 px 使用 EadIcon.micro.svg。
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="band" x1="8" y1="4" x2="38" y2="30" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#BCCBDC"/>
+      <stop offset="1" stop-color="#4F6D8C"/>
+    </linearGradient>
+    <linearGradient id="wing" x1="8" y1="27.5" x2="8" y2="44" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#0784DD"/>
+      <stop offset="1" stop-color="#2050C9"/>
+    </linearGradient>
+    <linearGradient id="cup" x1="16" y1="27.5" x2="16" y2="44" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1BAEFF"/>
+      <stop offset="1" stop-color="#0062BA"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="24" y1="26.5" x2="24" y2="42" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFB25C"/>
+      <stop offset="1" stop-color="#EE5A2E"/>
+    </linearGradient>
+    <filter id="cupShadow" x="-20%" y="-20%" width="140%" height="150%">
+      <feDropShadow dx="0" dy="0.55" stdDeviation="0.65" flood-color="#08243F" flood-opacity="0.28"/>
+    </filter>
+    <filter id="waveShadow" x="-40%" y="-20%" width="180%" height="150%">
+      <feDropShadow dx="0" dy="0.5" stdDeviation="0.55" flood-color="#3A1200" flood-opacity="0.25"/>
+    </filter>
+  </defs>
+
+  <!-- Headband -->
+  <path d="M4 24A20 20 0 0 1 44 24V30H41.1V24A17.1 17.1 0 0 0 6.9 24V30H4Z" fill="url(#band)"/>
+
+  <!-- Earcups: darker outer shell + lighter front cushion -->
+  <g filter="url(#cupShadow)">
+    <rect x="4" y="27.5" width="8.6" height="16.5" rx="3.8" fill="url(#wing)"/>
+    <rect x="35.4" y="27.5" width="8.6" height="16.5" rx="3.8" fill="url(#wing)"/>
+    <rect x="6.5" y="27.5" width="10.3" height="16.5" rx="3.8" fill="url(#cup)"/>
+    <rect x="31.2" y="27.5" width="10.3" height="16.5" rx="3.8" fill="url(#cup)"/>
+  </g>
+
+  <!-- Three-band sound wave -->
+  <g filter="url(#waveShadow)" fill="url(#wave)">
+    <rect x="18.2" y="33.6" width="2.45" height="8.4" rx="1.225"/>
+    <rect x="22.85" y="26.4" width="2.55" height="15.6" rx="1.275"/>
+    <rect x="27.6" y="30" width="2.45" height="12" rx="1.225"/>
+  </g>
+</svg>

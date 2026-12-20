@@ -1,0 +1,275 @@
+# Enhanced A2DP Driver (EAD) — 一个独立实现的 Windows A2DP 源驱动
+
+用公开规范与公开资料实现 Windows 蓝牙 A2DP 源（Source）驱动，让 Windows 能用上比 SBC 更好的
+蓝牙音频编解码器。
+
+**本项目是面向互操作性的独立实现，不是对任何商业产品的破解或再分发。** 协议常量与结构来自
+Bluetooth SIG 公开规范（A2DP 1.3.2/1.4、AVDTP 1.3、SBC 附录 B 等）、Microsoft 公开文档与
+WDK 头文件；LDAC 编码器使用 Apache-2.0 的 `libldac`；PortCls/WaveRT 端点骨架参考 Microsoft
+`Windows-driver-samples` 的 `sysvad` 示例（MIT）。代码中不含从第三方实现复制或提取的代码、
+数据表或常量。
+
+---
+
+## 一、先讲清楚范围：哪些编解码器"能做"，哪些"做不了"
+
+这是这个项目最重要的约束，而且**它首先是工程约束，其次才是授权约束**：
+
+| 编解码器 | 可用实现 | 许可 | 结论 |
+|---|---|---|---|
+| **SBC** | 规范即为实现依据（A2DP 附录 B） | 规范自带，无授权 | **自己实现**（A2DP 强制要求，必须有） |
+| **LDAC** | **`libldac`（Sony，托管在 AOSP）** | **Apache-2.0** | **直接链接库** ✅ |
+| **LC3** | `liblc3`（Google） | Apache-2.0 | 直接链接库（LE Audio 路径）✅ |
+| **aptX / aptX HD** | `libfreeaptx`（源自 FFmpeg） | LGPL-2.1+ | 可链接，但注意 LGPL 与静态链接内核驱动的问题 ⚠️ |
+| **AAC-LC** | FFmpeg / fdk-aac | LGPL-2.1+ / 非自由 | ⚠️ |
+| **aptX LL（低延迟）** | 无 | — | ❌ 无公开实现 |
+| **LHDC / HWA** | 仅包装层开源，编码核心是闭源二进制 | 包装层 Apache-2.0 | ❌ 核心须向 Savitech 索取 |
+
+**关键点：真正拿不到的只有 aptX LL 和 LHDC 两个。** LDAC、LC3、aptX、aptX HD 都有可用的
+开源实现，而且 LDAC 和 LC3 是 Apache-2.0——**可以静态链接进任何许可形态的驱动（包括专有），
+只需保留版权声明**。本项目的许可尚未决定；使用 Apache-2.0 库不限制以后的选择，这也正是
+"编解码器表只从规范取、不从别的实现抄"的原因之一：来源干净，许可条款才留得下来。
+这比"自己从规范写"轻松得多，也完全合法：使用开源库是正常依赖，和复制/逆向别人的编码器实现是两回事。
+
+（注意许可差异：Apache-2.0 可以静态链接进任何许可形态的二进制；LGPL-2.1+ 的 `libfreeaptx`、
+FFmpeg 在静态链接场景下要求使用者能替换库，对内核驱动是个需要单独处理的合规问题。个人自用
+无碍，要分发就得认真设计。）
+
+如果你的耳机只支持 LHDC 而不支持其他任何东西，那它在 Windows 上确实无法改善——这一点不变。
+
+---
+
+## 二、核心机制
+
+Windows 在配对蓝牙耳机时，会为耳机提供的 **A2DP AudioSink 服务**创建一个 PnP 设备节点，
+硬件 ID 是：
+
+```
+BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+```
+
+微软自己的 A2DP 源驱动 `BthA2dp.sys` 就是绑在这个 ID 上的。**装一个声明同一个硬件 ID 的
+驱动，这个设备节点的函数驱动就换成了我们的驱动。** 这就是"换驱动"的全部原理——不是运行
+时替换，是让 PnP 重新做驱动选择。
+
+```
+   蓝牙耳机 ──── 配对 ────┐
+                          ▼
+              BTHENUM\{0000110b-…}   ← A2DP AudioSink 服务
+                          │
+        ┌─────────────────┴─────────────────┐
+        │  PnP 驱动选择：谁赢谁绑            │
+        └─────────────────┬─────────────────┘
+                          ▼
+                 EadA2dp.sys
+                 ├─ WDM 驱动对象 + PnP
+                 ├─ PortCls 音频小端口（WaveRT）
+                 │   ├ Wave 过滤器      (KSCATEGORY_RENDER)
+                 │   └ Topology 过滤器  (KSCATEGORY_TOPOLOGY)
+                 ├─ 软件位置源（定时器/DPC 泵，非 DMA）
+                 ├─ AVDTP 信令层   ← 编解码器协商在这里
+                 ├─ L2CAP/AVDTP 传输（BRB 接口）
+                 └─ 编解码器 (SBC 自研；LDAC 经 libldac, Apache-2.0)
+```
+
+### 驱动栈位置
+
+和微软的 A2DP 源驱动一样，这是一个 **KS（Kernel Streaming）音频小端口 + WDMAudio 注册**
+的驱动（`Include = ks.inf,wdmaudio.inf`）。它把自己呈现成一个音频**渲染端点**，所以
+WASAPI / DirectSound 能直接选它、系统音量、媒体键都能用。
+
+---
+
+## 三、目录结构
+
+```
+EnhancedA2dpDriver/
+├─ README.md                     本文件
+├─ HANDOFF.md                    跨会话交接：现状、坑、下一步
+├─ driver/
+│  ├─ EadA2dp.inf               驱动安装描述（设备节点、服务注册、KS 过滤器）
+│  ├─ Adapter.cpp                DriverEntry / PnP、PortCls 子设备装配
+│  ├─ MiniportWaveRT.cpp         WaveRT 小端口 + 流（软件位置、通知定时器）
+│  ├─ MiniportTopology.cpp       Topology 小端口
+│  ├─ Tables.h                   端点广告的格式与 KSPIN 描述符
+│  ├─ BthTransport.{h,cpp}       BRB / L2CAP 客户端（开通道、收发、取消）
+│  ├─ A2dpSession.{h,cpp}        AVDTP 信令会话线程（发现→配置→开流→START）
+│  ├─ AudioPump.{h,cpp}          音频泵：WaveRT 缓冲 → SBC → RTP → Send
+│  ├─ BthDiag.{h,cpp}            仅 -diag 构建启用的寄存器诊断
+│  ├─ build-driver.bat           编译发布版 / -diag 版驱动
+│  ├─ build-analyze.bat          全量 /analyze 静态分析
+│  ├─ sign-package.ps1           签名并暂存安装包
+│  ├─ run-m1-test.ps1            硬件测试：prepare / observe / cleanup / status
+│  └─ restore-machine.ps1        一键恢复机器（卸包、回退、关测试签名）
+├─ app/
+│  ├─ EadConfig/                 WinUI 3 配置应用（C# .NET 8）
+│  └─ build-app.bat              构建配置应用
+├─ include/
+│  ├─ avdtp.h                    AVDTP 信令结构、消息、编解码器能力结构
+│  ├─ ead_ioctl.h                控制设备 IOCTL / 配置状态契约
+│  ├─ sbc.h                      SBC 编解码参数与 API
+│  └─ a2dp_media.h               RTP + 媒体载荷头打包接口
+├─ src/
+│  ├─ avdtp.c                    AVDTP 信令消息的解析与构造
+│  ├─ sbc_encoder.c              SBC 编码器（分析滤波器组 + 量化 + 比特流打包）
+│  ├─ sbc_tables.c               附录 B 的表（原型、偏移、比例因子）
+│  └─ a2dp_media.c               RTP 头 + Figure 4.3 媒体头
+├─ test/                         用户态测试（sbc_test、a2dp_media_test、avdtp_ldac_test 等）
+├─ third_party/libldac/          Sony libldac（Apache-2.0，子模块）
+└─ docs/                         设计与审核文档
+```
+
+---
+
+## 四、构建要求
+
+**本机已装 WDK（10.0.26100），驱动可以直接构建。** 构建不依赖 WDK 的 MSBuild 集成，
+`driver/build-driver.bat` 直接调用 `cl` / `link`：
+
+```bat
+cd driver
+build-driver.bat            :: 发布版 EadA2dp.sys
+build-driver.bat -diag      :: 带诊断寄存器的版本
+build-analyze.bat           :: 全部翻译单元 /analyze（项目文件应零告警）
+```
+
+需要：
+
+1. **Visual Studio 2026**（Community）✅
+2. **Windows Driver Kit (WDK) 10.0.26100** ✅
+3. **Windows SDK 10.0.26100.0**（Inf2Cat / signtool）✅
+
+用户态测试：`build-sbc-test.bat`、`build-a2dp-media-test.bat`、`test/build-harness.bat`。
+
+---
+
+## 五、安装与签名（正规路径）
+
+**这是本项目和"关掉驱动签名强制"那套做法的根本区别。** 正规路径分两级：
+
+### 开发期：测试签名
+
+仅用于本机开发和自测，会开启测试模式（桌面右下角有水印）：
+
+```bat
+:: 1. 生成自签名测试证书（只在本机信任）
+makecert -r -pe -ss PrivateCertStore -n "CN=EAD Test" EadTest.cer
+
+:: 2. 签名驱动
+signtool sign /v /s PrivateCertStore /n "EadA2dp Test" /fd SHA256 EadA2dp.sys
+
+:: 3. 生成并签名目录文件
+inf2cat /driver:. /os:10_X64
+signtool sign /v /s PrivateCertStore /n "EadA2dp Test" /fd SHA256 EadA2dp.cat
+
+:: 4. 开启测试模式后安装
+bcdedit /set testsigning on
+pnputil /add-driver EadA2dp.inf /install
+```
+
+### 发布期：EV 证书 + Microsoft attestation 签名
+
+要在别人机器上正常使用、不需要任何测试模式，走这条：
+
+1. 从 CA 申请 **EV 代码签名证书**（组织验证，需要企业实体）
+2. 注册 **Microsoft Partner Center / Hardware Dev Center** 账号
+3. 对驱动做 **attestation 签名**（提交 .cab，微软回签），现在不需要过 WHQL
+4. 用回签后的驱动打包发布
+
+这条路才是"能正常用而不必关签名强制"的解法。测试模式 + 自签名根证书那是绕过，不是方案。
+
+---
+
+## 六、里程碑与当前状态
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| **M1** | 驱动能在 BTHENUM 上赢得设备节点，注册出 Wave + Topology 端点 | ✅ 2026-10-23 硬件通过 |
+| **M2a** | AVDTP 会话：发现 → 能力 → 配置 → OPEN → 传输通道 → START | ✅ 2026-10-24 硬件通过 |
+| **M2c** | 音频泵：WaveRT 缓冲 → SBC 编码 → RTP 打包 → L2CAP 发送 | ✅ 2026-12-20 硬件出声（0.1.0.19，无破音）；0.1.0.20 补 R5 流生命周期 + 默认 JOINT_STEREO；0.1.0.22 修首次启动对齐 |
+| **M3** | LDAC / AAC 等扩展编解码器 | ✅ 2026-12-20 硬件验证通过（0.1.0.23：LDAC 44.1 kHz/909 kbps HQ，673 字节封包，声音正常）；AAC 等仍待做 |
+| **M3b** | 配置应用与控制接口（0.1.0.24）：控制设备 + IOCTL（GET_STATUS/GET_CONFIG/SET_CONFIG）、编码器偏好/LDAC 质量/测试音、每秒状态轮询 | ✅ 2026-12-20 硬件验证通过：免管理员打开控制设备、SQ 实时切换、测试音、SBC↔自动切换、配置持久化；`docs/config-app.md` |
+| **M3c** | 高规格端点（0.1.0.25/0.1.0.26/0.1.0.29）：16/24-bit × 44.1/48/96 kHz，流格式驱动 LDAC/SBC 协商（96k LDAC 990 kbps） | ✅ 2026-12-20 硬件验证通过：16-bit 96 kHz、24-bit 96 kHz / 48 kHz LDAC 990 kbps 声音正常；0.1.0.26 补齐 `DataRangeIntersection` 使 24-bit 格式可选；0.1.0.29 去掉耳机不支持的 88.2 kHz、空闲状态流格式上报和脚本健壮性修复（`docs/audio-pump.md`） |
+| **M4** | 低延迟调优、自适应码率、多设备并发 | 🟡 LDAC ABR 自动升降档已验证（0.1.0.27）；0.1.0.30 SBC 每包 2 帧已验证（247 字节包，SendMax 8704→217 µs，48 kHz 爆音消失）；多设备并发待做 |
+| **M5** | LC3（LE Audio 路径） | ⬜ |
+
+现状细节、已踩过的坑（`HANDOFF.md` §7）与下一步见 [`HANDOFF.md`](HANDOFF.md)；
+最新一次审核与根因结论见 [`docs/code-review-2026-12-20.md`](docs/code-review-2026-12-20.md)。
+
+### M1 绑定问题 —— 已解决（原为成败点）
+
+原问题：**第三方驱动能否抢下 `BTHENUM\{0000110b-…}` 这个被微软收件箱驱动
+`BthA2dp.sys` 占用的设备节点？**
+
+已从本机实际设备树 + 微软自己的 INF 确认：
+
+```
+设备实例      BTHENUM\{0000110B-…}_LOCALMFG&0046\B&8B3D9EE&0&0CAEBDE190ED_C00000000
+HardwareId    BTHENUM\{0000110b-…}_LOCALMFG&0046      ← 带本地射频厂商后缀
+CompatibleId  BTHENUM\{0000110b-…}                     ← 裸 GUID 只是兼容 ID
+实际绑定       BthA2dp  ←  microsoft_bluetooth_a2dp_src.inf
+```
+
+而微软 `microsoft_bluetooth_a2dp_src.inf` 的模型行是：
+
+```
+%BthA2dpSrc.DeviceDescription% = BthA2dpSrc, BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+```
+
+**与本 INF 声明的 ID 完全一致。** 所以不存在"架构上抢不下来"这回事——两者匹配同一个
+ID、同一 rank。唯一剩下的变量是 rank 相同时的排序，而 Windows 在 rank 相同时优先选
+DriverVer 更新的那个，微软那个 src INF 的日期是 `03/31/2024`。因此：
+
+- 这不是架构风险，是一个小的实测确认项
+- **保持本 INF 的 `DriverVer` 晚于收件箱 INF 的日期**是一个可操作的杠杆
+
+### 音频流式模型（参考 Windows 收件箱 `BthA2dp.sys` 与 Microsoft 公开文档）
+
+微软用定时器 + DPC 驱动的泵（`CPcmPin::SetTimer` / `CPcmPin::Timer DPC` /
+`CPcmPin::Pump`）走 KS 的 leading-edge 流指针，**不是 DMA**。延迟用三个差值度量：
+
+```
+writtenMinusSubmittedInUs     引擎已写、尚未发出
+submittedMinusCompletedInUs   已发出、尚未确认
+completedMinusPlayedOutInUs   已确认、耳机尚未播
+```
+
+配一个拥塞退避控制器（`CongestionBackoffEnabled` / `BackoffIncrement` /
+`BackoffFloorIncrement` / `StabilityIncrement`）。**这是本产品真正的工程内容——不是编解码器。**
+
+### 驱动框架（已定）
+
+| | 微软 `BthA2dp.sys` | 本项目 |
+|---|---|---|
+| 框架 | 经典 WDM | 经典 WDM（PortCls 适配器） |
+| KS 层 | 裸 KS（`KsCreateFilterFactory`） | PortCls + WaveRT 小端口 |
+
+最终选择了 **PortCls + WaveRT**：没有硬件 DMA 也能用 `AllocatePagesForMdl` /
+`MapAllocatedPages` 分配循环缓冲区，软件维护播放位置并用高分辨率定时器模拟缓冲完成中断
+（sysvad 的 `a2dphpminwavert` 就是这种写法）。细节见 `docs/portcls-skeleton-plan.md`。
+
+### 参考文档
+
+- [Bluetooth SIG 规范](https://www.bluetooth.com/specifications/specs/)：A2DP 1.3.2/1.4、
+  AVDTP 1.3、SBC（A2DP 附录 B）、Bluetooth Core（L2CAP/BR/EDR）
+- [Microsoft Learn — Bluetooth Classic Audio](https://learn.microsoft.com/windows-hardware/drivers/bluetooth/bluetooth-classic-audio)
+- [Microsoft Windows-driver-samples — sysvad](https://github.com/microsoft/Windows-driver-samples/tree/main/audio/sysvad)
+- [AOSP libldac](https://android.googlesource.com/platform/external/libldac)
+- [`docs/brb-l2cap-contract.md`](docs/brb-l2cap-contract.md) —— L2CAP / BRB 契约，
+  从 WDK 的 `bthddi.h` 还原，含 A2DP 源的完整 BRB 序列
+
+
+---
+
+## 七、来源与引用
+
+- 协议常量、消息布局和编解码参数来自公开规范：Bluetooth A2DP 1.3.2/1.4（含 SBC 附录 B）、
+  AVDTP 1.3、Bluetooth Core（L2CAP/BR/EDR），以及 Microsoft 公开的 WDK 头文件与文档。
+- LDAC 编码器使用 AOSP 的 `libldac`（Sony，Apache-2.0，子模块固定版本，未修改库源码）。
+- PortCls/WaveRT 音频端点与驱动骨架参考 Microsoft `Windows-driver-samples` 的 `sysvad`
+  示例（MIT）及 Microsoft 公开的 Bluetooth/Audio 驱动文档。
+- Windows 收件箱 `BthA2dp.sys` 的公开行为与架构信息用于确认设备节点绑定和音频流模型；
+  不复制任何第三方实现的代码、数据表或常量。
+- 配置应用界面遵循 Microsoft Fluent / WinUI 3 设计规范，图标为项目自绘，造型参考
+  Microsoft Fluent UI System Icons（MIT）。
+- SBC/AAC-LC/LC3 编码器按公开规范独立实现。

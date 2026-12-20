@@ -1,0 +1,149 @@
+/*=============================================================================
+ * ioctl_contract_test.c — contract checks for ead_ioctl.h.
+ *
+ * Without arguments: verifies the structure sizes and IOCTL code values that
+ * the C# configuration app mirrors, so a layout drift is caught in user mode.
+ *
+ * Usage:
+ *   ioctl_contract_test.exe                 prints sizes / IOCTL values
+ *   ioctl_contract_test.exe --live          GET_CONFIG + GET_STATUS
+ *   ioctl_contract_test.exe --set P E T     SET_CONFIG(pref, eqmid, tone)
+ *===========================================================================*/
+
+#include <windows.h>
+#include <winioctl.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "ead_ioctl.h"
+
+static int failures;
+
+#define CHECK(cond, ...)                                      \
+    do {                                                      \
+        if (!(cond)) { printf("[FAIL] " __VA_ARGS__); printf("\n"); failures++; } \
+    } while (0)
+
+static void test_contract(void)
+{
+    printf("sizeof EAD_CONFIG        = %u (expected 48)\n", (unsigned)sizeof(EAD_CONFIG));
+    printf("sizeof EAD_STATUS        = %u (expected 124)\n", (unsigned)sizeof(EAD_STATUS));
+    printf("sizeof EAD_PUMP_SNAPSHOT = %u (expected 72)\n", (unsigned)sizeof(EAD_PUMP_SNAPSHOT));
+    printf("IOCTL_EAD_GET_STATUS     = 0x%08X\n", (unsigned)IOCTL_EAD_GET_STATUS);
+    printf("IOCTL_EAD_SET_CONFIG     = 0x%08X\n", (unsigned)IOCTL_EAD_SET_CONFIG);
+    printf("IOCTL_EAD_GET_CONFIG     = 0x%08X\n", (unsigned)IOCTL_EAD_GET_CONFIG);
+
+    CHECK(sizeof(EAD_CONFIG) == 48, "EAD_CONFIG size drifted");
+    CHECK(sizeof(EAD_STATUS) == 124, "EAD_STATUS size drifted");
+    CHECK(sizeof(EAD_PUMP_SNAPSHOT) == 72, "EAD_PUMP_SNAPSHOT size drifted");
+    CHECK(IOCTL_EAD_GET_STATUS == 0x00226000u, "GET_STATUS CTL_CODE drifted");
+    CHECK(IOCTL_EAD_SET_CONFIG == 0x0022E004u, "SET_CONFIG CTL_CODE drifted");
+    CHECK(IOCTL_EAD_GET_CONFIG == 0x00226008u, "GET_CONFIG CTL_CODE drifted");
+}
+
+static HANDLE open_ctl(void)
+{
+    HANDLE h = CreateFileA(EAD_IOCTL_WIN32_PATH, GENERIC_READ | GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        printf("open %s failed: %lu\n", EAD_IOCTL_WIN32_PATH, GetLastError());
+        return INVALID_HANDLE_VALUE;
+    }
+    return h;
+}
+
+static int get_config(HANDLE h)
+{
+    EAD_CONFIG cfg;
+    DWORD ret = 0;
+
+    memset(&cfg, 0, sizeof(cfg));
+    if (!DeviceIoControl(h, IOCTL_EAD_GET_CONFIG, NULL, 0, &cfg, sizeof(cfg), &ret, NULL)) {
+        printf("GET_CONFIG failed: %lu\n", GetLastError());
+        return 0;
+    }
+    printf("config: size=%u version=%u preferred=%u eqmid=%u testtone=%u (ret=%lu)\n",
+           cfg.Size, cfg.Version, cfg.PreferredCodec, cfg.LdacEqmid, cfg.TestTone, ret);
+    CHECK(cfg.Size == sizeof(cfg) && cfg.Version == EAD_IOCTL_VERSION,
+          "GET_CONFIG returned bad header");
+    return 1;
+}
+
+static int set_config(HANDLE h, unsigned pref, unsigned eqmid, unsigned tone)
+{
+    EAD_CONFIG cfg;
+    EAD_CONFIG out;
+    DWORD ret = 0;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.Size = sizeof(cfg);
+    cfg.Version = EAD_IOCTL_VERSION;
+    cfg.PreferredCodec = pref;
+    cfg.LdacEqmid = eqmid;
+    cfg.TestTone = tone;
+    memset(&out, 0, sizeof(out));
+    if (!DeviceIoControl(h, IOCTL_EAD_SET_CONFIG, &cfg, sizeof(cfg),
+                         &out, sizeof(out), &ret, NULL)) {
+        printf("SET_CONFIG failed: %lu\n", GetLastError());
+        return 0;
+    }
+    printf("set ok: ret=%lu -> preferred=%u eqmid=%u testtone=%u\n",
+           ret, out.PreferredCodec, out.LdacEqmid, out.TestTone);
+    return 1;
+}
+
+static int get_status(HANDLE h)
+{
+    EAD_STATUS st;
+    DWORD ret = 0;
+
+    memset(&st, 0, sizeof(st));
+    if (!DeviceIoControl(h, IOCTL_EAD_GET_STATUS, NULL, 0, &st, sizeof(st), &ret, NULL)) {
+        printf("GET_STATUS failed: %lu\n", GetLastError());
+        return 0;
+    }
+    printf("status: size=%u ver=%u streaming=%u codec=%u rate=%u ch=%u bits=%u attempts=%u\n",
+           st.Size, st.Version, st.Streaming, st.NegotiatedCodec, st.SampleRate,
+           st.Channels, st.BitsPerSample, st.Attempts);
+    printf("        pref=%u cfgEq=%u tone=%u pumpConfigured=%u encCodec=%u kbps=%u eqUse=%u\n",
+           st.PreferredCodec, st.LdacEqmidConfig, st.TestTone, st.PumpConfigured,
+           st.EncoderCodec, st.BitrateKbps, st.LdacEqmidInUse);
+    printf("        frames=%u sent=%u failed=%u fps=%u lagMs=%u resyncs=%u "
+           "sendMaxUs=%u sendAvgUs=%u wakes=%u cfgStatus=0x%08X\n",
+           st.Frames, st.PacketsSent, st.PacketsFailed, st.FramesPerSec,
+           st.MaxLagMs, st.Resyncs, st.SendMaxUs, st.SendAvgUs, st.WakesPerSec,
+           st.ConfigStatus);
+    CHECK(st.Size == sizeof(st) && st.Version == EAD_IOCTL_VERSION,
+          "GET_STATUS returned bad header");
+    return 1;
+}
+
+int main(int argc, char **argv)
+{
+    test_contract();
+
+    if (argc > 1 && strcmp(argv[1], "--live") == 0) {
+        HANDLE h = open_ctl();
+        if (h != INVALID_HANDLE_VALUE) {
+            get_config(h);
+            get_status(h);
+            CloseHandle(h);
+        } else {
+            failures++;
+        }
+    } else if (argc > 1 && strcmp(argv[1], "--set") == 0 && argc >= 5) {
+        HANDLE h = open_ctl();
+        if (h != INVALID_HANDLE_VALUE) {
+            set_config(h, (unsigned)atoi(argv[2]), (unsigned)atoi(argv[3]),
+                       (unsigned)atoi(argv[4]));
+            get_config(h);
+            CloseHandle(h);
+        } else {
+            failures++;
+        }
+    }
+
+    printf("%s\n", failures ? "CONTRACT FAILURES" : "ioctl contract ok");
+    return failures ? 1 : 0;
+}

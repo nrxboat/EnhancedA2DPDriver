@@ -1,0 +1,1044 @@
+/*=============================================================================
+ * Adapter.cpp — DriverEntry / AddDevice / StartDevice and the adapter common.
+ *
+ * This is the PortCls adapter half: it creates the adapter common object,
+ * registers adapter power management, then installs the two subdevices that
+ * make up a render endpoint — the WaveRT wave filter and the topology filter
+ * — and wires their bridge pins together with
+ * PcRegisterPhysicalConnection.
+ *
+ * Once this runs, PnP has a KS render endpoint under the A2DP device node:
+ * the audio stack can enumerate it, WASAPI can open it, and the wave
+ * miniport's timer advances the position in real time.  The audio content
+ * itself still has nowhere to go; AVDTP/L2CAP and the codec path attach to
+ * the stream next (see docs/portcls-skeleton-plan.md).
+ *===========================================================================*/
+
+#include "Adapter.h"
+#include "BthTransport.h"
+#include "A2dpSession.h"
+#include "BthDiag.h"
+#include <wdmsec.h>
+
+/*-----------------------------------------------------------------------------
+ * Pool allocation for CUnknown-based classes.
+ *
+ * stdunk.h's inline operators are disabled (_NEW_DELETE_OPERATORS_); this is
+ * the replacement allocation used by every `new (POOL_FLAG_..., tag) Class`
+ * in the driver.  It zeroes the allocation like the DDK operators did, since
+ * CUnknown-based classes rely on members starting at zero where their
+ * constructors do not set them.  operator delete is left to stdunk.lib.
+ *---------------------------------------------------------------------------*/
+
+void * __cdecl operator new(size_t Size, POOL_FLAGS PoolFlags, ULONG Tag)
+{
+    /* The analyzer cannot see the call sites' flags and warns that this
+     * allocation might be executable.  Every caller passes
+     * POOL_FLAG_NON_PAGED (the CUnknown classes below); no call site requests
+     * executable memory, and none should. */
+#pragma warning(suppress: 28160)
+    PVOID p = ExAllocatePool2(PoolFlags, Size, Tag);
+    if (p != NULL)
+    {
+        RtlZeroMemory(p, Size);
+    }
+    return p;
+}
+
+/* The deleting-destructor path calls the sized operator delete; stdunk.lib
+ * only provides the unsized one. */
+void __cdecl operator delete(void *p, size_t Size)
+{
+    UNREFERENCED_PARAMETER(Size);
+    if (p != NULL)
+    {
+        ExFreePool(p);
+    }
+}
+
+/* M1 start-failure probe removed (M1 passed 2026-10-23).  If a future start
+ * failure needs localizing without a crash, docs/crash-investigation.md
+ * describes the technique: the driver wrote ProbeStep/ProbeStatus/ProbeQI*
+ * into its service key and one failed start was enough to find the failing
+ * call. */
+
+/*-----------------------------------------------------------------------------
+ * Driver entry points
+ *---------------------------------------------------------------------------*/
+extern "C" DRIVER_INITIALIZE DriverEntry;
+DRIVER_ADD_DEVICE AddDevice;
+
+NTSTATUS StartDevice
+(
+    _In_ PDEVICE_OBJECT  DeviceObject,
+    _In_ PIRP            Irp,
+    _In_ PRESOURCELIST   ResourceList
+);
+
+_Function_class_(DRIVER_DISPATCH)
+NTSTATUS PnpHandler
+(
+    _In_ PDEVICE_OBJECT  DeviceObject,
+    _Inout_ PIRP         Irp
+);
+
+/* PortCls's dispatch entries saved before the control-device wrappers take
+ * over; every request that is not for the control device is chained there. */
+static PDRIVER_DISPATCH g_EadOrigCreate = NULL;
+static PDRIVER_DISPATCH g_EadOrigCleanup = NULL;
+static PDRIVER_DISPATCH g_EadOrigClose = NULL;
+static PDRIVER_DISPATCH g_EadOrigDeviceControl = NULL;
+
+/*=============================================================================
+ * InstallSubdevice
+ *
+ * Creates a port/miniport pair, initializes the port with it, and registers
+ * the combination as a named subdevice.  Modelled on the DDK samples'
+ * helper of the same name, minus the dynamic-interface machinery the
+ * sideband samples need (our interfaces are declared statically by the INF).
+ *===========================================================================*/
+#pragma code_seg("PAGE")
+
+static NTSTATUS InstallSubdevice
+(
+    _In_  PDEVICE_OBJECT                   DeviceObject,
+    _In_  PIRP                             Irp,
+    _In_  PRESOURCELIST                    ResourceList,
+    _In_  REFCLSID                         PortClassId,
+    _In_  PFN_EAD_CREATE_MINIPORT       MiniportCreate,
+    _In_  PWSTR                            Name,
+    _In_  PUNKNOWN                         AdapterCommon,
+    _Out_ PUNKNOWN                        *OutUnknown
+)
+{
+    PAGED_CODE();
+
+    NTSTATUS    ntStatus;
+    PPORT       port = NULL;
+    PUNKNOWN    miniport = NULL;
+
+    ASSERT(DeviceObject != NULL);
+    ASSERT(Name != NULL);
+    ASSERT(OutUnknown != NULL);
+
+    *OutUnknown = NULL;
+
+    ntStatus = PcNewPort(&port, PortClassId);
+
+    if (NT_SUCCESS(ntStatus))
+    {
+        ntStatus = MiniportCreate(&miniport, AdapterCommon);
+    }
+
+    if (NT_SUCCESS(ntStatus))
+    {
+        ntStatus = port->Init(DeviceObject, Irp, miniport, AdapterCommon, ResourceList);
+
+        if (NT_SUCCESS(ntStatus))
+        {
+            ntStatus = PcRegisterSubdevice(DeviceObject, Name, port);
+        }
+    }
+
+    if (NT_SUCCESS(ntStatus))
+    {
+        /* Hand out the PORT pointer itself.  PcRegisterPhysicalConnection
+         * resolves each unknown by QI-ing it for IID_ISubdevice
+         * ({B4C90A61-...}), which the port implements - this is the same
+         * pointer PcRegisterSubdevice just accepted (ProbeQI1 confirms the
+         * QI succeeds).  Do NOT QI for IID_IUnknown here: portcls.sys's
+         * kernel IUnknown is {00000000-0000-0000-0000-C00000000046}
+         * (km/punknown.h), not the COM-standard value, and this build's
+         * IID_IUnknown constant is the standard one - the mismatch makes
+         * the port reject the QI with STATUS_INVALID_PARAMETER (measured:
+         * ProbeStep 0x205).  A miniport does not implement IID_ISubdevice,
+         * so it cannot be handed out either. */
+        *OutUnknown = PUNKNOWN(port);
+        port->AddRef();
+    }
+
+    if (miniport != NULL)
+    {
+        miniport->Release();
+    }
+    if (port != NULL)
+    {
+        port->Release();
+    }
+
+    return ntStatus;
+}
+
+/*=============================================================================
+ * StartDevice
+ *===========================================================================*/
+#pragma code_seg("PAGE")
+
+NTSTATUS StartDevice
+(
+    _In_ PDEVICE_OBJECT  DeviceObject,
+    _In_ PIRP            Irp,
+    _In_ PRESOURCELIST   ResourceList
+)
+{
+    PAGED_CODE();
+
+    NTSTATUS                    ntStatus = STATUS_SUCCESS;
+    PPortClassDeviceContext     extension;
+    PUNKNOWN                    waveUnknown = NULL;
+    PUNKNOWN                    topoUnknown = NULL;
+    CAdapterCommon             *adapterCommon = NULL;
+
+    ASSERT(DeviceObject != NULL);
+    ASSERT(Irp != NULL);
+    ASSERT(ResourceList != NULL);
+
+    extension = static_cast<PPortClassDeviceContext>(DeviceObject->DeviceExtension);
+    ASSERT(extension != NULL);
+
+    adapterCommon = new (POOL_FLAG_NON_PAGED, EAD_POOLTAG) CAdapterCommon(NULL);
+    if (adapterCommon == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    /* The creator's reference.  CUnknown's constructor (stdunk.lib)
+     * initializes the refcount to ZERO, unlike the DDK samples where the
+     * creator follows construction with an AddRef (sysvad: "(*Unknown)->AddRef()").
+     * Without this one reference the only count on the object is the one
+     * PcRegisterAdapterPowerManagement takes; the error path below would then
+     * Release() away that last count while PortCls still holds the pointer in
+     * the FDO extension (+0x118), and its PnpStopDevice rollback trips a
+     * use-after-free (0xC2/0x99 without verifier, 0x50 with it). */
+    adapterCommon->AddRef();
+
+    ntStatus = adapterCommon->Init(DeviceObject);
+
+    if (NT_SUCCESS(ntStatus))
+    {
+        /* Power management needs to be registered so PortCls can deliver
+         * D0/D3 transitions; the object carries the pointer. */
+        ntStatus = PcRegisterAdapterPowerManagement(PUNKNOWN(adapterCommon), DeviceObject);
+    }
+
+    if (NT_SUCCESS(ntStatus))
+    {
+        ntStatus = InstallSubdevice(DeviceObject,
+                                    Irp,
+                                    ResourceList,
+                                    CLSID_PortWaveRT,
+                                    CreateMiniportWaveRT,
+                                    EAD_WAVE_SUBDEVICE_NAME,
+                                    PUNKNOWN(adapterCommon),
+                                    &waveUnknown);
+    }
+
+    if (NT_SUCCESS(ntStatus))
+    {
+        ntStatus = InstallSubdevice(DeviceObject,
+                                    Irp,
+                                    ResourceList,
+                                    CLSID_PortTopology,
+                                    CreateMiniportTopology,
+                                    EAD_TOPOLOGY_SUBDEVICE_NAME,
+                                    PUNKNOWN(adapterCommon),
+                                    &topoUnknown);
+    }
+
+    if (NT_SUCCESS(ntStatus))
+    {
+        /* Wave bridge pin -> topology input pin.  The pin numbers must match
+         * the pin order in Tables.h. */
+        ntStatus = PcRegisterPhysicalConnection(DeviceObject,
+                                                waveUnknown,
+                                                EAD_PIN_WAVE_BRIDGE,
+                                                topoUnknown,
+                                                EAD_PIN_TOPO_WAVEOUT);
+        if (!NT_SUCCESS(ntStatus))
+        {
+            EAD_DPF("StartDevice: PcRegisterPhysicalConnection failed 0x%08X\n", ntStatus);
+        }
+    }
+
+    if (NT_SUCCESS(ntStatus))
+    {
+        /* Ownership of the adapter common moves to the device extension;
+         * PnpHandler releases it on remove. */
+        extension->m_pCommon = PUNKNOWN(adapterCommon);
+
+        /* Bluetooth comes up behind the endpoint, not in front of it: a
+         * failure to reach the radio or the headset must not make the audio
+         * endpoint disappear (the user can still see the device, and a later
+         * reconnect/PnP cycle retries).  The session thread logs its own
+         * progress (BthDiag.h). */
+        {
+            NTSTATUS btStatus = adapterCommon->StartBluetooth(
+                                    extension->m_DoNotUsePhysicalDeviceObject);
+            if (!NT_SUCCESS(btStatus))
+            {
+                EAD_DPF("StartDevice: Bluetooth session not started 0x%08X\n", btStatus);
+            }
+        }
+
+        /* Configuration/status control device.  Not fatal if it cannot be
+         * created: the audio endpoint must keep working without the app. */
+        {
+            NTSTATUS ctlStatus = EadCreateControlDevice(DeviceObject, adapterCommon);
+            if (!NT_SUCCESS(ctlStatus))
+            {
+                EAD_DPF("StartDevice: control device not created 0x%08X\n", ctlStatus);
+            }
+        }
+
+        adapterCommon = NULL;
+        EAD_DPF("StartDevice: wave + topology registered, endpoint installed\n");
+    }
+
+    EAD_SAFE_RELEASE(waveUnknown);
+    EAD_SAFE_RELEASE(topoUnknown);
+
+    if (adapterCommon != NULL)
+    {
+        adapterCommon->Release();
+    }
+
+    return ntStatus;
+}
+
+/*=============================================================================
+ * AddDevice
+ *===========================================================================*/
+#pragma code_seg("PAGE")
+
+NTSTATUS AddDevice
+(
+    _In_ PDRIVER_OBJECT  DriverObject,
+    _In_ PDEVICE_OBJECT  PhysicalDeviceObject
+)
+{
+    PAGED_CODE();
+
+    /* Room for the wave and topology subdevices.  The extension size is 0:
+     * PortCls allocates its own device context (see Adapter.h). */
+    return PcAddAdapterDevice(DriverObject,
+                              PhysicalDeviceObject,
+                              PCPFNSTARTDEVICE(StartDevice),
+                              4,
+                              0);
+}
+
+/*=============================================================================
+ * PnpHandler
+ *
+ * PortCls handles PnP; we only need to run before removal to release the
+ * adapter common object the device extension holds.
+ *===========================================================================*/
+#pragma code_seg("PAGE")
+
+_Function_class_(DRIVER_DISPATCH)
+NTSTATUS PnpHandler
+(
+    _In_    PDEVICE_OBJECT  DeviceObject,
+    _Inout_ PIRP            Irp
+)
+{
+    PAGED_CODE();
+
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+
+    if (stack->MinorFunction == IRP_MN_REMOVE_DEVICE)
+    {
+        PPortClassDeviceContext extension =
+            static_cast<PPortClassDeviceContext>(DeviceObject->DeviceExtension);
+        if (extension != NULL)
+        {
+            /* The control device holds a reference to the adapter common;
+             * tear it down before the extension's reference is released. */
+            EadDestroyControlDevice(DeviceObject);
+            if (extension->m_pCommon != NULL)
+            {
+                EAD_SAFE_RELEASE(extension->m_pCommon);
+            }
+        }
+    }
+
+    return PcDispatchIrp(DeviceObject, Irp);
+}
+
+/*=============================================================================
+ * Configuration control device (ead_ioctl.h)
+ *
+ * A single control device exposes IOCTL_EAD_GET_STATUS / GET_CONFIG /
+ * SET_CONFIG so the configuration app can read live state and choose the
+ * preferred codec / LDAC quality / test tone without elevation.  It is a
+ * separate device object (not the PortCls FDO) because it needs its own
+ * security descriptor (Authenticated Users read/write, no admin required).
+ *
+ * Create/Cleanup/Close/DeviceControl dispatch entries are wrapped in
+ * DriverEntry: requests for the control device are handled here; everything
+ * else (KS filter opens, PortCls internals) is chained to the handler that
+ * PcInitializeAdapterDriver installed.
+ *===========================================================================*/
+#pragma code_seg("PAGE")
+
+#define EAD_CONTROL_MAGIC    0x32435441u     /* 'ATC2' */
+#define EAD_CONTROL_SDDL     L"D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)"
+
+extern "C" const GUID GUID_DEVCLASS_EAD_CONTROL;
+
+typedef struct _EAD_CONTROL_DEVICE_EXTENSION
+{
+    ULONG           Magic;
+    KSPIN_LOCK      Lock;
+    CAdapterCommon *Adapter;    /* strong reference while the device exists */
+    BOOLEAN         Removed;
+} EAD_CONTROL_DEVICE_EXTENSION, *PEAD_CONTROL_DEVICE_EXTENSION;
+
+static PDEVICE_OBJECT g_EadControlDevice = NULL;
+static PDEVICE_OBJECT g_EadControlOwnerFdo = NULL;
+
+static BOOLEAN EadIsControlDevice(_In_opt_ PDEVICE_OBJECT DeviceObject)
+{
+    if (DeviceObject == NULL || DeviceObject->DeviceExtension == NULL ||
+        DeviceObject->DeviceType != FILE_DEVICE_UNKNOWN)
+    {
+        return FALSE;
+    }
+    return (*(volatile ULONG *)DeviceObject->DeviceExtension ==
+            EAD_CONTROL_MAGIC) ? TRUE : FALSE;
+}
+
+static NTSTATUS EadChainDispatch(_In_opt_ PDRIVER_DISPATCH Original,
+                                    _In_ PDEVICE_OBJECT DeviceObject,
+                                    _Inout_ PIRP Irp)
+{
+    if (Original != NULL)
+    {
+        return Original(DeviceObject, Irp);
+    }
+    Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
+
+_Function_class_(DRIVER_DISPATCH)
+static NTSTATUS EadCtlCreateDispatch(_In_ PDEVICE_OBJECT DeviceObject,
+                                        _Inout_ PIRP Irp)
+{
+    PAGED_CODE();
+
+    if (!EadIsControlDevice(DeviceObject))
+    {
+        return EadChainDispatch(g_EadOrigCreate, DeviceObject, Irp);
+    }
+
+    {
+        PEAD_CONTROL_DEVICE_EXTENSION ext =
+            (PEAD_CONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+        NTSTATUS status = ext->Removed ? STATUS_DEVICE_REMOVED : STATUS_SUCCESS;
+
+        Irp->IoStatus.Status = status;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return status;
+    }
+}
+
+_Function_class_(DRIVER_DISPATCH)
+static NTSTATUS EadCtlCleanupDispatch(_In_ PDEVICE_OBJECT DeviceObject,
+                                         _Inout_ PIRP Irp)
+{
+    PAGED_CODE();
+
+    if (!EadIsControlDevice(DeviceObject))
+    {
+        return EadChainDispatch(g_EadOrigCleanup, DeviceObject, Irp);
+    }
+
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+_Function_class_(DRIVER_DISPATCH)
+static NTSTATUS EadCtlCloseDispatch(_In_ PDEVICE_OBJECT DeviceObject,
+                                       _Inout_ PIRP Irp)
+{
+    PAGED_CODE();
+
+    if (!EadIsControlDevice(DeviceObject))
+    {
+        return EadChainDispatch(g_EadOrigClose, DeviceObject, Irp);
+    }
+
+    Irp->IoStatus.Status = STATUS_SUCCESS;
+    Irp->IoStatus.Information = 0;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS EadHandleControlIoctl(_In_ CAdapterCommon *Adapter,
+                                         _In_ ULONG Code,
+                                         _In_reads_bytes_opt_(InputLength) PVOID Buffer,
+                                         _In_ ULONG InputLength,
+                                         _In_ ULONG OutputLength,
+                                         _Out_ ULONG *InfoOut)
+{
+    *InfoOut = 0;
+
+    switch (Code)
+    {
+    case IOCTL_EAD_GET_STATUS:
+        {
+            EAD_STATUS st;
+            EAD_CONFIG cfg;
+            EAD_PUMP_SNAPSHOT pump;
+            CA2dpSession *session;
+
+            if (OutputLength < sizeof(EAD_STATUS) || Buffer == NULL)
+            {
+                *InfoOut = sizeof(EAD_STATUS);
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+
+            RtlZeroMemory(&st, sizeof(st));
+            st.Size = sizeof(st);
+            st.Version = EAD_IOCTL_VERSION;
+
+            Adapter->GetConfiguration(&cfg);
+            st.PreferredCodec = cfg.PreferredCodec;
+            st.LdacEqmidConfig = cfg.LdacEqmid;
+            st.TestTone = cfg.TestTone;
+
+            session = Adapter->GetBluetoothSession();
+            if (session != NULL)
+            {
+                EAD_CODEC codec = session->Codec();
+
+                st.Streaming = session->IsStreaming() ? 1u : 0u;
+                st.NegotiatedCodec = (ULONG)codec;
+                st.Attempts = session->Attempts();
+                st.StreamRate = session->StreamRate();
+                st.StreamChannels = session->StreamChannels();
+                st.StreamBits = session->StreamBits();
+                if (codec == EAD_CODEC_SBC)
+                {
+                    const avdtp_sbc_caps_t *sbc = session->SbcConfiguration();
+
+                    st.SampleRate = avdtp_sbc_sf_hz(sbc->sampling_freq);
+                    st.Channels = avdtp_sbc_channels(sbc->channel_mode);
+                }
+                else if (codec == EAD_CODEC_LDAC)
+                {
+                    const avdtp_ldac_caps_t *ldac = session->LdacConfiguration();
+
+                    st.SampleRate = avdtp_ldac_sf_hz(ldac->sampling_freq);
+                    st.Channels = avdtp_ldac_channels(ldac->channel_mode);
+                }
+            }
+
+            Adapter->GetPumpSnapshot(&pump);
+            st.PumpConfigured = pump.Configured;
+            st.EncoderCodec = pump.Codec;
+            st.BitrateKbps = pump.BitrateKbps;
+            st.BitsPerSample = pump.BitsPerSample;
+            st.LdacEqmidInUse = pump.LdacEqmid;
+            st.Frames = pump.Frames;
+            st.PacketsSent = pump.PacketsSent;
+            st.PacketsFailed = pump.PacketsFailed;
+            st.FramesPerSec = pump.FramesPerSec;
+            st.MaxLagMs = pump.MaxLagMs;
+            st.Resyncs = pump.Resyncs;
+            st.SendMaxUs = pump.SendMaxUs;
+            st.SendAvgUs = pump.SendAvgUs;
+            st.WakesPerSec = pump.WakesPerSec;
+            st.ConfigStatus = pump.ConfigStatus;
+
+            RtlCopyMemory(Buffer, &st, sizeof(st));
+            *InfoOut = sizeof(st);
+            return STATUS_SUCCESS;
+        }
+
+    case IOCTL_EAD_GET_CONFIG:
+        {
+            EAD_CONFIG cfg;
+
+            if (OutputLength < sizeof(EAD_CONFIG) || Buffer == NULL)
+            {
+                *InfoOut = sizeof(EAD_CONFIG);
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            Adapter->GetConfiguration(&cfg);
+            RtlCopyMemory(Buffer, &cfg, sizeof(cfg));
+            *InfoOut = sizeof(cfg);
+            return STATUS_SUCCESS;
+        }
+
+    case IOCTL_EAD_SET_CONFIG:
+        {
+            EAD_CONFIG cfg;
+            EAD_CONFIG now;
+
+            if (InputLength < sizeof(EAD_CONFIG) || Buffer == NULL)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            RtlCopyMemory(&cfg, Buffer, sizeof(cfg));
+            if (cfg.Size != sizeof(EAD_CONFIG) ||
+                cfg.Version != EAD_IOCTL_VERSION)
+            {
+                return STATUS_REVISION_MISMATCH;
+            }
+            if (cfg.PreferredCodec > EAD_CODEC_PREF_LDAC ||
+                cfg.LdacEqmid > EAD_LDAC_EQ_ABR ||
+                cfg.TestTone > 1u)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            Adapter->SetConfiguration(cfg.PreferredCodec, cfg.LdacEqmid,
+                                      cfg.TestTone);
+            Adapter->GetConfiguration(&now);
+            if (OutputLength >= sizeof(EAD_CONFIG) && Buffer != NULL)
+            {
+                RtlCopyMemory(Buffer, &now, sizeof(now));
+                *InfoOut = sizeof(now);
+            }
+            return STATUS_SUCCESS;
+        }
+
+    default:
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+}
+
+_Function_class_(DRIVER_DISPATCH)
+static NTSTATUS EadCtlDeviceControlDispatch(_In_ PDEVICE_OBJECT DeviceObject,
+                                               _Inout_ PIRP Irp)
+{
+    PAGED_CODE();
+
+    if (!EadIsControlDevice(DeviceObject))
+    {
+        return EadChainDispatch(g_EadOrigDeviceControl, DeviceObject, Irp);
+    }
+
+    {
+        PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+        PEAD_CONTROL_DEVICE_EXTENSION ext =
+            (PEAD_CONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+        CAdapterCommon *adapter = NULL;
+        KIRQL oldIrql;
+        NTSTATUS status;
+        ULONG info = 0;
+
+        KeAcquireSpinLock(&ext->Lock, &oldIrql);
+        adapter = ext->Adapter;
+        if (adapter != NULL)
+        {
+            adapter->AddRef();
+        }
+        KeReleaseSpinLock(&ext->Lock, oldIrql);
+
+        if (adapter == NULL)
+        {
+            status = STATUS_DEVICE_REMOVED;
+        }
+        else
+        {
+            status = EadHandleControlIoctl(adapter,
+                                              stack->Parameters.DeviceIoControl.IoControlCode,
+                                              Irp->AssociatedIrp.SystemBuffer,
+                                              stack->Parameters.DeviceIoControl.InputBufferLength,
+                                              stack->Parameters.DeviceIoControl.OutputBufferLength,
+                                              &info);
+            adapter->Release();
+        }
+
+        Irp->IoStatus.Status = status;
+        Irp->IoStatus.Information = info;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return status;
+    }
+}
+
+NTSTATUS EadCreateControlDevice(_In_ PDEVICE_OBJECT Fdo,
+                                   _In_ CAdapterCommon *Adapter)
+{
+    PAGED_CODE();
+
+    UNICODE_STRING deviceName;
+    UNICODE_STRING linkName;
+    UNICODE_STRING sddl;
+    PDEVICE_OBJECT device = NULL;
+    PEAD_CONTROL_DEVICE_EXTENSION ext;
+    NTSTATUS status;
+
+    if (Fdo == NULL || Adapter == NULL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (g_EadControlDevice != NULL)
+    {
+        return STATUS_OBJECT_NAME_COLLISION;
+    }
+
+    RtlInitUnicodeString(&deviceName, EAD_IOCTL_DEVICE_NAME);
+    RtlInitUnicodeString(&linkName, EAD_IOCTL_SYMLINK_NAME);
+    RtlInitUnicodeString(&sddl, EAD_CONTROL_SDDL);
+
+    status = IoCreateDeviceSecure(Fdo->DriverObject,
+                                  sizeof(EAD_CONTROL_DEVICE_EXTENSION),
+                                  &deviceName,
+                                  FILE_DEVICE_UNKNOWN,
+                                  FILE_DEVICE_SECURE_OPEN,
+                                  FALSE,
+                                  &sddl,
+                                  &GUID_DEVCLASS_EAD_CONTROL,
+                                  &device);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+
+    device->Flags &= ~DO_DEVICE_INITIALIZING;
+
+    ext = (PEAD_CONTROL_DEVICE_EXTENSION)device->DeviceExtension;
+    RtlZeroMemory(ext, sizeof(*ext));
+    ext->Magic = EAD_CONTROL_MAGIC;
+    KeInitializeSpinLock(&ext->Lock);
+    ext->Adapter = Adapter;
+    ext->Removed = FALSE;
+    Adapter->AddRef();
+
+    status = IoCreateSymbolicLink(&linkName, &deviceName);
+    if (!NT_SUCCESS(status))
+    {
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&ext->Lock, &oldIrql);
+        ext->Removed = TRUE;
+        ext->Adapter = NULL;
+        KeReleaseSpinLock(&ext->Lock, oldIrql);
+        IoDeleteDevice(device);
+        Adapter->Release();
+        return status;
+    }
+
+    g_EadControlOwnerFdo = Fdo;
+    g_EadControlDevice = device;
+    return STATUS_SUCCESS;
+}
+
+void EadDestroyControlDevice(_In_ PDEVICE_OBJECT Fdo)
+{
+    PAGED_CODE();
+
+    PDEVICE_OBJECT device = g_EadControlDevice;
+    UNICODE_STRING linkName;
+    PEAD_CONTROL_DEVICE_EXTENSION ext;
+    CAdapterCommon *adapter = NULL;
+    KIRQL oldIrql;
+
+    if (device == NULL)
+    {
+        return;
+    }
+    if (Fdo != NULL && g_EadControlOwnerFdo != Fdo)
+    {
+        return;
+    }
+
+    g_EadControlDevice = NULL;
+    g_EadControlOwnerFdo = NULL;
+
+    RtlInitUnicodeString(&linkName, EAD_IOCTL_SYMLINK_NAME);
+    IoDeleteSymbolicLink(&linkName);
+
+    ext = (PEAD_CONTROL_DEVICE_EXTENSION)device->DeviceExtension;
+    KeAcquireSpinLock(&ext->Lock, &oldIrql);
+    ext->Removed = TRUE;
+    adapter = ext->Adapter;
+    ext->Adapter = NULL;
+    KeReleaseSpinLock(&ext->Lock, oldIrql);
+
+    IoDeleteDevice(device);
+    if (adapter != NULL)
+    {
+        adapter->Release();
+    }
+}
+
+/*=============================================================================
+ * DriverEntry
+ *===========================================================================*/
+#pragma code_seg("INIT")
+
+extern "C" NTSTATUS DriverEntry
+(
+    _In_ PDRIVER_OBJECT  DriverObject,
+    _In_ PUNICODE_STRING RegistryPath
+)
+{
+    PAGED_CODE();
+
+    NTSTATUS ntStatus;
+
+    EAD_DPF("DriverEntry\n");
+
+    ntStatus = PcInitializeAdapterDriver(DriverObject,
+                                         RegistryPath,
+                                         PDRIVER_ADD_DEVICE(AddDevice));
+
+    if (NT_SUCCESS(ntStatus))
+    {
+        /* Route PnP through our handler so removal can release the adapter
+         * common; everything else is forwarded to PortCls. */
+        DriverObject->MajorFunction[IRP_MJ_PNP] = PDRIVER_DISPATCH(PnpHandler);
+
+        /* Wrap the file-object dispatch entries for the configuration control
+         * device; every other device object (KS filters, PortCls internals)
+         * is chained to the handlers PortCls installed. */
+        g_EadOrigCreate = DriverObject->MajorFunction[IRP_MJ_CREATE];
+        g_EadOrigCleanup = DriverObject->MajorFunction[IRP_MJ_CLEANUP];
+        g_EadOrigClose = DriverObject->MajorFunction[IRP_MJ_CLOSE];
+        g_EadOrigDeviceControl = DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL];
+
+        DriverObject->MajorFunction[IRP_MJ_CREATE] =
+            PDRIVER_DISPATCH(EadCtlCreateDispatch);
+        DriverObject->MajorFunction[IRP_MJ_CLEANUP] =
+            PDRIVER_DISPATCH(EadCtlCleanupDispatch);
+        DriverObject->MajorFunction[IRP_MJ_CLOSE] =
+            PDRIVER_DISPATCH(EadCtlCloseDispatch);
+        DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] =
+            PDRIVER_DISPATCH(EadCtlDeviceControlDispatch);
+    }
+
+    return ntStatus;
+}
+
+#pragma code_seg()
+
+/*=============================================================================
+ * CAdapterCommon
+ *
+ * Kept in the default (non-paged) segment: PortCls can deliver power
+ * transitions at raised IRQL, and there is nothing here worth paging out.
+ *===========================================================================*/
+
+CAdapterCommon::~CAdapterCommon()
+{
+    /* Remove path: PnpHandler releases the adapter common.  Stop before the
+     * object goes away so the session thread cannot outlive its owner. */
+    StopBluetooth();
+}
+
+NTSTATUS CAdapterCommon::Init(_In_ PDEVICE_OBJECT DeviceObject)
+{
+    ASSERT(DeviceObject != NULL);
+
+    m_pDeviceObject = DeviceObject;
+    m_PowerState.DeviceState = PowerDeviceD0;
+    m_pTransport = NULL;
+    m_pSession = NULL;
+
+    /* Defaults: automatic codec choice (LDAC preferred, SBC fallback), LDAC
+     * HQ (909 kbps), test tone off.  The app persists and pushes its config;
+     * the driver only holds it in memory per PnP start. */
+    m_PreferredCodec = EAD_CODEC_PREF_AUTO;
+    m_LdacEqmid = EAD_LDAC_EQ_HQ;
+    m_TestTone = 0;
+
+    KeInitializeSpinLock(&m_PumpLock);
+    RtlZeroMemory(&m_PumpSnapshot, sizeof(m_PumpSnapshot));
+    m_PumpSnapshot.ConfigStatus = (ULONG)STATUS_DEVICE_NOT_READY;
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS CAdapterCommon::StartBluetooth(_In_ PDEVICE_OBJECT Pdo)
+{
+    PAGED_CODE();
+
+    NTSTATUS status;
+
+    if (m_pTransport != NULL)
+    {
+        return STATUS_SUCCESS;
+    }
+    if (Pdo == NULL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    m_pTransport = new (POOL_FLAG_NON_PAGED, EAD_POOLTAG) CA2dpBthTransport();
+    if (m_pTransport == NULL)
+    {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    /* Interface acquisition and the local-address BRB happen here, at
+     * PASSIVE_LEVEL in the start path, so the session thread starts with a
+     * transport that is known to work. */
+    status = m_pTransport->Initialize(m_pDeviceObject, Pdo);
+    EadDiagRecord(EAD_DIAG_TRANSPORT_INIT, status, (ULONG)(ULONG_PTR)Pdo, 0);
+    if (!NT_SUCCESS(status))
+    {
+        delete m_pTransport;
+        m_pTransport = NULL;
+        return status;
+    }
+
+    m_pSession = new (POOL_FLAG_NON_PAGED, EAD_POOLTAG) CA2dpSession();
+    if (m_pSession == NULL)
+    {
+        m_pTransport->Uninitialize();
+        delete m_pTransport;
+        m_pTransport = NULL;
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    status = m_pSession->Initialize(m_pTransport, m_pDeviceObject, this);
+    if (!NT_SUCCESS(status))
+    {
+        delete m_pSession;
+        m_pSession = NULL;
+        m_pTransport->Uninitialize();
+        delete m_pTransport;
+        m_pTransport = NULL;
+        return status;
+    }
+
+    status = m_pSession->Start();
+    EadDiagRecord(EAD_DIAG_SESSION_START, status, 0, 0);
+    if (!NT_SUCCESS(status))
+    {
+        delete m_pSession;
+        m_pSession = NULL;
+        m_pTransport->Uninitialize();
+        delete m_pTransport;
+        m_pTransport = NULL;
+    }
+
+    return status;
+}
+
+void CAdapterCommon::StopBluetooth()
+{
+    PAGED_CODE();
+
+    if (m_pSession != NULL)
+    {
+        m_pSession->Stop();
+        delete m_pSession;
+        m_pSession = NULL;
+    }
+
+    if (m_pTransport != NULL)
+    {
+        m_pTransport->Uninitialize();
+        delete m_pTransport;
+        m_pTransport = NULL;
+    }
+}
+
+/*=============================================================================
+ * Control-interface configuration and pump snapshot
+ *===========================================================================*/
+
+void CAdapterCommon::SetConfiguration(_In_ ULONG PreferredCodec,
+                                      _In_ ULONG LdacEqmid,
+                                      _In_ ULONG TestTone)
+{
+    InterlockedExchange(&m_PreferredCodec, (LONG)PreferredCodec);
+    InterlockedExchange(&m_LdacEqmid, (LONG)LdacEqmid);
+    InterlockedExchange(&m_TestTone, (LONG)TestTone);
+}
+
+void CAdapterCommon::GetConfiguration(_Out_ EAD_CONFIG *Config) const
+{
+    RtlZeroMemory(Config, sizeof(*Config));
+    Config->Size = sizeof(*Config);
+    Config->Version = EAD_IOCTL_VERSION;
+    Config->PreferredCodec = (ULONG)m_PreferredCodec;
+    Config->LdacEqmid = (ULONG)m_LdacEqmid;
+    Config->TestTone = (ULONG)m_TestTone;
+}
+
+void CAdapterCommon::PublishPumpSnapshot(_In_ const EAD_PUMP_SNAPSHOT *Snapshot)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&m_PumpLock, &oldIrql);
+    RtlCopyMemory(&m_PumpSnapshot, Snapshot, sizeof(m_PumpSnapshot));
+    KeReleaseSpinLock(&m_PumpLock, oldIrql);
+}
+
+void CAdapterCommon::GetPumpSnapshot(_Out_ EAD_PUMP_SNAPSHOT *Snapshot)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&m_PumpLock, &oldIrql);
+    RtlCopyMemory(Snapshot, &m_PumpSnapshot, sizeof(*Snapshot));
+    KeReleaseSpinLock(&m_PumpLock, oldIrql);
+}
+
+STDMETHODIMP_(NTSTATUS) CAdapterCommon::NonDelegatingQueryInterface
+(
+    _In_          REFIID  Interface,
+    _COM_Outptr_  PVOID * Object
+)
+{
+    ASSERT(Object);
+
+    if (IsEqualGUIDAligned(Interface, IID_IUnknown) ||
+        IsEqualGUIDAligned(Interface, EAD_IID_KernelIUnknown) ||
+        IsEqualGUIDAligned(Interface, IID_IAdapterPowerManagement))
+    {
+        *Object = PVOID(PADAPTERPOWERMANAGEMENT(this));
+    }
+    else
+    {
+        *Object = NULL;
+    }
+
+    if (*Object != NULL)
+    {
+        ((PUNKNOWN)(*Object))->AddRef();
+    }
+
+    return (*Object != NULL) ? STATUS_SUCCESS : STATUS_INVALID_PARAMETER;
+}
+
+STDMETHODIMP_(void) CAdapterCommon::PowerChangeState(_In_ POWER_STATE NewState)
+{
+    /* There is no hardware to sequence.  Remember the state so the audio
+     * pump can gate on it when it exists (next milestone). */
+    m_PowerState = NewState;
+}
+
+STDMETHODIMP_(NTSTATUS) CAdapterCommon::QueryPowerChangeState(_In_ POWER_STATE NewStateQuery)
+{
+    UNREFERENCED_PARAMETER(NewStateQuery);
+
+    return STATUS_SUCCESS;
+}
+
+STDMETHODIMP_(NTSTATUS) CAdapterCommon::QueryDeviceCapabilities
+(
+    _Inout_updates_bytes_(sizeof(DEVICE_CAPABILITIES)) PDEVICE_CAPABILITIES PowerDeviceCaps
+)
+{
+    ASSERT(PowerDeviceCaps != NULL);
+
+    /* Software endpoint: D0 while the system is working, D3 otherwise. */
+    for (int i = PowerSystemWorking; i < PowerSystemMaximum; i++)
+    {
+        PowerDeviceCaps->DeviceState[i] =
+            (i == PowerSystemWorking) ? PowerDeviceD0 : PowerDeviceD3;
+    }
+
+    return STATUS_SUCCESS;
+}

@@ -1,0 +1,159 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace EadConfig;
+
+// Mirrors include/ead_ioctl.h.  All fields are 32-bit; keep the layout and
+// the two sizes (48 / 124) in sync with test/ioctl_contract_test.c.
+[StructLayout(LayoutKind.Sequential)]
+internal struct EadConfigData
+{
+    public uint Size;
+    public uint Version;
+    public uint PreferredCodec;   // 0 auto, 1 SBC, 2 LDAC
+    public uint LdacEqmid;        // 0 HQ, 1 SQ, 2 MQ
+    public uint TestTone;         // 0/1
+    public uint Reserved0, Reserved1, Reserved2, Reserved3, Reserved4, Reserved5, Reserved6;
+}
+
+[StructLayout(LayoutKind.Sequential)]
+internal struct EadStatusData
+{
+    public uint Size;
+    public uint Version;
+
+    public uint Streaming;
+    public uint NegotiatedCodec;  // 0 none, 1 SBC, 2 LDAC
+    public uint SampleRate;
+    public uint Channels;
+    public uint Attempts;
+
+    public uint PreferredCodec;
+    public uint LdacEqmidConfig;
+    public uint TestTone;
+
+    public uint PumpConfigured;
+    public uint EncoderCodec;     // 0 none, 1 SBC, 2 LDAC
+    public uint BitrateKbps;
+    public uint LdacEqmidInUse;
+    public uint Frames;
+    public uint PacketsSent;
+    public uint PacketsFailed;
+    public uint FramesPerSec;
+    public uint MaxLagMs;
+    public uint Resyncs;
+    public uint SendMaxUs;
+    public uint SendAvgUs;
+    public uint WakesPerSec;
+    public uint ConfigStatus;
+    public uint BitsPerSample;
+    public uint StreamRate;
+    public uint StreamChannels;
+    public uint StreamBits;
+    public uint Reserved0, Reserved1, Reserved2;
+}
+
+internal static class EadNative
+{
+    public const uint IoctlVersion = 1;
+    public const uint IoctlGetStatus = 0x00226000;  // CTL_CODE(0x22, 0x800, BUFFERED, READ)
+    public const uint IoctlSetConfig = 0x0022E004;  // CTL_CODE(0x22, 0x801, BUFFERED, RW)
+    public const uint IoctlGetConfig = 0x00226008;  // CTL_CODE(0x22, 0x802, BUFFERED, READ)
+    public const string DevicePath = @"\\.\EadCtl";
+
+    private const uint GenericRead = 0x80000000;
+    private const uint GenericWrite = 0x40000000;
+    private const uint FileShareRead = 0x00000001;
+    private const uint FileShareWrite = 0x00000002;
+    private const uint OpenExisting = 3;
+    private const uint FileAttributeNormal = 0x00000080;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(
+        string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        IntPtr lpSecurityAttributes, uint dwCreationDisposition,
+        uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
+    private static extern bool DeviceIoControlStatus(
+        SafeFileHandle hDevice, uint dwIoControlCode,
+        IntPtr lpInBuffer, uint nInBufferSize,
+        out EadStatusData lpOutBuffer, uint nOutBufferSize,
+        out uint lpBytesReturned, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
+    private static extern bool DeviceIoControlConfig(
+        SafeFileHandle hDevice, uint dwIoControlCode,
+        IntPtr lpInBuffer, uint nInBufferSize,
+        out EadConfigData lpOutBuffer, uint nOutBufferSize,
+        out uint lpBytesReturned, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
+    private static extern bool DeviceIoControlSetConfig(
+        SafeFileHandle hDevice, uint dwIoControlCode,
+        ref EadConfigData lpInBuffer, uint nInBufferSize,
+        out EadConfigData lpOutBuffer, uint nOutBufferSize,
+        out uint lpBytesReturned, IntPtr lpOverlapped);
+
+    private static SafeFileHandle Open()
+    {
+        SafeFileHandle h = CreateFileW(DevicePath, GenericRead | GenericWrite,
+                                       FileShareRead | FileShareWrite, IntPtr.Zero,
+                                       OpenExisting, FileAttributeNormal, IntPtr.Zero);
+        if (h.IsInvalid)
+        {
+            int err = Marshal.GetLastWin32Error();
+            h.Dispose();
+            throw new Win32Exception(err);
+        }
+        return h;
+    }
+
+    public static EadStatusData GetStatus()
+    {
+        using SafeFileHandle h = Open();
+        uint size = (uint)Marshal.SizeOf<EadStatusData>();
+        if (!DeviceIoControlStatus(h, IoctlGetStatus, IntPtr.Zero, 0,
+                                   out EadStatusData st, size, out _, IntPtr.Zero))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        if (st.Size != size || st.Version != IoctlVersion)
+        {
+            throw new InvalidOperationException(
+                $"驱动返回的状态结构不匹配（size={st.Size}, version={st.Version}）");
+        }
+        return st;
+    }
+
+    public static EadConfigData GetConfig()
+    {
+        using SafeFileHandle h = Open();
+        uint size = (uint)Marshal.SizeOf<EadConfigData>();
+        if (!DeviceIoControlConfig(h, IoctlGetConfig, IntPtr.Zero, 0,
+                                   out EadConfigData cfg, size, out _, IntPtr.Zero))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        if (cfg.Size != size || cfg.Version != IoctlVersion)
+        {
+            throw new InvalidOperationException(
+                $"驱动返回的配置结构不匹配（size={cfg.Size}, version={cfg.Version}）");
+        }
+        return cfg;
+    }
+
+    public static EadConfigData SetConfig(EadConfigData cfg)
+    {
+        cfg.Size = (uint)Marshal.SizeOf<EadConfigData>();
+        cfg.Version = IoctlVersion;
+        using SafeFileHandle h = Open();
+        if (!DeviceIoControlSetConfig(h, IoctlSetConfig, ref cfg, cfg.Size,
+                                      out EadConfigData outCfg, cfg.Size, out _, IntPtr.Zero))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        return outCfg;
+    }
+}

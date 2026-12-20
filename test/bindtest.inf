@@ -1,0 +1,76 @@
+;=============================================================================
+; bindtest.inf — binding test package
+;
+; Purpose: declare the A2DP sink ID that the in-box Microsoft driver also
+; declares, and observe which one PnP picks. See test/bindtest.c.
+;
+; Deliberately minimal: no ks.inf, no wdmaudio.inf, no KS filter registration.
+; Those are needed to produce a working audio endpoint, not to be selected as
+; the function driver. Fewer moving parts means a cleaner answer to the one
+; question being asked.
+;
+; CatalogFile is REQUIRED, not optional. pnputil refuses a driver package whose
+; INF has no catalog with the message:
+;   "The third-party INF does not contain digital signature information."
+; A test-signed .sys alone is NOT sufficient — the .sys signature and the
+; package catalog signature are separate checks. Generate the catalog with
+; Inf2Cat (it ships in bin\<ver>\x86, not x64) and sign it with the same cert.
+;=============================================================================
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = MEDIA
+ClassGUID   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+; Inf2Cat validates DriverVer against UTC, so in a timezone ahead of UTC a
+; same-day-as-local date is rejected as "postdated DriverVer not allowed".
+; Keep this at least one day behind local time. It remains far newer than the
+; in-box A2DP INF (03/31/2024), which is all the ranking tie-break needs.
+DriverVer   = 10/13/2026,1.0.0.0
+CatalogFile = bindtest.cat
+PnpLockDown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+bindtest.sys = 1,,
+
+[DestinationDirs]
+BindTest_CopyFiles = 13
+
+[Manufacturer]
+%Provider% = BindTest,NTamd64.10.0...16299,NTamd64.10.0...22000
+
+; Same ID the in-box microsoft_bluetooth_a2dp_src.inf declares.
+[BindTest.NTamd64.10.0...16299]
+%DeviceDesc% = BindTest_Install,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+
+[BindTest.NTamd64.10.0...22000]
+%DeviceDesc% = BindTest_Install,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+
+[BindTest_Install]
+CopyFiles = BindTest_CopyFiles
+AddReg    = BindTest_AddReg
+
+[BindTest_CopyFiles]
+bindtest.sys,,,0x100
+
+[BindTest_AddReg]
+HKR,,Driver,,bindtest.sys
+
+[BindTest_Install.Services]
+AddService = BindTest,0x00000002,BindTest_ServiceInstall
+
+[BindTest_ServiceInstall]
+DisplayName   = %ServiceDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\bindtest.sys
+
+[Strings]
+Provider    = "EadA2dp Project"
+DiskName    = "EadA2dp Binding Test Disk"
+DeviceDesc  = "EadA2dp Binding Test"
+ServiceDesc = "EadA2dp Binding Test Service"

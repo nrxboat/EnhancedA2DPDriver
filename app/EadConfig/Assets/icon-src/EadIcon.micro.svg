@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Enhanced A2DP Driver 配置 — 应用图标（16 px）
+  16 px 下三段声波条会糊成一块，按小尺寸简化原则改为两段（左低右高），
+  其余造型与 EadIcon.small.svg 保持一致。
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 48 48">
+  <defs>
+    <linearGradient id="band" x1="8" y1="2" x2="38" y2="31" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#B3C5D8"/>
+      <stop offset="1" stop-color="#416182"/>
+    </linearGradient>
+    <linearGradient id="cup" x1="16" y1="25" x2="16" y2="46" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1EAEFF"/>
+      <stop offset="1" stop-color="#0060B8"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="24" y1="25" x2="24" y2="43" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FFA53F"/>
+      <stop offset="1" stop-color="#EE5228"/>
+    </linearGradient>
+  </defs>
+
+  <path d="M2.4 24A21.6 21.6 0 0 1 45.6 24V31H41.8V24A17.8 17.8 0 0 0 6.2 24V31H2.4Z" fill="url(#band)"/>
+  <rect x="2.8" y="26.2" width="13.2" height="18.8" rx="5" fill="url(#cup)"/>
+  <rect x="32" y="26.2" width="13.2" height="18.8" rx="5" fill="url(#cup)"/>
+
+  <g fill="url(#wave)">
+    <rect x="18" y="32.4" width="3.8" height="10.4" rx="1.9"/>
+    <rect x="26.2" y="26.4" width="3.8" height="16.4" rx="1.9"/>
+  </g>
+</svg>
