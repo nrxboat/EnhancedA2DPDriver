@@ -758,8 +758,11 @@ the Bluetooth codec: the driver encodes that PCM into LDAC at 909 kbps.
   conversion from the stream's 16/24/32-bit PCM); `EncodeLhdc` batches
   frames in the encoder and sends one media packet when `written > 0`.
   Fixed quality modes 400/500/900/1000 kbps (clamped to the negotiated
-  min/max bitrate range) or AUTO; `RefreshLhdcQuality` applies live changes
-  once per second via `lhdcv5_enc_set_bitrate_index`.  Status reports
+  min/max bitrate range) or AUTO; AUTO starts at the highest negotiated
+  bitrate and `AbrLhdcTick` steps down on the same health criteria as LDAC
+  ABR, stepping back up after 20 healthy seconds.  `RefreshLhdcQuality`
+  applies manual changes once per second via `lhdcv5_enc_set_bitrate_index`.
+  Status reports
   `EncoderCodec = 3` (`EAD_CODEC_ID_LHDC`), `LhdcQualityInUse` (the actual
   mode even when configured AUTO), and the current target bitrate in
   `BitrateKbps`.

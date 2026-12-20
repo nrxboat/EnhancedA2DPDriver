@@ -163,6 +163,11 @@ CAudioPump::CAudioPump()
     m_Lhdc = NULL;
     m_LhdcQuality = 0;
     m_LhdcAuto = FALSE;
+    m_LhdcAbrIndex = 0;
+    m_LhdcAbrHealthy = 0;
+    m_LhdcAbrWarmup = 0;
+    m_LhdcAbrLastFailed = 0;
+    m_LhdcAbrLastResyncs = 0;
     m_LhdcMinIndex = 0;
     m_LhdcMaxIndex = 0;
     m_LhdcInputBits = 0;
@@ -233,6 +238,11 @@ void CAudioPump::ReleaseLhdc()
     }
     m_LhdcQuality = 0;
     m_LhdcAuto = FALSE;
+    m_LhdcAbrIndex = 0;
+    m_LhdcAbrHealthy = 0;
+    m_LhdcAbrWarmup = 0;
+    m_LhdcAbrLastFailed = 0;
+    m_LhdcAbrLastResyncs = 0;
     m_LhdcMinIndex = 0;
     m_LhdcMaxIndex = 0;
     m_LhdcInputBits = 0;
@@ -797,8 +807,11 @@ BOOLEAN CAudioPump::TryConfigure()
             wantMode = EAD_LHDC_QUALITY_AUTO;
         }
         if (wantMode == EAD_LHDC_QUALITY_AUTO) {
-            wantIdx = LHDC_QUALITY_AUTO;
-            newMode = EAD_LHDC_QUALITY_400; /* updated from encoder bitrate */
+            wantIdx = maxIdx;
+            if (wantIdx < LHDC_QUALITY_LOW) {
+                wantIdx = LHDC_QUALITY_LOW;
+            }
+            newMode = EadLhdcIndexToMode(wantIdx);
         } else {
             wantIdx = EadLhdcModeToIndex(wantMode);
             if (wantIdx < minIdx) {
@@ -882,9 +895,12 @@ BOOLEAN CAudioPump::TryConfigure()
         m_LhdcMinIndex = minIdx;
         m_LhdcMaxIndex = maxIdx;
         m_LhdcAuto = (wantMode == EAD_LHDC_QUALITY_AUTO) ? TRUE : FALSE;
-        m_LhdcQuality = (m_LhdcAuto && kbps != 0)
-                            ? EadLhdcKbpsToMode((ULONG)kbps)
-                            : newMode;
+        m_LhdcAbrIndex = wantIdx;
+        m_LhdcAbrHealthy = 0;
+        m_LhdcAbrWarmup = m_LhdcAuto ? 2u : 0u;
+        m_LhdcAbrLastFailed = m_Failed;
+        m_LhdcAbrLastResyncs = m_Resyncs;
+        m_LhdcQuality = newMode;
 
         a2dp_media_init(&m_Media, EAD_L2CAP_MTU_PREF, 96, 'ALT2',
                         (uint16_t)m_FrameSamples);
@@ -1716,6 +1732,7 @@ void CAudioPump::ReportRate()
         /* ABR evaluates the just-finished one-second window before the
          * per-window counters are reset below. */
         AbrTick(fps, avgUs);
+        AbrLhdcTick(fps, avgUs);
 
         EadDiagPumpStats(m_Frames, m_Sent, m_Failed, m_MaxLevel, m_NonSilent,
                             fps, m_MaxLagMs, m_Resyncs,
@@ -1847,8 +1864,8 @@ void CAudioPump::RefreshLhdcQuality()
 
     if (wantMode == EAD_LHDC_QUALITY_AUTO) {
         if (m_LhdcAuto) {
-            /* Already running AUTO: keep the reported actual bitrate/mode in
-             * sync with the encoder (the encoder can adapt internally). */
+            /* Already running AUTO/ABR: AbrLhdcTick adjusts the bitrate; just
+             * keep the reported bitrate/mode in sync. */
             if (lhdcv5_enc_get_last_bitrate(m_Lhdc, &kbps) ==
                     LHDC_FRET_SUCCESS && kbps != 0) {
                 m_BitrateKbps = (ULONG)kbps;
@@ -1856,8 +1873,11 @@ void CAudioPump::RefreshLhdcQuality()
             }
             return;
         }
-        wantIdx = LHDC_QUALITY_AUTO;
-        newMode = EAD_LHDC_QUALITY_400;
+        wantIdx = m_LhdcMaxIndex;
+        if (wantIdx < LHDC_QUALITY_LOW) {
+            wantIdx = LHDC_QUALITY_LOW;
+        }
+        newMode = EadLhdcIndexToMode(wantIdx);
     } else {
         wantIdx = EadLhdcModeToIndex(wantMode);
         if (wantIdx < m_LhdcMinIndex) {
@@ -1885,6 +1905,11 @@ void CAudioPump::RefreshLhdcQuality()
     }
 
     m_LhdcAuto = (wantMode == EAD_LHDC_QUALITY_AUTO) ? TRUE : FALSE;
+    m_LhdcAbrIndex = wantIdx;
+    m_LhdcAbrHealthy = 0;
+    m_LhdcAbrWarmup = m_LhdcAuto ? 2u : 0u;
+    m_LhdcAbrLastFailed = m_Failed;
+    m_LhdcAbrLastResyncs = m_Resyncs;
     if (kbps != 0) {
         m_BitrateKbps = (ULONG)kbps;
     }
@@ -1893,6 +1918,110 @@ void CAudioPump::RefreshLhdcQuality()
                         : newMode;
     EAD_DPF("AudioPump: LHDC quality -> mode %u (%u kbps)%s\n",
                m_LhdcQuality, m_BitrateKbps, m_LhdcAuto ? " (auto)" : "");
+}
+
+/* LHDC ABR: when LhdcQuality is AUTO, start at the highest negotiated
+ * bitrate and step down on link trouble (same health criteria as LDAC ABR);
+ * step back up after 20 healthy seconds.  The index stays in the 400..1000
+ * kbps modes (indices 5..8) and within the negotiated min/max range. */
+void CAudioPump::AbrLhdcTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
+{
+    CA2dpSession *session;
+    ULONG expected;
+    BOOLEAN unhealthy;
+    ULONG target;
+    ULONG floorIdx;
+    KFLOATING_SAVE fpu;
+    int32_t rc;
+    uint32_t kbps = 0;
+
+    if (!m_EncoderReady || m_Codec != EAD_PUMP_CODEC_LHDC ||
+        !m_LhdcAuto || m_Lhdc == NULL) {
+        return;
+    }
+
+    session = (m_AdapterCommon != NULL)
+                  ? m_AdapterCommon->GetBluetoothSession()
+                  : NULL;
+    if (session == NULL || !session->IsStreaming() || FramesPerSec == 0) {
+        m_LhdcAbrLastFailed = m_Failed;
+        m_LhdcAbrLastResyncs = m_Resyncs;
+        m_LhdcAbrHealthy = 0;
+        return;
+    }
+    if (m_LhdcAbrWarmup > 0) {
+        m_LhdcAbrWarmup--;
+        m_LhdcAbrLastFailed = m_Failed;
+        m_LhdcAbrLastResyncs = m_Resyncs;
+        m_LhdcAbrHealthy = 0;
+        return;
+    }
+
+    expected = (m_FrameSamples != 0) ? (m_ConfiguredRate / m_FrameSamples) : 0;
+    unhealthy = FALSE;
+    if (m_Failed > m_LhdcAbrLastFailed) {
+        unhealthy = TRUE;
+    }
+    if (m_Resyncs > m_LhdcAbrLastResyncs) {
+        unhealthy = TRUE;
+    }
+    if (m_SendMaxUs > 5000u) {
+        unhealthy = TRUE;
+    }
+    if (AvgSendUs > 1500u) {
+        unhealthy = TRUE;
+    }
+    if (expected != 0 &&
+        (ULONGLONG)FramesPerSec * 4ull < (ULONGLONG)expected * 3ull) {
+        unhealthy = TRUE;
+    }
+    if (EadDiagAbrForceBadRequested()) {
+        unhealthy = TRUE;
+    }
+
+    floorIdx = (m_LhdcMinIndex < LHDC_QUALITY_LOW)
+                   ? LHDC_QUALITY_LOW
+                   : m_LhdcMinIndex;
+    if (floorIdx > m_LhdcMaxIndex) {
+        floorIdx = m_LhdcMaxIndex;
+    }
+    target = m_LhdcAbrIndex;
+    if (unhealthy) {
+        m_LhdcAbrHealthy = 0;
+        if (m_LhdcAbrIndex > floorIdx) {
+            target = m_LhdcAbrIndex - 1u;
+        }
+    } else {
+        if (m_LhdcAbrHealthy < 1000u) {
+            m_LhdcAbrHealthy++;
+        }
+        if (m_LhdcAbrHealthy >= 20u && m_LhdcAbrIndex < m_LhdcMaxIndex) {
+            target = m_LhdcAbrIndex + 1u;
+            m_LhdcAbrHealthy = 0;
+        }
+    }
+
+    if (target != m_LhdcAbrIndex) {
+        if (NT_SUCCESS(KeSaveFloatingPointState(&fpu))) {
+            rc = lhdcv5_enc_set_bitrate_index(m_Lhdc, target, true);
+            if (rc == LHDC_FRET_SUCCESS) {
+                (void)lhdcv5_enc_get_last_bitrate(m_Lhdc, &kbps);
+            }
+            KeRestoreFloatingPointState(&fpu);
+            if (rc == LHDC_FRET_SUCCESS) {
+                m_LhdcAbrIndex = target;
+                m_LhdcQuality = EadLhdcIndexToMode(target);
+                if (kbps != 0) {
+                    m_BitrateKbps = (ULONG)kbps;
+                }
+                EAD_DPF("AudioPump: LHDC ABR -> mode %u (%u kbps)\n",
+                           m_LhdcQuality, m_BitrateKbps);
+            }
+        }
+    }
+
+    m_LhdcAbrLastFailed = m_Failed;
+    m_LhdcAbrLastResyncs = m_Resyncs;
 }
 
 /* LDAC ABR: step the quality down one level when the last one-second window

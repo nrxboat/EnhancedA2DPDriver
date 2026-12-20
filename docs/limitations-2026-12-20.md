@@ -188,7 +188,7 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 
 - SBC bitpool 固定从 53 起，只按对端 min/max 钳制；对端 max > 53 时不会用满
   （`driver/A2dpSession.cpp:143-167`）；不能配置 block length/subbands/allocation。
-- ABR 仅调 LDAC EQMID 的简单启发式（`driver/AudioPump.cpp:1367-1456`）：阈值写死、
+- ABR 覆盖 LDAC EQMID 与 LHDC AUTO（0.1.0.40）；启发式仍为简单窗口规则（`driver/AudioPump.cpp:1367-1456`）：阈值写死、
   只看 1 s 窗口、无长期统计/迟滞（仅 20 s 升档），无 LDAC↔SBC 切换、无 SBC bitpool 调节。
 
 ### 4.5 系统集成

@@ -83,6 +83,7 @@ private:
     void    RefreshLdacQuality();
     BOOLEAN ApplyLdacEqmid(_In_ ULONG Eqmid);
     void    AbrTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs);
+    void    AbrLhdcTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs);
     void    PublishStatus();
 
     CMiniportWaveRTStream *m_Stream;
@@ -136,7 +137,12 @@ private:
     PVOID                  m_LhdcMem;         /* raw pool block owning context */
     lhdcv5_enc_t          *m_Lhdc;
     ULONG                  m_LhdcQuality;     /* EAD_LHDC_QUALITY_* actually in use */
-    BOOLEAN                m_LhdcAuto;        /* configured quality is AUTO */
+    BOOLEAN                m_LhdcAuto;        /* configured quality is AUTO (ABR) */
+    ULONG                  m_LhdcAbrIndex;    /* current encoder bitrate index */
+    ULONG                  m_LhdcAbrHealthy;  /* consecutive healthy seconds */
+    ULONG                  m_LhdcAbrWarmup;   /* windows to skip after config */
+    ULONG                  m_LhdcAbrLastFailed;
+    ULONG                  m_LhdcAbrLastResyncs;
     ULONG                  m_LhdcMinIndex;    /* negotiated min bitrate index */
     ULONG                  m_LhdcMaxIndex;    /* negotiated max bitrate index */
     ULONG                  m_LhdcInputBits;   /* negotiated encoder input depth */

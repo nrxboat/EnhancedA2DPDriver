@@ -225,7 +225,7 @@
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="LHDC V5 质量" Style="{ThemeResource BodyTextBlockStyle}" />
-                                    <TextBlock Text="400 / 500 / 900 / 1000 kbps（受耳机协商范围限制）；自动模式由编码器在协商范围内调整。实时生效。"
+                                    <TextBlock Text="400 / 500 / 900 / 1000 kbps（受耳机协商范围限制）；自动模式从最高协商码率开始，按链路健康度自动升降档。实时生效。"
                                                Style="{ThemeResource CaptionTextBlockStyle}"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />
