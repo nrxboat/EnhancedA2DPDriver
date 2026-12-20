@@ -66,10 +66,11 @@ static uint8_t EadLdacSfMask(ULONG Rate)
 static uint8_t EadLhdcSfMask(ULONG Rate)
 {
     switch (Rate) {
-    case 44100u: return AVDTP_LHDC_SF_44100;
-    case 48000u: return AVDTP_LHDC_SF_48000;
-    case 96000u: return AVDTP_LHDC_SF_96000;
-    default:     return 0;
+    case 44100u:  return AVDTP_LHDC_SF_44100;
+    case 48000u:  return AVDTP_LHDC_SF_48000;
+    case 96000u:  return AVDTP_LHDC_SF_96000;
+    case 192000u: return AVDTP_LHDC_SF_192000;
+    default:      return 0;
     }
 }
 
@@ -95,15 +96,20 @@ static ULONG EadLhdcMaxBitrateKbps(uint8_t BitrateAndDepth)
     }
 }
 
-/* Intersect a sink's advertised LHDC V5 capabilities with what our endpoint
- * and encoder can carry: exact sample rate (no resampler), stereo, a
- * supported bit depth, version 1 / 5 ms frames, and a non-empty bitrate
- * range inside the encoder's 64..1000 kbps table.  The sink's own min/max
- * bitrate codes are preserved because our local range covers all of them;
- * the chosen depth is narrowed to a single bit. */
-static BOOLEAN EadBuildLhdcConfig(const avdtp_lhdc_caps_t *Advertised,
-                                  ULONG RequestedRate, ULONG RequestedBits,
-                                  avdtp_lhdc_caps_t *Out)
+/* Build one LHDC V5 SET_CONFIGURATION candidate.
+ *
+ * Extended=TRUE is the optimistic candidate: it uses the requested sample
+ * rate even when the sink's capability mask omits that bit and sets the
+ * maximum bitrate to the local 1 Mbps ceiling.  Some sinks (observed on
+ * OPPO Enco Free 4) advertise only 44.1/48 kHz and 400 kbps but accept
+ * 96/192 kHz and 1 Mbps in SET_CONFIGURATION.  The caller tries this
+ * candidate first and falls back to the strictly advertised candidate if
+ * the sink rejects it.  The sink's minimum bitrate and chosen bit depth are
+ * kept in both forms. */
+static BOOLEAN EadBuildLhdcCandidate(const avdtp_lhdc_caps_t *Advertised,
+                                     ULONG RequestedRate, ULONG RequestedBits,
+                                     BOOLEAN Extended,
+                                     avdtp_lhdc_caps_t *Out)
 {
     uint8_t sf;
     uint8_t peerDepth;
@@ -115,7 +121,10 @@ static BOOLEAN EadBuildLhdcConfig(const avdtp_lhdc_caps_t *Advertised,
         return FALSE;
     }
     sf = EadLhdcSfMask(RequestedRate);
-    if (sf == 0 || (Advertised->sampling_freq & sf) == 0) {
+    if (sf == 0) {
+        return FALSE;
+    }
+    if (!Extended && (Advertised->sampling_freq & sf) == 0) {
         return FALSE;
     }
     if ((Advertised->frame_len_and_version & AVDTP_LHDC_FRAME_CONFIG) !=
@@ -148,18 +157,25 @@ static BOOLEAN EadBuildLhdcConfig(const avdtp_lhdc_caps_t *Advertised,
     if (minKbps == 0 || maxKbps == 0 || minKbps > maxKbps) {
         return FALSE;
     }
-    /* Local encoder range is 64..1000 kbps; all advertised peer codes fall
-     * inside it, but keep the check explicit in case the mapping grows. */
     if (maxKbps < 64u || minKbps > 1000u) {
         return FALSE;
     }
 
     RtlZeroMemory(Out, sizeof(*Out));
     Out->sampling_freq = sf;
-    Out->bitrate_and_depth =
-        (uint8_t)((Advertised->bitrate_and_depth &
-                   (AVDTP_LHDC_MIN_BITRATE_MASK | AVDTP_LHDC_MAX_BITRATE_MASK)) |
-                  depth);
+    if (Extended) {
+        Out->bitrate_and_depth =
+            (uint8_t)((Advertised->bitrate_and_depth &
+                       AVDTP_LHDC_MIN_BITRATE_MASK) |
+                      AVDTP_LHDC_MAX_BITRATE_1000K |
+                      depth);
+    } else {
+        Out->bitrate_and_depth =
+            (uint8_t)((Advertised->bitrate_and_depth &
+                       (AVDTP_LHDC_MIN_BITRATE_MASK |
+                        AVDTP_LHDC_MAX_BITRATE_MASK)) |
+                      depth);
+    }
     Out->frame_len_and_version = AVDTP_LHDC_FRAME_CONFIG;
     Out->features = (uint8_t)(Advertised->features & AVDTP_LHDC_FEATURE_LL);
     Out->reserved = 0;
@@ -1418,7 +1434,9 @@ NTSTATUS CA2dpSession::Negotiate()
     unsigned                ldacScore = 0;
     uint8_t                 lhdcSeid = 0;
     avdtp_lhdc_caps_t       lhdcChosen;
+    avdtp_lhdc_caps_t       lhdcChosenAdv;
     BOOLEAN                 haveLhdc = FALSE;
+    BOOLEAN                 haveLhdcAdv = FALSE;
     unsigned                lhdcScore = 0;
     uint8_t                 sbcSeid = 0;
     avdtp_sbc_caps_t        sbcAdvertised;
@@ -1432,10 +1450,27 @@ NTSTATUS CA2dpSession::Negotiate()
     ULONG                   wantChannels;
     ULONG                   wantBits;
     ULONG                   wantSerial;
+    ULONG                   diagLhdcSf = 0;
+    ULONG                   diagLhdcBd = 0;
+    ULONG                   diagLhdcFf = 0;
+    BOOLEAN                 diagLhdcSeen = FALSE;
+#ifdef EAD_BRINGUP_DIAG
+    uint8_t                 diagCapDump[512];
+    uint8_t                 diagCapAllDump[512];
+    ULONG                   diagCapLen = 1;
+    ULONG                   diagCapAllLen = 1;
+#endif
 
     RtlZeroMemory(&ldacChosen, sizeof(ldacChosen));
     RtlZeroMemory(&lhdcChosen, sizeof(lhdcChosen));
+    RtlZeroMemory(&lhdcChosenAdv, sizeof(lhdcChosenAdv));
     RtlZeroMemory(&sbcAdvertised, sizeof(sbcAdvertised));
+#ifdef EAD_BRINGUP_DIAG
+    RtlZeroMemory(diagCapDump, sizeof(diagCapDump));
+    RtlZeroMemory(diagCapAllDump, sizeof(diagCapAllDump));
+    diagCapDump[0] = 0;
+    diagCapAllDump[0] = 0;
+#endif
     m_RemoteSeid = 0;
 
     /* --- DISCOVER ---------------------------------------------------------*/
@@ -1514,6 +1549,31 @@ NTSTATUS CA2dpSession::Negotiate()
         }
         candSeid = sep->seid;
 
+#ifdef EAD_BRINGUP_DIAG
+        ULONG diagCapOff = 0;
+        ULONG diagCapAllOff = 0;
+        if (diagCapLen + 6 <= sizeof(diagCapDump)) {
+            diagCapOff = diagCapLen;
+            diagCapDump[diagCapLen++] = sep->seid;
+            diagCapDump[diagCapLen++] = (uint8_t)sep->media_type;
+            diagCapDump[diagCapLen++] = (uint8_t)sep->sep_type;
+            diagCapDump[diagCapLen++] = sep->in_use;
+            diagCapDump[diagCapLen++] = 0;
+            diagCapDump[diagCapLen++] = 0;
+            diagCapDump[0]++;
+        }
+        if (diagCapAllLen + 6 <= sizeof(diagCapAllDump)) {
+            diagCapAllOff = diagCapAllLen;
+            diagCapAllDump[diagCapAllLen++] = sep->seid;
+            diagCapAllDump[diagCapAllLen++] = (uint8_t)sep->media_type;
+            diagCapAllDump[diagCapAllLen++] = (uint8_t)sep->sep_type;
+            diagCapAllDump[diagCapAllLen++] = sep->in_use;
+            diagCapAllDump[diagCapAllLen++] = 0;
+            diagCapAllDump[diagCapAllLen++] = 0;
+            diagCapAllDump[0]++;
+        }
+#endif
+
         m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
         built = avdtp_build_seid_command(command, sizeof(command), m_Tl,
                                          AVDTP_SIG_GET_CAPABILITIES, candSeid);
@@ -1528,6 +1588,44 @@ NTSTATUS CA2dpSession::Negotiate()
             lastCapsStatus = status;
             continue;
         }
+#ifdef EAD_BRINGUP_DIAG
+        if (diagCapOff != 0 && payloadLength != 0 &&
+            diagCapLen + payloadLength <= sizeof(diagCapDump)) {
+            ULONG copyLen = (ULONG)payloadLength;
+            RtlCopyMemory(diagCapDump + diagCapLen, payload, copyLen);
+            diagCapDump[diagCapOff + 4] = (uint8_t)(copyLen & 0xFFu);
+            diagCapDump[diagCapOff + 5] = (uint8_t)((copyLen >> 8) & 0xFFu);
+            diagCapLen += copyLen;
+        }
+        {
+            uint8_t allCmd[8];
+            uint8_t allPayload[512];
+            size_t allLen = 0;
+            int allBuilt;
+
+            m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
+            allBuilt = avdtp_build_seid_command(allCmd, sizeof(allCmd), m_Tl,
+                                                AVDTP_SIG_GET_ALL_CAPABILITIES,
+                                                candSeid);
+            if (allBuilt > 0) {
+                NTSTATUS allStatus = RequestResponse(
+                    AVDTP_SIG_GET_ALL_CAPABILITIES, m_Tl, allCmd,
+                    (size_t)allBuilt, allPayload, sizeof(allPayload), &allLen);
+                if (NT_SUCCESS(allStatus) && allLen != 0 &&
+                    diagCapAllOff != 0 &&
+                    diagCapAllLen + allLen <= sizeof(diagCapAllDump)) {
+                    ULONG copyLen = (ULONG)allLen;
+                    RtlCopyMemory(diagCapAllDump + diagCapAllLen, allPayload,
+                                  copyLen);
+                    diagCapAllDump[diagCapAllOff + 4] =
+                        (uint8_t)(copyLen & 0xFFu);
+                    diagCapAllDump[diagCapAllOff + 5] =
+                        (uint8_t)((copyLen >> 8) & 0xFFu);
+                    diagCapAllLen += copyLen;
+                }
+            }
+        }
+#endif
 
         if (avdtp_parse_capabilities(payload, payloadLength, &capabilities) != 0) {
             lastCapsStatus = STATUS_INVALID_BUFFER_SIZE;
@@ -1568,19 +1666,37 @@ NTSTATUS CA2dpSession::Negotiate()
 
             if (lhdc != NULL) {
                 avdtp_lhdc_caps_t cand;
+                avdtp_lhdc_caps_t candAdv;
+                BOOLEAN haveCand;
+                BOOLEAN haveCandAdv;
 
-                if (EadBuildLhdcConfig(lhdc, wantRate, wantBits, &cand)) {
+                diagLhdcSf |= (ULONG)lhdc->sampling_freq;
+                if (!diagLhdcSeen) {
+                    diagLhdcSeen = TRUE;
+                    diagLhdcBd = (ULONG)lhdc->bitrate_and_depth;
+                    diagLhdcFf = ((ULONG)lhdc->frame_len_and_version << 8) |
+                                 (ULONG)lhdc->features;
+                }
+
+                haveCand = EadBuildLhdcCandidate(lhdc, wantRate, wantBits,
+                                                 TRUE, &cand);
+                haveCandAdv = EadBuildLhdcCandidate(lhdc, wantRate, wantBits,
+                                                    FALSE, &candAdv);
+                if (haveCand) {
                     unsigned score = 1;
 
                     if ((cand.bitrate_and_depth & AVDTP_LHDC_DEPTH_MASK) ==
                         AVDTP_LHDC_DEPTH_24) {
                         score += 2;
                     }
-                    if (EadLhdcMaxBitrateKbps(cand.bitrate_and_depth) >= 900u) {
+                    if (haveCandAdv &&
+                        EadLhdcMaxBitrateKbps(candAdv.bitrate_and_depth) >= 900u) {
                         score += 1;
                     }
                     if (!haveLhdc || score > lhdcScore) {
                         lhdcChosen = cand;
+                        lhdcChosenAdv = candAdv;
+                        haveLhdcAdv = haveCandAdv;
                         lhdcSeid = candSeid;
                         lhdcScore = score;
                         haveLhdc = TRUE;
@@ -1609,6 +1725,16 @@ NTSTATUS CA2dpSession::Negotiate()
             }
         }
     }
+
+    EadDiagLhdc(diagLhdcSeen ? diagLhdcSf : 0xFFFFFFFFu, diagLhdcBd,
+                    diagLhdcFf,
+                    ((wantRate / 1000u) & 0xFFFFu) |
+                    ((wantBits & 0xFFu) << 16) |
+                    (haveLhdc ? (1u << 24) : 0u));
+#ifdef EAD_BRINGUP_DIAG
+    EadDiagCaps(diagCapDump, diagCapLen);
+    EadDiagCapsAll(diagCapAllDump, diagCapAllLen);
+#endif
 
     if (!haveLdac && !haveLhdc && !haveSbc) {
         EadDiagRecord(EAD_DIAG_GET_CAPABILITIES,
@@ -1678,49 +1804,67 @@ NTSTATUS CA2dpSession::Negotiate()
     }
 
     if (!m_Configured && haveLhdc) {
-        m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
-        built = avdtp_build_set_configuration_lhdc(
-                    command + AVDTP_HDR_LEN,
-                    sizeof(command) - AVDTP_HDR_LEN,
-                    lhdcSeid, m_LocalSeid, &lhdcChosen);
-        if (built > 0 &&
-            avdtp_build_header(command, sizeof(command), m_Tl,
-                               AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
-                               AVDTP_SIG_SET_CONFIGURATION) == 0) {
-            built += AVDTP_HDR_LEN;
-            status = RequestResponse(AVDTP_SIG_SET_CONFIGURATION, m_Tl,
-                                     command, (size_t)built, payload,
-                                     sizeof(payload), &payloadLength);
-        } else {
-            status = STATUS_INTERNAL_ERROR;
-        }
-        EadDiagRecord(EAD_DIAG_SET_CONFIGURATION, status,
-                         ((ULONG)lhdcChosen.sampling_freq << 8) |
-                         lhdcChosen.bitrate_and_depth,
-                         ((ULONG)AVDTP_LHDC_COMPANY_ID << 16) |
-                         (ULONG)AVDTP_LHDC_CODEC_ID);
-        if (NT_SUCCESS(status)) {
-            KIRQL oldIrql;
+        avdtp_lhdc_caps_t tries[2];
+        ULONG tryCount = 1;
+        ULONG ti;
 
-            KeAcquireSpinLock(&m_StateLock, &oldIrql);
-            m_Codec = EAD_CODEC_LHDC;
-            m_LhdcConfig = lhdcChosen;
-            m_RemoteSeid = lhdcSeid;
-            m_ConfigSerial++;
-            m_Configured = TRUE;
-            m_ConfigFormatSerial = wantSerial;
-            KeReleaseSpinLock(&m_StateLock, oldIrql);
-            EadDiagRecord(EAD_DIAG_GET_CAPABILITIES, STATUS_SUCCESS,
-                             ((ULONG)lhdcSeid << 16) |
-                             ((ULONG)lhdcChosen.sampling_freq << 8) |
-                             lhdcChosen.bitrate_and_depth,
+        tries[0] = lhdcChosen;
+        if (haveLhdcAdv &&
+            (lhdcChosenAdv.sampling_freq != lhdcChosen.sampling_freq ||
+             lhdcChosenAdv.bitrate_and_depth != lhdcChosen.bitrate_and_depth ||
+             lhdcChosenAdv.features != lhdcChosen.features)) {
+            tries[1] = lhdcChosenAdv;
+            tryCount = 2;
+        }
+        status = STATUS_NOT_SUPPORTED;
+        for (ti = 0; ti < tryCount && !m_Configured; ti++) {
+            m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
+            built = avdtp_build_set_configuration_lhdc(
+                        command + AVDTP_HDR_LEN,
+                        sizeof(command) - AVDTP_HDR_LEN,
+                        lhdcSeid, m_LocalSeid, &tries[ti]);
+            if (built > 0 &&
+                avdtp_build_header(command, sizeof(command), m_Tl,
+                                   AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
+                                   AVDTP_SIG_SET_CONFIGURATION) == 0) {
+                built += AVDTP_HDR_LEN;
+                status = RequestResponse(AVDTP_SIG_SET_CONFIGURATION, m_Tl,
+                                         command, (size_t)built, payload,
+                                         sizeof(payload), &payloadLength);
+            } else {
+                status = STATUS_INTERNAL_ERROR;
+            }
+            EadDiagRecord(EAD_DIAG_SET_CONFIGURATION, status,
+                             ((ULONG)tries[ti].sampling_freq << 8) |
+                             tries[ti].bitrate_and_depth,
                              ((ULONG)AVDTP_LHDC_COMPANY_ID << 16) |
                              (ULONG)AVDTP_LHDC_CODEC_ID);
-            EadDiagCodec((ULONG)EAD_CODEC_LHDC,
-                            avdtp_lhdc_sf_hz(lhdcChosen.sampling_freq),
-                            ((ULONG)lhdcChosen.bitrate_and_depth << 8) |
-                            lhdcChosen.sampling_freq);
-        } else {
+            if (NT_SUCCESS(status)) {
+                KIRQL oldIrql;
+
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                m_Codec = EAD_CODEC_LHDC;
+                m_LhdcConfig = tries[ti];
+                m_RemoteSeid = lhdcSeid;
+                m_ConfigSerial++;
+                m_Configured = TRUE;
+                m_ConfigFormatSerial = wantSerial;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+                EadDiagRecord(EAD_DIAG_GET_CAPABILITIES, STATUS_SUCCESS,
+                                 ((ULONG)lhdcSeid << 16) |
+                                 ((ULONG)tries[ti].sampling_freq << 8) |
+                                 tries[ti].bitrate_and_depth,
+                                 ((ULONG)AVDTP_LHDC_COMPANY_ID << 16) |
+                                 (ULONG)AVDTP_LHDC_CODEC_ID);
+                EadDiagCodec((ULONG)EAD_CODEC_LHDC,
+                                avdtp_lhdc_sf_hz(tries[ti].sampling_freq),
+                                ((ULONG)tries[ti].bitrate_and_depth << 8) |
+                                tries[ti].sampling_freq);
+            } else if (status != STATUS_NOT_SUPPORTED) {
+                break;
+            }
+        }
+        if (!m_Configured) {
             EAD_DPF("AVDTP: LHDC SET_CONFIGURATION failed 0x%08X, trying SBC\n",
                        status);
         }

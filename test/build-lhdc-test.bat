@@ -12,7 +12,7 @@ if errorlevel 1 ( echo [FAIL] VsDevCmd & exit /b 1 )
 if not exist "%OUT%" mkdir "%OUT%"
 cd /d "%PRJ%"
 
-set "LFLAGS=/nologo /c /W3 /DLHDCV5_NO_MALLOC=1 /DLHDCV5_MAX_SAMPLE_RATE=96000 /I"%LHDC%\include" /I"%LHDC%\src" /Fo"%OUT%\\""
+set "LFLAGS=/nologo /c /W3 /DLHDCV5_NO_MALLOC=1 /DLHDCV5_MAX_SAMPLE_RATE=192000 /I"%LHDC%\include" /I"%LHDC%\src" /Fo"%OUT%\\""
 for %%F in (lhdcv5_api.c lhdcv5_arith.c lhdcv5_bitout.c lhdcv5_cirbuf.c lhdcv5_fft.c lhdcv5_freq.c lhdcv5_header.c lhdcv5_level.c lhdcv5_math.c lhdcv5_process.c lhdcv5_tables.c lhdcv5_workspace.c) do (
     echo === %%F ===
     cl %LFLAGS% "%LHDC%\src\%%F"
@@ -20,7 +20,7 @@ for %%F in (lhdcv5_api.c lhdcv5_arith.c lhdcv5_bitout.c lhdcv5_cirbuf.c lhdcv5_f
 )
 
 echo === lhdc_test.c ===
-cl /nologo /c /W4 /DLHDCV5_NO_MALLOC=1 /DLHDCV5_MAX_SAMPLE_RATE=96000 /I"%LHDC%\include" test\lhdc_test.c /Fo"%OUT%\lhdc_test.obj"
+cl /nologo /c /W4 /DLHDCV5_NO_MALLOC=1 /DLHDCV5_MAX_SAMPLE_RATE=192000 /I"%LHDC%\include" test\lhdc_test.c /Fo"%OUT%\lhdc_test.obj"
 if errorlevel 1 ( echo [FAIL] lhdc_test.c & exit /b 1 )
 
 echo === archive/link ===

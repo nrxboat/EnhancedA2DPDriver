@@ -116,8 +116,9 @@ static int get_status(HANDLE h)
            st.PreferredCodec, st.LdacEqmidConfig, st.TestTone, st.PumpConfigured,
            st.EncoderCodec, st.BitrateKbps, st.LdacEqmidInUse,
            st.LhdcQualityInUse);
-    printf("        frames=%u sent=%u failed=%u fps=%u lagMs=%u resyncs=%u "
+    printf("        stream=%u/%u/%u frames=%u sent=%u failed=%u fps=%u lagMs=%u resyncs=%u "
            "sendMaxUs=%u sendAvgUs=%u wakes=%u cfgStatus=0x%08X\n",
+           st.StreamRate, st.StreamChannels, st.StreamBits,
            st.Frames, st.PacketsSent, st.PacketsFailed, st.FramesPerSec,
            st.MaxLagMs, st.Resyncs, st.SendMaxUs, st.SendAvgUs, st.WakesPerSec,
            st.ConfigStatus);

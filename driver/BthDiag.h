@@ -131,6 +131,23 @@ void EadDiagBufferShape(_In_ ULONG BufferBytes, _In_ ULONG NotifIntervalMs);
  *                LDAC: (sampling mask << 8) | channel mode mask */
 void EadDiagCodec(_In_ ULONG Codec, _In_ ULONG RateHz, _In_ ULONG Info);
 
+/* LHDC V5 capability inspection (diag build only):
+ *   M2LhdcSf     advertised sampling_freq mask (0xFFFFFFFF = no LHDC SEP seen)
+ *   M2LhdcBd     advertised bitrate_and_depth byte
+ *   M2LhdcFf     frame_len_and_version<<8 | features
+ *   M2LhdcWant   (wantRate/1000) | wantBits<<16 | accepted<<24 */
+void EadDiagLhdc(_In_ ULONG SamplingFreq, _In_ ULONG BitrateAndDepth,
+                    _In_ ULONG FrameAndFeatures, _In_ ULONG WantFlags);
+
+/* Raw GET_CAPABILITIES / GET_ALL_CAPABILITIES payloads for every discovered
+ * SEP, for inspecting vendor codec capability bytes directly:
+ *   M2CapDump     GET_CAPABILITIES dump
+ *   M2CapAllDump  GET_ALL_CAPABILITIES dump
+ * Format: byte 0 = SEP count, then per SEP:
+ *   seid, media, tsep, inuse, len_lo, len_hi, payload[len] */
+void EadDiagCaps(_In_reads_bytes_(Length) const void *Data, _In_ ULONG Length);
+void EadDiagCapsAll(_In_reads_bytes_(Length) const void *Data, _In_ ULONG Length);
+
 /* LDAC encoder state, written once the pump configures (or fails to
  * configure) the encoder:
  *   M2LdacStatus   NTSTATUS of init (0 = ready)
@@ -214,6 +231,11 @@ BOOLEAN EadDiagBadCrcRequested(void);
 #define EadDiagCodec(C, R, I) \
     do { UNREFERENCED_PARAMETER(C); UNREFERENCED_PARAMETER(R); \
          UNREFERENCED_PARAMETER(I); } while (0)
+#define EadDiagLhdc(SF, BD, FF, W) \
+    do { UNREFERENCED_PARAMETER(SF); UNREFERENCED_PARAMETER(BD); \
+         UNREFERENCED_PARAMETER(FF); UNREFERENCED_PARAMETER(W); } while (0)
+#define EadDiagCaps(D, L)     do { UNREFERENCED_PARAMETER(D); UNREFERENCED_PARAMETER(L); } while (0)
+#define EadDiagCapsAll(D, L)     do { UNREFERENCED_PARAMETER(D); UNREFERENCED_PARAMETER(L); } while (0)
 #define EadDiagLdac(S, B, E) \
     do { UNREFERENCED_PARAMETER(S); UNREFERENCED_PARAMETER(B); \
          UNREFERENCED_PARAMETER(E); } while (0)

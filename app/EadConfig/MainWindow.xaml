@@ -341,7 +341,7 @@
                     <TextBlock Style="{ThemeResource CaptionTextBlockStyle}"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                TextWrapping="Wrap"
-                               Text="PCM 格式（44.1/48/96 kHz，16/24 bit）在 Windows 声音设置 → 输出设备 → 格式中选择；仅 SBC 时请使用 44.1 或 48 kHz。控制设备：\\.\EadCtl · 每秒自动刷新 · 无需管理员权限。" />
+                               Text="PCM 格式（44.1/48/96/192 kHz，16/24 bit）在 Windows 声音设置 → 输出设备 → 格式中选择；仅 SBC 时请使用 44.1 或 48 kHz。控制设备：\\.\EadCtl · 每秒自动刷新 · 无需管理员权限。" />
                 </StackPanel>
             </StackPanel>
         </ScrollViewer>

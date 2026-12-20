@@ -17,15 +17,14 @@
  * for its port type (the descriptor's CategoryCount is 0 for that reason,
  * as in the sample).
  *
- * Endpoint formats: stereo PCM at 44.1 / 48 / 96 kHz, 16 or 24 bit.  (88.2 kHz
- * was tried and removed: the EDIFIER W820NB does not advertise the 88.2 kHz
- * bit in its LDAC capability, so offering it only produced an unsupported
- * format/SBC cannot carry it.)  The
- * pump/AVDTP session now follow the format Windows actually opens on the
- * pin (CAudioPump::Start -> CA2dpSession::SetStreamFormat): LDAC carries all
- * three rates and S16/S24 input; SBC carries 44.1/48 kHz (the pump converts
- * 24-bit PCM to 16-bit when SBC is selected).  96 kHz is LDAC-only, so the
- * app's "SBC only" preference needs a 44.1/48 kHz Windows format.
+ * Endpoint formats: stereo PCM at 44.1 / 48 / 96 / 192 kHz, 16 or 24 bit.
+ * (88.2 kHz was tried and removed: the EDIFIER W820NB does not advertise the
+ * 88.2 kHz bit in its LDAC capability, so offering it only produced an
+ * unsupported format/SBC cannot carry it.)  The pump/AVDTP session follow the
+ * format Windows actually opens on the pin (CAudioPump::Start ->
+ * CA2dpSession::SetStreamFormat): LDAC carries up to 96 kHz, LHDC V5 carries
+ * 44.1/48/96/192 kHz, and SBC carries 44.1/48 kHz (the pump converts 24-bit
+ * PCM to 16-bit when SBC is selected).
  *===========================================================================*/
 
 #ifndef _EAD_A2DP_TABLES_H_
@@ -71,7 +70,9 @@ static KSDATAFORMAT_WAVEFORMATEXTENSIBLE g_EadWaveFormats[] =
     EAD_PCM_FORMAT(48000, 16, 2, 192000),
     EAD_PCM_FORMAT(48000, 24, 3, 288000),
     EAD_PCM_FORMAT(96000, 16, 2, 384000),
-    EAD_PCM_FORMAT(96000, 24, 3, 576000)
+    EAD_PCM_FORMAT(96000, 24, 3, 576000),
+    EAD_PCM_FORMAT(192000, 16, 2, 768000),
+    EAD_PCM_FORMAT(192000, 24, 3, 1152000)
 };
 
 #define EAD_WAVE_FORMAT_COUNT (SIZEOF_ARRAY(g_EadWaveFormats))
@@ -107,7 +108,9 @@ static KSDATARANGE_AUDIO g_EadWaveRanges[] =
     EAD_PCM_RANGE(16, 48000),
     EAD_PCM_RANGE(24, 48000),
     EAD_PCM_RANGE(16, 96000),
-    EAD_PCM_RANGE(24, 96000)
+    EAD_PCM_RANGE(24, 96000),
+    EAD_PCM_RANGE(16, 192000),
+    EAD_PCM_RANGE(24, 192000)
 };
 
 static PKSDATARANGE g_EadWaveRangePointers[] =
@@ -117,7 +120,9 @@ static PKSDATARANGE g_EadWaveRangePointers[] =
     (PKSDATARANGE)&g_EadWaveRanges[2],
     (PKSDATARANGE)&g_EadWaveRanges[3],
     (PKSDATARANGE)&g_EadWaveRanges[4],
-    (PKSDATARANGE)&g_EadWaveRanges[5]
+    (PKSDATARANGE)&g_EadWaveRanges[5],
+    (PKSDATARANGE)&g_EadWaveRanges[6],
+    (PKSDATARANGE)&g_EadWaveRanges[7]
 };
 
 /* The bridge-pin range: a physical connection carries no format. */

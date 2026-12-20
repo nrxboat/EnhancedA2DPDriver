@@ -589,7 +589,7 @@ public sealed partial class MainWindow : Window
                  st.ConfigStatus != 0)
         {
             SetStreamHint(InfoBarSeverity.Error,
-                $"当前 PCM 格式 {st.StreamRate} Hz / {st.StreamBits} bit 与耳机未能协商出可用编码器（耳机可能不支持该采样率）；请改用 44100 / 48000 / 96000 Hz。");
+                $"当前 PCM 格式 {st.StreamRate} Hz / {st.StreamBits} bit 与耳机未能协商出可用编码器（请确认所选编码器支持该采样率：LHDC 最高 192 kHz，LDAC 最高 96 kHz，SBC 仅 44.1/48 kHz）。");
         }
         else if (st.Streaming == 0)
         {

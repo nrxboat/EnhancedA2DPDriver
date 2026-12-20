@@ -740,7 +740,8 @@ BOOLEAN CAudioPump::TryConfigure()
         lhdcRate = avdtp_lhdc_sf_hz(lhdc->sampling_freq);
         depth = (ULONG)(lhdc->bitrate_and_depth & AVDTP_LHDC_DEPTH_MASK);
 
-        if (lhdcRate != 44100u && lhdcRate != 48000u && lhdcRate != 96000u) {
+        if (lhdcRate != 44100u && lhdcRate != 48000u &&
+            lhdcRate != 96000u && lhdcRate != 192000u) {
             status = STATUS_NOT_SUPPORTED;
             goto record;
         }
@@ -794,7 +795,7 @@ BOOLEAN CAudioPump::TryConfigure()
         }
 
         ctxSize = lhdcv5_enc_context_size();
-        if (ctxSize == 0 || ctxSize > (size_t)0x20000) {
+        if (ctxSize == 0 || ctxSize > (size_t)0x40000) {
             status = STATUS_INSUFFICIENT_RESOURCES;
             goto record;
         }

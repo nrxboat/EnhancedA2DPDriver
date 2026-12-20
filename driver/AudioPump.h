@@ -140,7 +140,7 @@ private:
     ULONG                  m_LhdcMaxIndex;    /* negotiated max bitrate index */
     ULONG                  m_LhdcInputBits;   /* negotiated encoder input depth */
     ULONG                  m_LhdcFrameBytes;  /* encoder input bytes per 5 ms frame */
-    uint8_t                m_LhdcPcm[480u * 2u * 3u];
+    uint8_t                m_LhdcPcm[960u * 2u * 3u];
     uint8_t                m_LhdcStream[4096];
     LARGE_INTEGER          m_LastConfigTry;
     LARGE_INTEGER          m_PerfFrequency;
@@ -184,10 +184,10 @@ private:
     ULONG                  m_StatSendAvgUs;
     ULONG                  m_StatWakesPerSec;
 
-    /* Worst case PCM frame: LHDC at 96 kHz is 480 samples/ch * 2 channels *
-     * 4 bytes (32-bit input) = 3840 bytes; LDAC 128 * 2 * 4 = 1024 bytes and
+    /* Worst case PCM frame: LHDC at 192 kHz is 960 samples/ch * 2 channels *
+     * 4 bytes (32-bit input) = 7680 bytes; LDAC 128 * 2 * 4 = 1024 bytes and
      * SBC's 512 bytes fit as well. */
-    int16_t                m_Pcm[480u * 2u * 2u];
+    int16_t                m_Pcm[960u * 2u * 2u];
     /* SBC encoder input (always 16-bit): 24/32-bit PCM is converted here. */
     int16_t                m_Pcm16[SBC_MAX_BLOCKS * SBC_MAX_SUBBANDS * SBC_MAX_CHANNELS];
     /* Worst case: 15 fragments * 13 bytes of headers + the largest SBC frame.

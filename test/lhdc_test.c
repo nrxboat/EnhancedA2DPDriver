@@ -84,7 +84,9 @@ static void run_case(const char *name, unsigned rate, unsigned bits,
 
     rc = lhdcv5_enc_get_block_size(enc, &block);
     check(rc == LHDC_FRET_SUCCESS && block != 0, "get_block_size");
-    check((rate == 96000 && block == 480) || (rate != 96000 && block == 240),
+    check((rate == 192000 && block == 960) ||
+          (rate == 96000 && block == 480) ||
+          (rate < 96000 && block == 240),
           "block size matches 5 ms at the requested rate");
     if (block == 0) { free(mem); return; }
 
@@ -145,18 +147,20 @@ int main(void)
 {
     size_t ctx_size;
 
-    printf("=== LHDC V5 encoder smoke test (NO_MALLOC, max 96 kHz) ===\n");
+    printf("=== LHDC V5 encoder smoke test (NO_MALLOC, max 192 kHz) ===\n");
 
     ctx_size = lhdcv5_enc_context_size();
-    printf("context size = %u bytes (expected ~73 KB at 96 kHz cap)\n",
+    printf("context size = %u bytes (expected ~117 KB at 192 kHz cap)\n",
            (unsigned)ctx_size);
-    check(ctx_size > 60000u && ctx_size < 90000u,
-          "context size is the 96 kHz-capped build");
+    check(ctx_size > 100000u && ctx_size < 140000u,
+          "context size is the 192 kHz-capable build");
 
     run_case("48k/16 400k 20ms", 48000, 16, LHDC_QUALITY_LOW,
              LHDC_ENC_INTERVAL_20MS, 400);
     run_case("96k/24 1000k 10ms", 96000, 24, LHDC_QUALITY_HIGH1,
              LHDC_ENC_INTERVAL_10MS, 200);
+    run_case("192k/24 1000k 10ms", 192000, 24, LHDC_QUALITY_HIGH1,
+             LHDC_ENC_INTERVAL_10MS, 100);
 
     {
         size_t sz = lhdcv5_enc_context_size();
@@ -164,18 +168,18 @@ int main(void)
         lhdcv5_enc_t *enc;
         int32_t rc = LHDC_FRET_ERROR;
 
-        printf("\n[96 kHz cap] 192 kHz must be rejected by the capped build\n");
+        printf("\n[invalid rate] 384 kHz must be rejected\n");
         check(mem != NULL, "malloc context");
         if (mem != NULL) {
             void *aligned = (void *)(((uintptr_t)mem + 7u) & ~(uintptr_t)7u);
             enc = lhdcv5_enc_setup_mem(aligned, LHDC_VERSION_1);
             if (enc != NULL) {
-                rc = lhdcv5_enc_init_encoder(enc, 192000, 24,
+                rc = lhdcv5_enc_init_encoder(enc, 384000, 24,
                                              LHDC_QUALITY_HIGH1,
                                              LHDC_MTU_2MBPS,
                                              LHDC_ENC_INTERVAL_20MS);
             }
-            check(rc != LHDC_FRET_SUCCESS, "192 kHz rejected");
+            check(rc != LHDC_FRET_SUCCESS, "384 kHz rejected");
             free(mem);
         }
     }

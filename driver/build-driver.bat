@@ -105,9 +105,9 @@ if errorlevel 1 ( popd & echo [FAIL] ldacBT.c & exit /b 1 )
 rem Vendored LHDC V5 encoder (Savitech/HWA, Apache-2.0, KISS FFT BSD-3).
 rem Compiled WITHOUT modifying the upstream sources.  LHDCV5_NO_MALLOC strips
 rem the malloc wrappers (the driver allocates the context in non-paged pool);
-rem LHDCV5_MAX_SAMPLE_RATE=96000 caps the context at ~73 KB because the
-rem endpoint only advertises up to 96 kHz.
-set "LHDCFLAGS=/nologo /c /W3 /GR- /kernel /D_WIN64 /DAMD64 /D_AMD64_ /DWIN32=100 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DWINVER=0x0A00 /DLHDCV5_NO_MALLOC=1 /DLHDCV5_MAX_SAMPLE_RATE=96000 /I"%INC%\km" /I"%INC%\shared" /I"%LHDC%\include" /I"%LHDC%\src""
+rem LHDCV5_MAX_SAMPLE_RATE=192000 covers 44.1/48/96/192 kHz; the context is
+rem ~117 KB of non-paged pool per configured stream.
+set "LHDCFLAGS=/nologo /c /W3 /GR- /kernel /D_WIN64 /DAMD64 /D_AMD64_ /DWIN32=100 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DWINVER=0x0A00 /DLHDCV5_NO_MALLOC=1 /DLHDCV5_MAX_SAMPLE_RATE=192000 /I"%INC%\km" /I"%INC%\shared" /I"%LHDC%\include" /I"%LHDC%\src""
 
 for %%F in (lhdcv5_api.c lhdcv5_arith.c lhdcv5_bitout.c lhdcv5_cirbuf.c lhdcv5_fft.c lhdcv5_freq.c lhdcv5_header.c lhdcv5_level.c lhdcv5_math.c lhdcv5_process.c lhdcv5_tables.c lhdcv5_workspace.c) do (
     echo === third_party\lhdcv5\src\%%F kernel mode ===

@@ -163,7 +163,7 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 
 ### 4.1 编解码器与扩展性
 
-- 仅 SBC + LDAC + LHDC V5（LHDC 已在 OPPO Enco Free 4 上完成协商/传输验证：48 kHz / 400 kbps，failed=0；听感确认待反馈）；无 AAC-LC、aptX / aptX HD / aptX LL、LC3。
+- 仅 SBC + LDAC + LHDC V5（LHDC 已在 OPPO Enco Free 4 上完成 48/96/192 kHz、1000 kbps 协商/传输验证：failed=0；48 kHz 听感正常，96/192 kHz 听感确认待反馈）；无 AAC-LC、aptX / aptX HD / aptX LL、LC3。
 - 编解码器未抽象：`m_Codec` 仅 0/1，`m_Encoder` 与 `m_Ldac` 并存于 `CAudioPump`，
   `A2dpSession::Negotiate()`、`AudioPump::TryConfigure()/EncodeOne()`、状态结构与
   应用 UI 均为 SBC/LDAC 硬编码分支；新增一个编解码器要同时改多处并扩展 IOCTL。
@@ -179,9 +179,9 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 ### 4.3 音频格式与转换
 
 - 无重采样器：Windows 流格式必须与协商格式完全一致，否则静默；
-  SBC 只支持 44.1/48 kHz，96 kHz 只能配 LDAC（`driver/AudioPump.cpp:588-598`、`driver/Tables.h`）。
-- 端点仅 6 种立体声格式（16/24-bit × 44.1/48/96 kHz，`driver/Tables.h:67-75`）；
-  无单声道，无 88.2/176.4/192 kHz（目标耳机不支持 88.2，但其它设备可能支持）。
+  SBC 只支持 44.1/48 kHz，96/192 kHz 需要 LDAC/LHDC（`driver/AudioPump.cpp`、`driver/Tables.h`）。
+- 端点 8 种立体声格式（16/24-bit × 44.1/48/96/192 kHz，`driver/Tables.h`）；
+  无单声道，无 88.2/176.4 kHz。
 - SBC 前 24/32→16-bit 直接截断，无舍入/抖动（`EadPcmToS16`，`driver/AudioPump.cpp:852-876`）。
 
 ### 4.4 SBC 与 ABR
@@ -245,19 +245,23 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 
 ---
 
-## 4.8 LHDC V5 接入（已实现，硬件验证待 LHDC V5 耳机）
+## 4.8 LHDC V5 接入（已实现并在 OPPO Enco Free 4 上验证到 192 kHz / 1 Mbps）
 
 评估日期 2026-12-20；2026-12-21 已按下列阶段接入驱动、配置应用与用户态测试。
 实现状态：`third_party/lhdcv5` 子模块（固定 commit `3f9d198`）；`LHDCV5_NO_MALLOC=1`、
-`LHDCV5_MAX_SAMPLE_RATE=96000` 内核编译；`avdtp` 能力解析/构造/查找；`A2dpSession`
+`LHDCV5_MAX_SAMPLE_RATE=192000` 内核编译；`avdtp` 能力解析/构造/查找；`A2dpSession`
 协商（自动顺序 **LDAC → LHDC → SBC**）；`AudioPump` 5 ms 帧、S16/S24 packed 输入转换、
 2 字节载荷头 + RTP 打包、码率实时切换；`EAD_CONFIG.LhdcQuality` 与
 `EAD_STATUS.LhdcQualityInUse`（使用保留槽位，结构大小不变）；应用支持“仅 LHDC V5”
 与质量档 AUTO/400/500/900/1000；用户态测试覆盖能力字节、SET_CONFIGURATION、媒体包与
-编码器编码/码率切换。2026-12-21 在 OPPO Enco Free 4 上硬件验证：自动模式协商到 LHDC V5
-（48 kHz / 24-bit PCM 输入 / 400 kbps，耳机声明的上限为 400 kbps），`failed=0`，稳态
-199 帧/秒、发送平均约 288 µs；听感确认待用户反馈。旧 EDIFIER W820NB 节点仍占用
-`\\.\EadCtl`，OPPO 节点为 `\\.\EadCtl1`，应用已改为枚举全部控制设备并优先显示正在传输的设备。
+编码器编码/码率切换。2026-12-21 在 OPPO Enco Free 4 上硬件验证：耳机的 LHDC 能力字节
+（GET_CAPABILITIES 与 GET_ALL_CAPABILITIES 相同）为 `30 16 11 40 00`，只宣告 44.1/48 kHz
+与最高 400 kbps，但实际接受 48/96/192 kHz、1000 kbps 的 SET_CONFIGURATION。驱动 0.1.0.36
+增加扩展候选：先按请求采样率/1000 kbps 尝试，被拒绝再回退到严格宣告值；端点同时加入
+16/24-bit × 192 kHz。实测 48/96/192 kHz、24-bit PCM 输入、1000 kbps：`codec=3`、
+`failed=0`、稳态 199 帧/秒、发送平均约 270–280 µs；48 kHz 听感正常，96/192 kHz 听感待确认。
+旧 EDIFIER W820NB 节点仍占用 `\.\EadCtl`，OPPO 节点为 `\.\EadCtl<N>`（重启后序号递增），
+应用已改为枚举全部控制设备并优先显示正在传输的设备。
 
 **可行性**：编码器已有可移植 C99 实现 `WillyBilly06/LHDC-V5-Encoder`（commit
 `3f9d198`，Apache-2.0；`lhdcv5_fft.c` 另含 KISS FFT BSD-3-Clause），为 AOSP Rust
@@ -301,8 +305,8 @@ PipeWire 仅作协议参考，不复制其实现。
 
 1. **先修正确性/可靠性（P1）已完成**：3.2/3.3/3.4/3.7/3.9（`d7c4113`）与 3.1/3.5/3.6/3.8
    （`4de0b5a`）均已实现并完成构建/测试与硬件验证。
-2. **LHDC V5（4.8）已完成实现**：编码器子模块 + AVDTP 能力/协商 + 5 ms Pump 路径 +
-   载荷头/IOCTL/应用 + 用户态测试；硬件验证需 LHDC V5 耳机。
+2. **LHDC V5（4.8）已完成实现并在 OPPO Enco Free 4 上验证**：编码器子模块 + AVDTP 能力/协商 +
+   5 ms Pump 路径 + 载荷头/IOCTL/应用 + 192 kHz 端点/编码器 + 扩展候选回退；实测 48/96/192 kHz、1 Mbps。
 3. **再补日常可用性**：驱动侧配置持久化（或服务/自启动）与多设备控制面（4.7 / 3.6）；
    重采样/格式灵活性（4.3）；SBC bitpool 用满对端能力（4.4）；AVRCP 绝对音量（4.2）。
 4. **最后产品化与能力扩展**：编解码器抽象层与 AAC/aptX（4.1）、AVDTP Reconfigure /

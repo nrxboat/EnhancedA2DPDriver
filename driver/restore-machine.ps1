@@ -26,6 +26,8 @@ try {
                        'M2SbcFrames', 'M2ZeroAudio', 'M2BadCrc',
                        'M2Frames', 'M2Sent', 'M2Packet', 'M2Packet2',
                        'M2Codec', 'M2CodecHz', 'M2CodecInfo',
+                       'M2LhdcSf', 'M2LhdcBd', 'M2LhdcFf', 'M2LhdcWant', 'M2LhdcForce',
+                       'M2CapDump', 'M2CapAllDump',
                        'M2LdacStatus', 'M2LdacBitrate', 'M2LdacEq') {
             Remove-ItemProperty -LiteralPath $key -Name $n -ErrorAction SilentlyContinue
         }

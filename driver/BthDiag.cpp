@@ -42,6 +42,33 @@ static void EadDiagWrite(_In_ const WCHAR *const *Names,
     ZwClose(key);
 }
 
+static void EadDiagWriteBinary(_In_ const WCHAR *Name,
+                                  _In_reads_bytes_(Length) const void *Data,
+                                  _In_ ULONG Length)
+{
+    UNICODE_STRING  path;
+    OBJECT_ATTRIBUTES attributes;
+    HANDLE          key = NULL;
+    UNICODE_STRING  name;
+    NTSTATUS        ntStatus;
+
+    if (Data == NULL || Length == 0) {
+        return;
+    }
+    RtlInitUnicodeString(&path, kEadServiceKeyPath);
+    InitializeObjectAttributes(&attributes, &path,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    ntStatus = ZwOpenKey(&key, KEY_SET_VALUE, &attributes);
+    if (!NT_SUCCESS(ntStatus)) {
+        return;
+    }
+    RtlInitUnicodeString(&name, Name);
+    (void)ZwSetValueKey(key, &name, 0, REG_BINARY,
+                        (PVOID)Data, Length);
+    ZwClose(key);
+}
+
 /* Reads one DWORD value from the service key; Default when it is absent or
  * has the wrong type.  Used by the bring-up knobs and the test-tone switch. */
 static ULONG EadDiagReadDword(_In_ const WCHAR *Name, _In_ ULONG Default)
@@ -320,6 +347,31 @@ void EadDiagCodec(_In_ ULONG Codec, _In_ ULONG RateHz, _In_ ULONG Info)
     values[2] = Info;
 
     EadDiagWrite(names, values, 3);
+}
+
+void EadDiagLhdc(_In_ ULONG SamplingFreq, _In_ ULONG BitrateAndDepth,
+                    _In_ ULONG FrameAndFeatures, _In_ ULONG WantFlags)
+{
+    const WCHAR *names[4] = { L"M2LhdcSf", L"M2LhdcBd", L"M2LhdcFf",
+                              L"M2LhdcWant" };
+    ULONG values[4];
+
+    values[0] = SamplingFreq;
+    values[1] = BitrateAndDepth;
+    values[2] = FrameAndFeatures;
+    values[3] = WantFlags;
+
+    EadDiagWrite(names, values, 4);
+}
+
+void EadDiagCaps(_In_reads_bytes_(Length) const void *Data, _In_ ULONG Length)
+{
+    EadDiagWriteBinary(L"M2CapDump", Data, Length);
+}
+
+void EadDiagCapsAll(_In_reads_bytes_(Length) const void *Data, _In_ ULONG Length)
+{
+    EadDiagWriteBinary(L"M2CapAllDump", Data, Length);
 }
 
 void EadDiagLdac(_In_ ULONG Status, _In_ ULONG Bitrate, _In_ ULONG Eqmid)

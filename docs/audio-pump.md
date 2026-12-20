@@ -718,12 +718,12 @@ streaming.  User verdict: **sound is normal.**  Windows' "16-bit, 44100 Hz"
 in Settings is the endpoint PCM/shared-mode format (`driver/Tables.h`), not
 the Bluetooth codec: the driver encodes that PCM into LDAC at 909 kbps.
 
-### LHDC V5 (2026-12-21, 0.1.0.31): vendor codec, 5 ms frames, 2-byte payload header
+### LHDC V5 (2026-12-21, 0.1.0.31 -> 0.1.0.36): vendor codec, 5 ms frames, 2-byte payload header
 
 - **Encoder**: `third_party/lhdcv5` (`WillyBilly06/LHDC-V5-Encoder` @ `3f9d198`,
   Apache-2.0, KISS FFT BSD-3 in `lhdcv5_fft.c`), compiled unmodified into the
-  kernel with `LHDCV5_NO_MALLOC=1` and `LHDCV5_MAX_SAMPLE_RATE=96000`.  The
-  context (~74 KB at the 96 kHz cap) is allocated from non-paged pool per pump
+  kernel with `LHDCV5_NO_MALLOC=1` and `LHDCV5_MAX_SAMPLE_RATE=192000`.  The
+  context (~117 KB at the 192 kHz cap) is allocated from non-paged pool per pump
   configuration (8-byte aligned) and freed on reconfiguration/stop/destructor.
   `KeSaveFloatingPointState` wraps context setup/init, encode, bitrate changes
   and the last-bitrate query.
@@ -737,11 +737,23 @@ the Bluetooth codec: the driver encodes that PCM into LDAC at 909 kbps.
   24-bit when the sink offers it and the stream is 24/32-bit, otherwise
   16-bit (conversion happens in the pump).  LL selects a 10 ms encoder
   interval, otherwise 20 ms.
+- **Capability quirk / extended candidate (0.1.0.36)**: OPPO Enco Free 4
+  returns `30 16 11 40 00` for the LHDC capability in both GET_CAPABILITIES
+  and GET_ALL_CAPABILITIES (advertised: 44.1/48 kHz, max 400 kbps, depth
+  16/24, LL), yet accepts SET_CONFIGURATION for 48/96/192 kHz at 1000 kbps.
+  `EadBuildLhdcCandidate(Extended=TRUE)` therefore builds an optimistic
+  candidate at the requested rate with max bitrate 1000 kbps (keeping the
+  sink's minimum and chosen depth); `Negotiate` tries it first and falls back
+  to the strictly advertised candidate on RESPONSE_REJECT (STATUS_NOT_SUPPORTED).
+  Other sinks that advertise 96/192 kHz or 1000 kbps normally get the same
+  config; a strict sink that rejects the extended range falls back safely.
 - **Media**: RTP header (12) + 2-byte LHDC payload header (`byte0`:
   latency bits 1:0 = 0 | frame_count bits 7:2; `byte1`: per-packet media
   sequence number) + complete encoder frame sequence.  Encoder MTU is
   `L2CAP MTU 672 - 14 = 658`; RTP timestamp advances
-  `frame_count × samples_per_frame` (240 at 44.1/48 kHz, 480 at 96 kHz).
+  `frame_count × samples_per_frame` (240 at 44.1/48 kHz, 480 at 96 kHz,
+  960 at 192 kHz).  Endpoint formats now include 16/24-bit at 192 kHz;
+  pump buffers are sized for 960 samples/ch (m_Pcm 7680 B, m_LhdcPcm 5760 B).
 - **Pump**: one 5 ms PCM frame per `EncodeOne` call (S16/S24 packed
   conversion from the stream's 16/24/32-bit PCM); `EncodeLhdc` batches
   frames in the encoder and sends one media packet when `written > 0`.
@@ -751,12 +763,13 @@ the Bluetooth codec: the driver encodes that PCM into LDAC at 909 kbps.
   `EncoderCodec = 3` (`EAD_CODEC_ID_LHDC`), `LhdcQualityInUse`, and the
   current target bitrate in `BitrateKbps`.
 - **Verification**: kernel release/-diag build and `/analyze` clean; user-mode
-  `test/lhdc_test.c` (static context, 48k/16 400k, 96k/24 1000k, mid-stream
-  bitrate switch, 96 kHz cap), AVDTP LHDC capability/SET_CONFIGURATION byte
-  literals (`test/avdtp_ldac_test.c`), and LHDC media packet byte literals
-  (`test/a2dp_media_test.c`) pass.  **Hardware 2026-12-21 (OPPO Enco Free 4):**
-  negotiated LHDC V5 at 48 kHz / 24-bit PCM input / 400 kbps (the headset's
-  advertised max), `failed=0`, steady 199 frames/s, send avg ~288 µs; audible
-  confirmation pending user feedback.  Note: with two paired A2DP nodes the
-  first adapter owns `\\.\EadCtl` and later ones `\\.\EadCtl<N>`; the app now
-  enumerates all and prefers the streaming device.
+  `test/lhdc_test.c` (static context, 48k/16 400k, 96k/24 1000k,
+  192k/24 1000k, mid-stream bitrate switch, 192 kHz cap), AVDTP LHDC
+  capability/SET_CONFIGURATION byte literals (`test/avdtp_ldac_test.c`), and
+  LHDC media packet byte literals (`test/a2dp_media_test.c`) pass.
+  **Hardware 2026-12-21 (OPPO Enco Free 4, 0.1.0.36):** 48/96/192 kHz,
+  24-bit PCM input, 1000 kbps, `codec=3`, `failed=0`, steady 199 frames/s,
+  send avg ~270–280 µs after wake-up; 48 kHz sound normal, 96/192 kHz audible
+  confirmation pending.  Note: with two paired A2DP nodes the first adapter
+  owns `\.\EadCtl` and later ones `\.\EadCtl<N>`; the app enumerates all and
+  prefers the streaming device.
