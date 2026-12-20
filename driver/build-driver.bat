@@ -15,6 +15,7 @@ set "KITS=C:\Program Files (x86)\Windows Kits\10"
 set "INC=%KITS%\Include\10.0.26100.0"
 set "KMLIB=%KITS%\Lib\10.0.26100.0\km\x64"
 set "LDAC=..\..\third_party\libldac"
+set "LHDC=..\..\third_party\lhdcv5"
 
 call "%VSDIR%\Common7\Tools\VsDevCmd.bat" -arch=x64 -no_logo >nul 2>&1
 if errorlevel 1 ( echo [FAIL] VsDevCmd & exit /b 1 )
@@ -32,7 +33,7 @@ rem Production builds pass nothing and contain only no-op diag macros.
 set "DIAGFLAG="
 if /I "%~1"=="-diag" set "DIAGFLAG=/DEAD_BRINGUP_DIAG=1"
 
-set KFLAGS=/nologo /c /W4 /GR- /kernel /D_WIN64 /DAMD64 /D_AMD64_ /DWIN32=100 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DWINVER=0x0A00 %DIAGFLAG% /I"%INC%\km" /I"%INC%\shared" /I"..\..\include" /I"%LDAC%\inc"
+set KFLAGS=/nologo /c /W4 /GR- /kernel /D_WIN64 /DAMD64 /D_AMD64_ /DWIN32=100 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DWINVER=0x0A00 %DIAGFLAG% /I"%INC%\km" /I"%INC%\shared" /I"..\..\include" /I"%LDAC%\inc" /I"%LHDC%\include"
 
 echo === Adapter.cpp ===
 cl %KFLAGS% "..\Adapter.cpp"
@@ -101,6 +102,19 @@ echo === src\ldacBT.c (vendored libldac, kernel mode) ===
 cl %LDACFLAGS% "%LDAC%\src\ldacBT.c"
 if errorlevel 1 ( popd & echo [FAIL] ldacBT.c & exit /b 1 )
 
+rem Vendored LHDC V5 encoder (Savitech/HWA, Apache-2.0, KISS FFT BSD-3).
+rem Compiled WITHOUT modifying the upstream sources.  LHDCV5_NO_MALLOC strips
+rem the malloc wrappers (the driver allocates the context in non-paged pool);
+rem LHDCV5_MAX_SAMPLE_RATE=96000 caps the context at ~73 KB because the
+rem endpoint only advertises up to 96 kHz.
+set "LHDCFLAGS=/nologo /c /W3 /GR- /kernel /D_WIN64 /DAMD64 /D_AMD64_ /DWIN32=100 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DWINVER=0x0A00 /DLHDCV5_NO_MALLOC=1 /DLHDCV5_MAX_SAMPLE_RATE=96000 /I"%INC%\km" /I"%INC%\shared" /I"%LHDC%\include" /I"%LHDC%\src""
+
+for %%F in (lhdcv5_api.c lhdcv5_arith.c lhdcv5_bitout.c lhdcv5_cirbuf.c lhdcv5_fft.c lhdcv5_freq.c lhdcv5_header.c lhdcv5_level.c lhdcv5_math.c lhdcv5_process.c lhdcv5_tables.c lhdcv5_workspace.c) do (
+    echo === third_party\lhdcv5\src\%%F kernel mode ===
+    cl %LHDCFLAGS% "%LHDC%\src\%%F"
+    if errorlevel 1 ( popd & echo [FAIL] %%F & exit /b 1 )
+)
+
 echo === link ===
 rem The km-folder libs (ntoskrnl.lib, ks.lib) are umbrella libraries whose
 rem real imports arrive through /DEFAULTLIB directives inside the archives.
@@ -114,6 +128,9 @@ link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /OUT:EadA2dp.sys ^
     BthTransport.obj A2dpSession.obj BthDiag.obj AudioPump.obj ^
     sbc_encoder.obj sbc_tables.obj a2dp_media.obj LdacSupport.obj ^
     ldaclib.obj ldacBT.obj ^
+    lhdcv5_api.obj lhdcv5_arith.obj lhdcv5_bitout.obj lhdcv5_cirbuf.obj ^
+    lhdcv5_fft.obj lhdcv5_freq.obj lhdcv5_header.obj lhdcv5_level.obj ^
+    lhdcv5_math.obj lhdcv5_process.obj lhdcv5_tables.obj lhdcv5_workspace.obj ^
     ntoskrnl.lib wdm.lib portcls.lib ks.lib ksguid.lib wdmguid.lib stdunk.lib bufferoverflowk.lib libcntpr.lib wdmsec.lib
 if errorlevel 1 ( popd & echo [FAIL] link & exit /b 1 )
 

@@ -1,5 +1,5 @@
 /*=============================================================================
- * AudioPump.h — the WaveRT render path into AVDTP/SBC.
+ * AudioPump.h — the WaveRT render path into AVDTP/SBC/LDAC/LHDC V5.
  *
  * One pump per open stream.  A system thread wakes every millisecond, asks the
  * stream how far the (software) play pointer has advanced, and for every whole
@@ -32,7 +32,14 @@ extern "C" {
 #include <sbc.h>
 #include <a2dp_media.h>
 #include <ldacBT.h>
+#include <lhdcv5_enc.h>
 }
+
+/* m_Codec values inside the pump (distinct from the EAD_CODEC_ID_* status
+ * values). */
+#define EAD_PUMP_CODEC_SBC   0u
+#define EAD_PUMP_CODEC_LDAC  1u
+#define EAD_PUMP_CODEC_LHDC  2u
 
 class CAdapterCommon;
 class CA2dpSession;
@@ -66,6 +73,9 @@ private:
     BOOLEAN TryConfigure();
     void    EncodeOne();
     void    EncodeLdac(_In_ CA2dpSession *Session);
+    void    EncodeLhdc(_In_ CA2dpSession *Session);
+    void    ReleaseLhdc();
+    void    RefreshLhdcQuality();
     void    SendPacket(_In_ CA2dpSession *Session,
                        _In_reads_bytes_(Length) const uint8_t *Data,
                        _In_ ULONG Length);
@@ -121,6 +131,17 @@ private:
     ULONG                  m_AbrLastFailed;
     ULONG                  m_AbrLastResyncs;
     uint8_t                m_LdacStream[LDACBT_MAX_NBYTES];
+
+    /* LHDC V5 encoder (statically allocated context in non-paged pool). */
+    PVOID                  m_LhdcMem;         /* raw pool block owning context */
+    lhdcv5_enc_t          *m_Lhdc;
+    ULONG                  m_LhdcQuality;     /* EAD_LHDC_QUALITY_* in use */
+    ULONG                  m_LhdcMinIndex;    /* negotiated min bitrate index */
+    ULONG                  m_LhdcMaxIndex;    /* negotiated max bitrate index */
+    ULONG                  m_LhdcInputBits;   /* negotiated encoder input depth */
+    ULONG                  m_LhdcFrameBytes;  /* encoder input bytes per 5 ms frame */
+    uint8_t                m_LhdcPcm[480u * 2u * 3u];
+    uint8_t                m_LhdcStream[4096];
     LARGE_INTEGER          m_LastConfigTry;
     LARGE_INTEGER          m_PerfFrequency;
 
@@ -163,10 +184,10 @@ private:
     ULONG                  m_StatSendAvgUs;
     ULONG                  m_StatWakesPerSec;
 
-    /* Worst case: 128 samples/ch * 2 channels * 4 bytes (LDAC 32-bit input;
-     * 24-bit at 96 kHz is 768 bytes per call; SBC's 16 blocks x 8 subbands x
-     * 2 channels x 2 bytes = 512 bytes fits as well). */
-    int16_t                m_Pcm[SBC_MAX_BLOCKS * SBC_MAX_SUBBANDS * SBC_MAX_CHANNELS * 2];
+    /* Worst case PCM frame: LHDC at 96 kHz is 480 samples/ch * 2 channels *
+     * 4 bytes (32-bit input) = 3840 bytes; LDAC 128 * 2 * 4 = 1024 bytes and
+     * SBC's 512 bytes fit as well. */
+    int16_t                m_Pcm[480u * 2u * 2u];
     /* SBC encoder input (always 16-bit): 24/32-bit PCM is converted here. */
     int16_t                m_Pcm16[SBC_MAX_BLOCKS * SBC_MAX_SUBBANDS * SBC_MAX_CHANNELS];
     /* Worst case: 15 fragments * 13 bytes of headers + the largest SBC frame.

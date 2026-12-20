@@ -203,3 +203,36 @@ int a2dp_media_pack_ldac(a2dp_media_t *m, const uint8_t *ldac, size_t ldac_len,
     *out_len = total;
     return 0;
 }
+
+int a2dp_media_pack_lhdc(a2dp_media_t *m, const uint8_t *lhdc, size_t lhdc_len,
+                         unsigned frame_count, uint8_t *out, size_t out_cap,
+                         size_t *out_len)
+{
+    size_t total;
+
+    if (m == NULL || lhdc == NULL || lhdc_len == 0 ||
+        out == NULL || out_len == NULL) {
+        return -1;
+    }
+    if (frame_count == 0 || frame_count > A2DP_LHDC_MAX_FRAMES) {
+        return -1;
+    }
+
+    total = A2DP_RTP_HDR_LEN + A2DP_LHDC_MEDIA_HDR_LEN + lhdc_len;
+    if (total > (size_t)m->mtu || total > out_cap) {
+        return -1;
+    }
+
+    rtp_write_header(out, m);
+    /* byte 0: latency (bits 1:0 = 0) | frame_count (bits 7:2) */
+    out[A2DP_RTP_HDR_LEN] =
+        (uint8_t)(((frame_count & 0x3Fu) << 2) | 0u);
+    /* byte 1: per-packet media sequence number */
+    out[A2DP_RTP_HDR_LEN + 1u] = m->media_seq++;
+    memcpy(out + A2DP_RTP_HDR_LEN + A2DP_LHDC_MEDIA_HDR_LEN, lhdc, lhdc_len);
+
+    m->seq = (uint16_t)(m->seq + 1u);
+    m->timestamp += (uint32_t)frame_count * (uint32_t)m->samples_per_frame;
+    *out_len = total;
+    return 0;
+}

@@ -22,7 +22,8 @@ rem compiled into the driver but not analyzed, matching its exclusion from
 rem the project audit.  This script runs from driver\, so libldac is two
 rem levels up (driver\build-driver.bat runs from driver\build and uses three).
 set "LDAC=..\third_party\libldac"
-set KFLAGS=/nologo /c /W4 /GR- /kernel /analyze /D_WIN64 /DAMD64 /D_AMD64_ /DWIN32=100 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DWINVER=0x0A00 /I"%INC%\km" /I"%INC%\shared" /I"..\include" /I"%LDAC%\inc" /Fo"build\analyze\\"
+set "LHDC=..\third_party\lhdcv5"
+set KFLAGS=/nologo /c /W4 /GR- /kernel /analyze /D_WIN64 /DAMD64 /D_AMD64_ /DWIN32=100 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DWINVER=0x0A00 /I"%INC%\km" /I"%INC%\shared" /I"..\include" /I"%LDAC%\inc" /I"%LHDC%\include" /Fo"build\analyze\\"
 
 for %%F in (Adapter.cpp MiniportWaveRT.cpp MiniportTopology.cpp guids.cpp BthTransport.cpp A2dpSession.cpp BthDiag.cpp AudioPump.cpp) do (
     echo === %%F ===

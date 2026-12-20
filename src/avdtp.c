@@ -193,6 +193,16 @@ static void decode_media_codec(const uint8_t *data, size_t data_len,
                 (uint8_t)(v->payload[0] & AVDTP_LDAC_SF_MASK);
             cap->v.media_codec.ldac.channel_mode =
                 (uint8_t)(v->payload[1] & AVDTP_LDAC_CM_MASK);
+        } else if (v->company_id == AVDTP_LHDC_COMPANY_ID &&
+                   v->codec_id == AVDTP_LHDC_CODEC_ID &&
+                   v->payload_len >= AVDTP_LHDC_CAP_LEN) {
+            avdtp_lhdc_caps_t *l = &cap->v.media_codec.lhdc;
+
+            l->sampling_freq = (uint8_t)(v->payload[0] & AVDTP_LHDC_SF_MASK);
+            l->bitrate_and_depth = v->payload[1];
+            l->frame_len_and_version = v->payload[2];
+            l->features = v->payload[3];
+            l->reserved = v->payload[4];
         }
     }
 }
@@ -395,6 +405,76 @@ int avdtp_build_set_configuration_ldac(uint8_t *out, size_t len,
 }
 
 /*-----------------------------------------------------------------------------
+ * SET_CONFIGURATION for the vendor-specific LHDC V5 codec
+ *
+ * Media Codec element:
+ *   category 0x07, LOSC = 2 + 6 + 5 = 13
+ *   [Media Type|RFA = 0x00] [Codec Type = 0xFF]
+ *   [Vendor ID = 3A 05 00 00] [Codec ID = 35 4C]
+ *   [sampling_freq] [bitrate_and_depth] [frame_len_and_version]
+ *   [features] [reserved]
+ *---------------------------------------------------------------------------*/
+
+#define SETCFG_LHDC_MC_ELEM_LEN     (1u + CAP_LOSC_LEN + AVDTP_MC_HDR_LEN + AVDTP_VENDOR_HDR_LEN + AVDTP_LHDC_CAP_LEN)
+
+int avdtp_build_set_configuration_lhdc(uint8_t *out, size_t len,
+                                       uint8_t acp_seid, uint8_t int_seid,
+                                       const avdtp_lhdc_caps_t *lhdc)
+{
+    size_t need;
+    size_t off = 0;
+    uint8_t depth;
+
+    if (out == NULL || lhdc == NULL) {
+        return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+    }
+    if (lhdc->sampling_freq == 0 ||
+        (lhdc->frame_len_and_version & AVDTP_LHDC_FRAME_CONFIG) !=
+            AVDTP_LHDC_FRAME_CONFIG) {
+        return -AVDTP_ERR_INVALID_CAPABILITIES;
+    }
+    depth = (uint8_t)(lhdc->bitrate_and_depth & AVDTP_LHDC_DEPTH_MASK);
+    if (depth != AVDTP_LHDC_DEPTH_16 && depth != AVDTP_LHDC_DEPTH_24) {
+        return -AVDTP_ERR_INVALID_CAPABILITIES;
+    }
+
+    need = 2u + SETCFG_MT_ELEM_LEN + SETCFG_LHDC_MC_ELEM_LEN;   /* 19 octets */
+    if (len < need) {
+        return -AVDTP_ERR_BAD_LENGTH;
+    }
+
+    out[off++] = (uint8_t)((acp_seid & 0x3Fu) << SEID_SHIFT);
+    out[off++] = (uint8_t)((int_seid & 0x3Fu) << SEID_SHIFT);
+
+    /* Media Transport, no capability data. */
+    out[off++] = (uint8_t)AVDTP_CAT_MEDIA_TRANSPORT;
+    out[off++] = 0u;
+
+    out[off++] = (uint8_t)AVDTP_CAT_MEDIA_CODEC;
+    out[off++] = (uint8_t)(AVDTP_MC_HDR_LEN + AVDTP_VENDOR_HDR_LEN +
+                           AVDTP_LHDC_CAP_LEN);
+    out[off++] = (uint8_t)(AVDTP_MEDIA_TYPE_AUDIO << 4);
+    out[off++] = AVDTP_CODEC_VENDOR;
+
+    /* A2DP 1.4 §4.7.2.1: both fields little-endian. */
+    out[off++] = (uint8_t)(AVDTP_LHDC_VENDOR_ID & 0xFFu);
+    out[off++] = (uint8_t)((AVDTP_LHDC_VENDOR_ID >> 8) & 0xFFu);
+    out[off++] = (uint8_t)((AVDTP_LHDC_VENDOR_ID >> 16) & 0xFFu);
+    out[off++] = (uint8_t)((AVDTP_LHDC_VENDOR_ID >> 24) & 0xFFu);
+    out[off++] = (uint8_t)(AVDTP_LHDC_CODEC_ID & 0xFFu);
+    out[off++] = (uint8_t)((AVDTP_LHDC_CODEC_ID >> 8) & 0xFFu);
+
+    out[off++] = (uint8_t)(lhdc->sampling_freq & AVDTP_LHDC_SF_MASK);
+    out[off++] = (uint8_t)((lhdc->bitrate_and_depth & ~AVDTP_LHDC_DEPTH_MASK) |
+                           depth);
+    out[off++] = AVDTP_LHDC_FRAME_CONFIG;
+    out[off++] = (uint8_t)(lhdc->features & AVDTP_LHDC_FEATURE_LL);
+    out[off++] = 0u;
+
+    return (int)off;
+}
+
+/*-----------------------------------------------------------------------------
  * Single-SEID command body
  *
  * GET_CAPABILITIES, OPEN, START, CLOSE, SUSPEND and ABORT all carry exactly
@@ -489,6 +569,29 @@ const avdtp_ldac_caps_t *avdtp_find_ldac(const avdtp_capabilities_t *caps)
     return NULL;
 }
 
+const avdtp_lhdc_caps_t *avdtp_find_lhdc(const avdtp_capabilities_t *caps)
+{
+    uint8_t i;
+
+    if (caps == NULL) {
+        return NULL;
+    }
+
+    for (i = 0; i < caps->count; i++) {
+        const avdtp_capability_t *cap = &caps->caps[i];
+
+        if (cap->category == AVDTP_CAT_MEDIA_CODEC &&
+            cap->v.media_codec.codec_type == AVDTP_CODEC_VENDOR &&
+            cap->v.media_codec.u.vendor.company_id == AVDTP_LHDC_COMPANY_ID &&
+            cap->v.media_codec.u.vendor.codec_id == AVDTP_LHDC_CODEC_ID &&
+            cap->v.media_codec.u.vendor.payload_len >= AVDTP_LHDC_CAP_LEN) {
+            return &cap->v.media_codec.lhdc;
+        }
+    }
+
+    return NULL;
+}
+
 uint32_t avdtp_sbc_sf_hz(uint8_t sf_mask)
 {
     switch (sf_mask) {
@@ -531,5 +634,16 @@ uint8_t avdtp_ldac_channels(uint8_t cm_mask)
     case AVDTP_LDAC_CM_DUAL_CHANNEL:
     case AVDTP_LDAC_CM_STEREO:        return 2u;
     default:                          return 0u;
+    }
+}
+
+uint32_t avdtp_lhdc_sf_hz(uint8_t sf_mask)
+{
+    switch (sf_mask) {
+    case AVDTP_LHDC_SF_44100:  return 44100u;
+    case AVDTP_LHDC_SF_48000:  return 48000u;
+    case AVDTP_LHDC_SF_96000:  return 96000u;
+    case AVDTP_LHDC_SF_192000: return 192000u;
+    default:                   return 0u;
     }
 }

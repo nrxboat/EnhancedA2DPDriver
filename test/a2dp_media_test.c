@@ -281,6 +281,58 @@ static void test_ldac_packet(void)
            " per-frame timestamp\n");
 }
 
+static void test_lhdc_packet(void)
+{
+    a2dp_media_t m;
+    uint8_t lhdc[500];
+    uint8_t out[700];
+    size_t len = 0;
+
+    a2dp_media_init(&m, 672, 0x60, 0x12345678u, 240);
+    fill_pattern(lhdc, sizeof(lhdc));
+
+    CHECK(a2dp_media_pack_lhdc(&m, lhdc, sizeof(lhdc), 2,
+                               out, sizeof(out), &len) == 0,
+          "LHDC packet did not pack");
+    CHECK(len == 12 + 2 + 500, "LHDC packet length %u, expected 514",
+          (unsigned)len);
+    verify_rtp_header(out, 0x60, 0, 0, 0x12345678u);
+    CHECK(out[12] == 0x08u, "LHDC payload byte0 0x%02X, expected 0x08",
+          out[12]);
+    CHECK(out[13] == 0x00u, "LHDC payload byte1 0x%02X, expected 0x00",
+          out[13]);
+    CHECK(memcmp(out + 14, lhdc, sizeof(lhdc)) == 0,
+          "LHDC frame bytes differ from the encoder output");
+    CHECK(m.seq == 1, "LHDC RTP seq = %u, expected 1", m.seq);
+    CHECK(m.timestamp == 480, "LHDC timestamp = %u, expected 480", m.timestamp);
+
+    CHECK(a2dp_media_pack_lhdc(&m, lhdc, sizeof(lhdc), 1,
+                               out, sizeof(out), &len) == 0,
+          "second LHDC packet did not pack");
+    verify_rtp_header(out, 0x60, 1, 480, 0x12345678u);
+    CHECK(out[12] == 0x04u, "LHDC frame_count 1 -> byte0 0x04, got 0x%02X",
+          out[12]);
+    CHECK(out[13] == 0x01u, "LHDC media seq = 1, got %u", out[13]);
+    CHECK(m.timestamp == 720, "LHDC timestamp after two packets = %u",
+          m.timestamp);
+
+    a2dp_media_init(&m, 672, 0x60, 1, 240);
+    CHECK(a2dp_media_pack_lhdc(&m, lhdc, sizeof(lhdc), 0,
+                               out, sizeof(out), &len) != 0,
+          "zero LHDC frame count was accepted");
+    CHECK(a2dp_media_pack_lhdc(&m, lhdc, sizeof(lhdc), 64,
+                               out, sizeof(out), &len) != 0,
+          "64-frame LHDC packet was accepted");
+    CHECK(a2dp_media_pack_lhdc(&m, lhdc, sizeof(lhdc), 2,
+                               out, 513, &len) != 0,
+          "LHDC packet exceeding the output buffer was accepted");
+    CHECK(m.seq == 0 && m.timestamp == 0 && m.media_seq == 0,
+          "rejected LHDC packets advanced stream state");
+
+    printf("[ok]   LHDC V5 packet: RTP + 2-byte payload header + frames,"
+           " media sequence number\n");
+}
+
 int main(void)
 {
     printf("A2DP media packet formation test (A2DP 1.3.2 Figures 4.2/4.3)\n");
@@ -292,6 +344,7 @@ int main(void)
     test_stream_continuity();
     test_sbc_multi_frame();
     test_ldac_packet();
+    test_lhdc_packet();
 
     printf("-----------------------------------------------------------\n");
     if (failures != 0) {

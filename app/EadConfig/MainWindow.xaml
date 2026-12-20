@@ -112,7 +112,7 @@
                                            TextWrapping="Wrap" />
                             </StackPanel>
                             <StackPanel Grid.Row="0" Grid.Column="1" Spacing="2">
-                                <TextBlock Text="LDAC 质量（使用中）"
+                                <TextBlock Text="编码质量（使用中）"
                                            Style="{ThemeResource CaptionTextBlockStyle}"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock x:Name="LdacQualityValue" Text="—"
@@ -155,7 +155,7 @@
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="首选编码器" Style="{ThemeResource BodyTextBlockStyle}" />
-                                    <TextBlock Text="自动模式优先 LDAC，耳机不支持时回退 SBC。更改在下次建立流时生效。"
+                                    <TextBlock Text="自动模式依次尝试 LDAC、LHDC V5，耳机都不支持时回退 SBC。更改在下次建立流时生效。"
                                                Style="{ThemeResource CaptionTextBlockStyle}"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />
@@ -164,9 +164,10 @@
                                           VerticalAlignment="Center"
                                           AutomationProperties.Name="首选编码器"
                                           SelectionChanged="Settings_SelectionChanged">
-                                    <ComboBoxItem Content="自动（优先 LDAC）" />
+                                    <ComboBoxItem Content="自动（LDAC → LHDC → SBC）" />
                                     <ComboBoxItem Content="仅 SBC" />
                                     <ComboBoxItem Content="仅 LDAC" />
+                                    <ComboBoxItem Content="仅 LHDC V5" />
                                 </ComboBox>
                             </Grid>
                         </Border>
@@ -192,6 +193,32 @@
                                     <ComboBoxItem Content="SQ — 标准音质" />
                                     <ComboBoxItem Content="MQ — 连接优先" />
                                     <ComboBoxItem Content="ABR — 自动调整" />
+                                </ComboBox>
+                            </Grid>
+                        </Border>
+
+                        <Border Style="{StaticResource SettingCardBorderStyle}">
+                            <Grid ColumnSpacing="20">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="LHDC V5 质量" Style="{ThemeResource BodyTextBlockStyle}" />
+                                    <TextBlock Text="400 / 500 / 900 / 1000 kbps（受耳机协商范围限制）；自动模式由编码器在协商范围内调整。实时生效。"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+                                <ComboBox Grid.Column="1" x:Name="LhdcQualityCombo" Width="280"
+                                          VerticalAlignment="Center"
+                                          AutomationProperties.Name="LHDC V5 质量"
+                                          SelectionChanged="Settings_SelectionChanged">
+                                    <ComboBoxItem Content="自动（AUTO）" />
+                                    <ComboBoxItem Content="400 kbps" />
+                                    <ComboBoxItem Content="500 kbps" />
+                                    <ComboBoxItem Content="900 kbps" />
+                                    <ComboBoxItem Content="1000 kbps" />
                                 </ComboBox>
                             </Grid>
                         </Border>

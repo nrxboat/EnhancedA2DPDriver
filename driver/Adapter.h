@@ -85,9 +85,10 @@ public:
      * dispatch); each field is a 32-bit interlocked slot. */
     ULONG GetPreferredCodec() const { return (ULONG)m_PreferredCodec; }
     ULONG GetLdacEqmid() const { return (ULONG)m_LdacEqmid; }
+    ULONG GetLhdcQuality() const { return (ULONG)m_LhdcQuality; }
     ULONG GetTestTone() const { return (ULONG)m_TestTone; }
     void  SetConfiguration(_In_ ULONG PreferredCodec, _In_ ULONG LdacEqmid,
-                           _In_ ULONG TestTone);
+                           _In_ ULONG LhdcQuality, _In_ ULONG TestTone);
     void  GetConfiguration(_Out_ EAD_CONFIG *Config) const;
 
     /* Latest pump figures, published by the audio pump under a spin lock so
@@ -116,6 +117,7 @@ private:
 
     volatile LONG       m_PreferredCodec;
     volatile LONG       m_LdacEqmid;
+    volatile LONG       m_LhdcQuality;
     volatile LONG       m_TestTone;
     KSPIN_LOCK          m_PumpLock;
     EAD_PUMP_SNAPSHOT m_PumpSnapshot;

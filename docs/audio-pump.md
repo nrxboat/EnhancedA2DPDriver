@@ -718,3 +718,41 @@ streaming.  User verdict: **sound is normal.**  Windows' "16-bit, 44100 Hz"
 in Settings is the endpoint PCM/shared-mode format (`driver/Tables.h`), not
 the Bluetooth codec: the driver encodes that PCM into LDAC at 909 kbps.
 
+### LHDC V5 (2026-12-21, 0.1.0.31): vendor codec, 5 ms frames, 2-byte payload header
+
+- **Encoder**: `third_party/lhdcv5` (`WillyBilly06/LHDC-V5-Encoder` @ `3f9d198`,
+  Apache-2.0, KISS FFT BSD-3 in `lhdcv5_fft.c`), compiled unmodified into the
+  kernel with `LHDCV5_NO_MALLOC=1` and `LHDCV5_MAX_SAMPLE_RATE=96000`.  The
+  context (~74 KB at the 96 kHz cap) is allocated from non-paged pool per pump
+  configuration (8-byte aligned) and freed on reconfiguration/stop/destructor.
+  `KeSaveFloatingPointState` wraps context setup/init, encode, bitrate changes
+  and the last-bitrate query.
+- **AVDTP**: vendor ID `0x0000053A` (`3A 05 00 00`), codec ID `0x4C35`
+  (`35 4C`), five value octets: sampling mask (`0x20/0x10/0x04/0x01`),
+  bitrate/depth (`bits7:6` min 64/160/256/400k, `bits5:4` max
+  1000/400/500/900k, `bits2:0` depth 0x02=24-bit / 0x04=16-bit),
+  frame/version `0x11` (5 ms + version 1), features `0x40` (LL 10 ms
+  interval), reserved 0.  LOSC = 13; SET_CONFIGURATION body is 19 octets.
+  Automatic order is LDAC → LHDC V5 → SBC; the negotiated bit depth picks
+  24-bit when the sink offers it and the stream is 24/32-bit, otherwise
+  16-bit (conversion happens in the pump).  LL selects a 10 ms encoder
+  interval, otherwise 20 ms.
+- **Media**: RTP header (12) + 2-byte LHDC payload header (`byte0`:
+  latency bits 1:0 = 0 | frame_count bits 7:2; `byte1`: per-packet media
+  sequence number) + complete encoder frame sequence.  Encoder MTU is
+  `L2CAP MTU 672 - 14 = 658`; RTP timestamp advances
+  `frame_count × samples_per_frame` (240 at 44.1/48 kHz, 480 at 96 kHz).
+- **Pump**: one 5 ms PCM frame per `EncodeOne` call (S16/S24 packed
+  conversion from the stream's 16/24/32-bit PCM); `EncodeLhdc` batches
+  frames in the encoder and sends one media packet when `written > 0`.
+  Fixed quality modes 400/500/900/1000 kbps (clamped to the negotiated
+  min/max bitrate range) or AUTO; `RefreshLhdcQuality` applies live changes
+  once per second via `lhdcv5_enc_set_bitrate_index`.  Status reports
+  `EncoderCodec = 3` (`EAD_CODEC_ID_LHDC`), `LhdcQualityInUse`, and the
+  current target bitrate in `BitrateKbps`.
+- **Verification**: kernel release/-diag build and `/analyze` clean; user-mode
+  `test/lhdc_test.c` (static context, 48k/16 400k, 96k/24 1000k, mid-stream
+  bitrate switch, 96 kHz cap), AVDTP LHDC capability/SET_CONFIGURATION byte
+  literals (`test/avdtp_ldac_test.c`), and LHDC media packet byte literals
+  (`test/a2dp_media_test.c`) pass.  **Hardware validation needs an LHDC V5
+  headset** (the W820NB does not support LHDC).

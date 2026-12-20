@@ -543,6 +543,7 @@ static NTSTATUS EadHandleControlIoctl(_In_ CAdapterCommon *Adapter,
             Adapter->GetConfiguration(&cfg);
             st.PreferredCodec = cfg.PreferredCodec;
             st.LdacEqmidConfig = cfg.LdacEqmid;
+            st.LhdcQualityConfig = cfg.LhdcQuality;
             st.TestTone = cfg.TestTone;
 
             session = Adapter->GetBluetoothSession();
@@ -568,6 +569,11 @@ static NTSTATUS EadHandleControlIoctl(_In_ CAdapterCommon *Adapter,
                     st.SampleRate = avdtp_ldac_sf_hz(state.LdacConfig.sampling_freq);
                     st.Channels = avdtp_ldac_channels(state.LdacConfig.channel_mode);
                 }
+                else if (state.Codec == EAD_CODEC_LHDC)
+                {
+                    st.SampleRate = avdtp_lhdc_sf_hz(state.LhdcConfig.sampling_freq);
+                    st.Channels = 2;
+                }
             }
 
             Adapter->GetPumpSnapshot(&pump);
@@ -576,6 +582,7 @@ static NTSTATUS EadHandleControlIoctl(_In_ CAdapterCommon *Adapter,
             st.BitrateKbps = pump.BitrateKbps;
             st.BitsPerSample = pump.BitsPerSample;
             st.LdacEqmidInUse = pump.LdacEqmid;
+            st.LhdcQualityInUse = pump.LhdcQuality;
             st.Frames = pump.Frames;
             st.PacketsSent = pump.PacketsSent;
             st.PacketsFailed = pump.PacketsFailed;
@@ -622,15 +629,16 @@ static NTSTATUS EadHandleControlIoctl(_In_ CAdapterCommon *Adapter,
             {
                 return STATUS_REVISION_MISMATCH;
             }
-            if (cfg.PreferredCodec > EAD_CODEC_PREF_LDAC ||
+            if (cfg.PreferredCodec > EAD_CODEC_PREF_LHDC ||
                 cfg.LdacEqmid > EAD_LDAC_EQ_ABR ||
+                cfg.LhdcQuality > EAD_LHDC_QUALITY_1000 ||
                 cfg.TestTone > 1u)
             {
                 return STATUS_INVALID_PARAMETER;
             }
 
             Adapter->SetConfiguration(cfg.PreferredCodec, cfg.LdacEqmid,
-                                      cfg.TestTone);
+                                      cfg.LhdcQuality, cfg.TestTone);
             Adapter->GetConfiguration(&now);
             if (OutputLength >= sizeof(EAD_CONFIG) && Buffer != NULL)
             {
@@ -927,11 +935,12 @@ NTSTATUS CAdapterCommon::Init(_In_ PDEVICE_OBJECT DeviceObject)
     RtlInitUnicodeString(&m_ControlLinkName, NULL);
     m_ControlIsFixed = FALSE;
 
-    /* Defaults: automatic codec choice (LDAC preferred, SBC fallback), LDAC
-     * HQ (909 kbps), test tone off.  The app persists and pushes its config;
-     * the driver only holds it in memory per PnP start. */
+    /* Defaults: automatic codec choice (LDAC -> LHDC -> SBC), LDAC HQ
+     * (909 kbps), LHDC quality AUTO, test tone off.  The app persists and
+     * pushes its config; the driver only holds it in memory per PnP start. */
     m_PreferredCodec = EAD_CODEC_PREF_AUTO;
     m_LdacEqmid = EAD_LDAC_EQ_HQ;
+    m_LhdcQuality = EAD_LHDC_QUALITY_AUTO;
     m_TestTone = 0;
 
     KeInitializeSpinLock(&m_PumpLock);
@@ -1061,10 +1070,12 @@ void CAdapterCommon::SetControlDevice(_In_opt_ PDEVICE_OBJECT Device,
 
 void CAdapterCommon::SetConfiguration(_In_ ULONG PreferredCodec,
                                       _In_ ULONG LdacEqmid,
+                                      _In_ ULONG LhdcQuality,
                                       _In_ ULONG TestTone)
 {
     InterlockedExchange(&m_PreferredCodec, (LONG)PreferredCodec);
     InterlockedExchange(&m_LdacEqmid, (LONG)LdacEqmid);
+    InterlockedExchange(&m_LhdcQuality, (LONG)LhdcQuality);
     InterlockedExchange(&m_TestTone, (LONG)TestTone);
 }
 
@@ -1075,6 +1086,7 @@ void CAdapterCommon::GetConfiguration(_Out_ EAD_CONFIG *Config) const
     Config->Version = EAD_IOCTL_VERSION;
     Config->PreferredCodec = (ULONG)m_PreferredCodec;
     Config->LdacEqmid = (ULONG)m_LdacEqmid;
+    Config->LhdcQuality = (ULONG)m_LhdcQuality;
     Config->TestTone = (ULONG)m_TestTone;
 }
 

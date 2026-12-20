@@ -163,7 +163,7 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 
 ### 4.1 编解码器与扩展性
 
-- 仅 SBC + LDAC；无 AAC-LC、aptX / aptX HD / aptX LL、LHDC、LC3。
+- 仅 SBC + LDAC + LHDC V5（LHDC 硬件验证待 LHDC V5 耳机）；无 AAC-LC、aptX / aptX HD / aptX LL、LC3。
 - 编解码器未抽象：`m_Codec` 仅 0/1，`m_Encoder` 与 `m_Ldac` 并存于 `CAudioPump`，
   `A2dpSession::Negotiate()`、`AudioPump::TryConfigure()/EncodeOne()`、状态结构与
   应用 UI 均为 SBC/LDAC 硬编码分支；新增一个编解码器要同时改多处并扩展 IOCTL。
@@ -207,8 +207,8 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 - 驱动每次 PnP 启动重置为默认（自动 / HQ / 测试音关，`driver/Adapter.cpp:847-852`）；
   配置仅存于 `%LOCALAPPDATA%\Enhanced A2DP Driver (EAD)\config.json`，由应用启动并连接驱动后推送。
 - 应用无自启动 / 托盘 / 单实例保护；不打开应用时保存的设置不会生效。
-- 应用仅暴露首选编码器、LDAC 质量、测试音；无每编解码器参数、格式选择器、
-  设备选择、日志导出、驱动/服务管理；仅中文硬编码，无本地化。
+- 应用暴露首选编码器、LDAC 质量、LHDC V5 质量、测试音；无每编解码器其它参数、
+  格式选择器、设备选择、日志导出、驱动/服务管理；仅中文硬编码，无本地化。
 
 ---
 
@@ -244,9 +244,16 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 
 ---
 
-## 4.8 LHDC V5 接入计划（已评估，排在剩余 P1 之后）
+## 4.8 LHDC V5 接入（已实现，硬件验证待 LHDC V5 耳机）
 
-评估日期 2026-12-20；本轮只记录计划，未改驱动。
+评估日期 2026-12-20；2026-12-21 已按下列阶段接入驱动、配置应用与用户态测试。
+实现状态：`third_party/lhdcv5` 子模块（固定 commit `3f9d198`）；`LHDCV5_NO_MALLOC=1`、
+`LHDCV5_MAX_SAMPLE_RATE=96000` 内核编译；`avdtp` 能力解析/构造/查找；`A2dpSession`
+协商（自动顺序 **LDAC → LHDC → SBC**）；`AudioPump` 5 ms 帧、S16/S24 packed 输入转换、
+2 字节载荷头 + RTP 打包、码率实时切换；`EAD_CONFIG.LhdcQuality` 与
+`EAD_STATUS.LhdcQualityInUse`（使用保留槽位，结构大小不变）；应用支持“仅 LHDC V5”
+与质量档 AUTO/400/500/900/1000；用户态测试覆盖能力字节、SET_CONFIGURATION、媒体包与
+编码器编码/码率切换。硬件验证需要 LHDC V5 耳机（当前 EDIFIER W820NB 双金标版不支持 LHDC）。
 
 **可行性**：编码器已有可移植 C99 实现 `WillyBilly06/LHDC-V5-Encoder`（commit
 `3f9d198`，Apache-2.0；`lhdcv5_fft.c` 另含 KISS FFT BSD-3-Clause），为 AOSP Rust
@@ -269,10 +276,9 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 - A2DP 媒体载荷头 2 字节：byte0 低 2 位 latency、高 6 位 frame_count；
   byte1 media seq_number；编码器 MTU = L2CAP MTU - 14；RTP timestamp 按
   `frame_count × samples_per_frame` 前进
-- 质量档建议：400 / 500 / 900 / 1000 kbps + AUTO；自动优先级暂定
-  **LDAC → LHDC → SBC**（待用户确认）
+- 质量档：400 / 500 / 900 / 1000 kbps + AUTO；自动优先级 **LDAC → LHDC → SBC**（已实现）
 
-**分阶段实施**（在剩余 P1 3.1/3.5/3.6/3.8 修完后开始）：
+**分阶段实施**（以下阶段均已完成；保留作为实现记录）：
 1. `third_party/lhdcv5` 子模块 + 内核编译 shim/`LhdcSupport` + 用户态编码/封包测试；
    默认 `LHDCV5_MAX_SAMPLE_RATE=96000`（约 73 KB 非分页池/流）。
 2. `avdtp.h/.c` 增加 LHDC 能力解析/构造/查找；`A2dpSession` 增加
@@ -289,10 +295,10 @@ PipeWire 仅作协议参考，不复制其实现。
 
 ## 6. 建议改进顺序
 
-1. **先修正确性/可靠性（P1）**：剩余 3.1 蓝牙启动重试/PnP 通知、3.5 BRB 超时策略、
-   3.6 控制设备按 FDO 实例化、3.8 协商期间对端命令；3.2/3.3/3.4/3.7/3.9 已完成（`d7c4113`）。
-2. **然后做 LHDC V5（4.8）**：编码器子模块 + AVDTP 能力/协商 + 5 ms Pump 路径 +
-   载荷头/IOCTL/应用；硬件验证需 LHDC V5 耳机。
+1. **先修正确性/可靠性（P1）已完成**：3.2/3.3/3.4/3.7/3.9（`d7c4113`）与 3.1/3.5/3.6/3.8
+   （`4de0b5a`）均已实现并完成构建/测试与硬件验证。
+2. **LHDC V5（4.8）已完成实现**：编码器子模块 + AVDTP 能力/协商 + 5 ms Pump 路径 +
+   载荷头/IOCTL/应用 + 用户态测试；硬件验证需 LHDC V5 耳机。
 3. **再补日常可用性**：驱动侧配置持久化（或服务/自启动）与多设备控制面（4.7 / 3.6）；
    重采样/格式灵活性（4.3）；SBC bitpool 用满对端能力（4.4）；AVRCP 绝对音量（4.2）。
 4. **最后产品化与能力扩展**：编解码器抽象层与 AAC/aptX（4.1）、AVDTP Reconfigure /
@@ -301,4 +307,4 @@ PipeWire 仅作协议参考，不复制其实现。
 
 ---
 
-*方法：逐文件复核当前源码与构建产物，对照完整 A2DP Source 能力面与公开规范；仅记录问题，未改动驱动代码。*
+*方法：逐文件复核当前源码与构建产物，对照完整 A2DP Source 能力面与公开规范；状态标注随 P1 与 LHDC V5 的实现更新。*

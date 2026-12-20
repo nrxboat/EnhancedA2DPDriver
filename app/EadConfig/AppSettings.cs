@@ -9,8 +9,9 @@ namespace EadConfig;
 /// </summary>
 internal sealed class AppSettings
 {
-    public string PreferredCodec { get; set; } = "auto";  // auto | sbc | ldac
+    public string PreferredCodec { get; set; } = "auto";  // auto | sbc | ldac | lhdc
     public string LdacQuality { get; set; } = "hq";       // hq | sq | mq | abr
+    public string LhdcQuality { get; set; } = "auto";     // auto | 400 | 500 | 900 | 1000
     public bool TestTone { get; set; }
 
     [JsonIgnore]
@@ -18,6 +19,17 @@ internal sealed class AppSettings
     {
         "sbc" => 1u,
         "ldac" => 2u,
+        "lhdc" => 3u,
+        _ => 0u,
+    };
+
+    [JsonIgnore]
+    public uint LhdcQualityValue => LhdcQuality switch
+    {
+        "400" => 1u,
+        "500" => 2u,
+        "900" => 3u,
+        "1000" => 4u,
         _ => 0u,
     };
 
@@ -63,6 +75,7 @@ internal sealed class AppSettings
         {
             "sbc" => "sbc",
             "ldac" => "ldac",
+            "lhdc" => "lhdc",
             _ => "auto",
         };
         LdacQuality = LdacQuality?.ToLowerInvariant() switch
@@ -71,6 +84,14 @@ internal sealed class AppSettings
             "mq" => "mq",
             "abr" => "abr",
             _ => "hq",
+        };
+        LhdcQuality = LhdcQuality?.ToLowerInvariant() switch
+        {
+            "400" => "400",
+            "500" => "500",
+            "900" => "900",
+            "1000" => "1000",
+            _ => "auto",
         };
     }
 

@@ -5,9 +5,10 @@
 
 **本项目是面向互操作性的独立实现，不是对任何商业产品的破解或再分发。** 协议常量与结构来自
 Bluetooth SIG 公开规范（A2DP 1.3.2/1.4、AVDTP 1.3、SBC 附录 B 等）、Microsoft 公开文档与
-WDK 头文件；LDAC 编码器使用 Apache-2.0 的 `libldac`；PortCls/WaveRT 端点骨架参考 Microsoft
-`Windows-driver-samples` 的 `sysvad` 示例（MIT）。代码中不含从第三方实现复制或提取的代码、
-数据表或常量。
+WDK 头文件；LDAC 编码器使用 Apache-2.0 的 `libldac`；LHDC V5 编码器使用 Apache-2.0 的
+`WillyBilly06/LHDC-V5-Encoder`（AOSP Rust 实现的 C99 移植，`lhdcv5_fft.c` 另含 KISS FFT
+BSD-3-Clause）；PortCls/WaveRT 端点骨架参考 Microsoft `Windows-driver-samples` 的 `sysvad`
+示例（MIT）。代码中不含从第三方实现复制或提取的代码、数据表或常量。
 
 ---
 
@@ -23,11 +24,11 @@ WDK 头文件；LDAC 编码器使用 Apache-2.0 的 `libldac`；PortCls/WaveRT �
 | **aptX / aptX HD** | `libfreeaptx`（源自 FFmpeg） | LGPL-2.1+ | 可链接，但注意 LGPL 与静态链接内核驱动的问题 ⚠️ |
 | **AAC-LC** | FFmpeg / fdk-aac | LGPL-2.1+ / 非自由 | ⚠️ |
 | **aptX LL（低延迟）** | 无 | — | ❌ 无公开实现 |
-| **LHDC / HWA** | 仅包装层开源，编码核心是闭源二进制 | 包装层 Apache-2.0 | ❌ 核心须向 Savitech 索取 |
+| **LHDC V5** | `WillyBilly06/LHDC-V5-Encoder`（AOSP Rust 实现的 C99 移植） | Apache-2.0 + KISS FFT BSD-3 | **已编译进驱动** ✅（需 LHDC V5 耳机验证；商业分发需评估 Savitech/HWA 授权/认证）⚠️ |
 
-**关键点：真正拿不到的只有 aptX LL 和 LHDC 两个。** LDAC、LC3、aptX、aptX HD 都有可用的
-开源实现，而且 LDAC 和 LC3 是 Apache-2.0——**可以静态链接进任何许可形态的驱动（包括专有），
-只需保留版权声明**。本项目的许可尚未决定；使用 Apache-2.0 库不限制以后的选择，这也正是
+**关键点：真正没有公开实现的只有 aptX LL。** LDAC、LC3、aptX、aptX HD 都有可用的开源实现；
+LDAC、LC3 和 LHDC V5 的编码器是 Apache-2.0——**可以静态链接进任何许可形态的驱动（包括专有），
+只需保留版权声明**；LHDC 还涉及 Savitech/HWA 的编解码器授权/认证，商业分发前需要单独评估。本项目的许可尚未决定；使用 Apache-2.0 库不限制以后的选择，这也正是
 "编解码器表只从规范取、不从别的实现抄"的原因之一：来源干净，许可条款才留得下来。
 这比"自己从规范写"轻松得多，也完全合法：使用开源库是正常依赖，和复制/逆向别人的编码器实现是两回事。
 
@@ -35,7 +36,7 @@ WDK 头文件；LDAC 编码器使用 Apache-2.0 的 `libldac`；PortCls/WaveRT �
 FFmpeg 在静态链接场景下要求使用者能替换库，对内核驱动是个需要单独处理的合规问题。个人自用
 无碍，要分发就得认真设计。）
 
-如果你的耳机只支持 LHDC 而不支持其他任何东西，那它在 Windows 上确实无法改善——这一点不变。
+如果你的耳机只支持 aptX LL 或 AAC-LC 而不支持其他任何东西，目前仍没有现成可用的改善路径。
 
 ---
 
@@ -187,7 +188,7 @@ pnputil /add-driver EadA2dp.inf /install
 | **M1** | 驱动能在 BTHENUM 上赢得设备节点，注册出 Wave + Topology 端点 | ✅ 2026-10-23 硬件通过 |
 | **M2a** | AVDTP 会话：发现 → 能力 → 配置 → OPEN → 传输通道 → START | ✅ 2026-10-24 硬件通过 |
 | **M2c** | 音频泵：WaveRT 缓冲 → SBC 编码 → RTP 打包 → L2CAP 发送 | ✅ 2026-12-20 硬件出声（0.1.0.19，无破音）；0.1.0.20 补 R5 流生命周期 + 默认 JOINT_STEREO；0.1.0.22 修首次启动对齐 |
-| **M3** | LDAC / LHDC V5 / AAC 等扩展编解码器 | ✅ LDAC 2026-12-20 硬件验证通过（0.1.0.23：44.1 kHz/909 kbps HQ，673 字节封包，声音正常）；🟡 LHDC V5 已评估并列入计划（排在剩余 P1 之后，见 `docs/limitations-2026-12-20.md` 4.8）；AAC 等待做 |
+| **M3** | LDAC / LHDC V5 / AAC 等扩展编解码器 | ✅ LDAC 2026-12-20 硬件验证通过（0.1.0.23：44.1 kHz/909 kbps HQ，673 字节封包，声音正常）；✅ LHDC V5 已实现（0.1.0.31：子模块 + AVDTP 能力/协商 + 5 ms Pump 路径 + 2 字节载荷头 + IOCTL/应用，自动优先级 LDAC → LHDC → SBC），硬件验证待 LHDC V5 耳机；AAC 等待做 |
 | **M3b** | 配置应用与控制接口（0.1.0.24）：控制设备 + IOCTL（GET_STATUS/GET_CONFIG/SET_CONFIG）、编码器偏好/LDAC 质量/测试音、每秒状态轮询 | ✅ 2026-12-20 硬件验证通过：免管理员打开控制设备、SQ 实时切换、测试音、SBC↔自动切换、配置持久化；`docs/config-app.md` |
 | **M3c** | 高规格端点（0.1.0.25/0.1.0.26/0.1.0.29）：16/24-bit × 44.1/48/96 kHz，流格式驱动 LDAC/SBC 协商（96k LDAC 990 kbps） | ✅ 2026-12-20 硬件验证通过：16-bit 96 kHz、24-bit 96 kHz / 48 kHz LDAC 990 kbps 声音正常；0.1.0.26 补齐 `DataRangeIntersection` 使 24-bit 格式可选；0.1.0.29 去掉耳机不支持的 88.2 kHz、空闲状态流格式上报和脚本健壮性修复（`docs/audio-pump.md`） |
 | **M4** | 低延迟调优、自适应码率、多设备并发 | 🟡 LDAC ABR 自动升降档已验证（0.1.0.27）；0.1.0.30 SBC 每包 2 帧已验证（247 字节包，SendMax 8704→217 µs，48 kHz 爆音消失）；多设备并发待做 |
@@ -267,6 +268,9 @@ completedMinusPlayedOutInUs   已确认、耳机尚未播
 - 协议常量、消息布局和编解码参数来自公开规范：Bluetooth A2DP 1.3.2/1.4（含 SBC 附录 B）、
   AVDTP 1.3、Bluetooth Core（L2CAP/BR/EDR），以及 Microsoft 公开的 WDK 头文件与文档。
 - LDAC 编码器使用 AOSP 的 `libldac`（Sony，Apache-2.0，子模块固定版本，未修改库源码）。
+- LHDC V5 编码器使用 `WillyBilly06/LHDC-V5-Encoder`（Apache-2.0；`lhdcv5_fft.c` 含 KISS FFT
+  BSD-3-Clause，子模块固定版本，未修改库源码）；LHDC 能力字段参考 PipeWire 的公开
+  `a2dp-codec-caps.h` / `a2dp-codec-lhdc.c`（MIT，仅作协议事实参考，不复制实现）。
 - PortCls/WaveRT 音频端点与驱动骨架参考 Microsoft `Windows-driver-samples` 的 `sysvad`
   示例（MIT）及 Microsoft 公开的 Bluetooth/Audio 驱动文档。
 - Windows 收件箱 `BthA2dp.sys` 的公开行为与架构信息用于确认设备节点绑定和音频流模型；

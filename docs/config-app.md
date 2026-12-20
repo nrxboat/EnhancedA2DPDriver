@@ -1,7 +1,7 @@
 # 配置应用与控制接口（0.1.0.24）
 
 目标：不看注册表诊断值，也能在普通用户权限下查看当前码流状态并切换编码器偏好、
-LDAC 质量档和测试音。
+LDAC/LHDC 质量档和测试音。
 
 ## 驱动控制接口
 
@@ -23,8 +23,10 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
 - 接口契约在 `include/ead_ioctl.h`（驱动与 C 测试共用；C# 应用在
   `app/EadConfig/EadNative.cs` 中镜像同样的布局和常量）。
   `test/ioctl_contract_test.c` 校验结构大小（CONFIG 48 / STATUS 124 / 内部
-  snapshot 72 字节）和三个 `CTL_CODE` 数值（0.1.0.25 起 STATUS 增加
-  `BitsPerSample` 字段，占用原 Reserved 槽位，结构大小不变）。
+  snapshot 76 字节）和三个 `CTL_CODE` 数值（0.1.0.25 起 STATUS 增加
+  `BitsPerSample` 字段，占用原 Reserved 槽位，结构大小不变；LHDC V5 增加
+  `EAD_CONFIG.LhdcQuality` 与 `EAD_STATUS.LhdcQualityInUse`，同样使用保留槽位，
+  CONFIG/STATUS 大小仍为 48/124；内部 `EAD_PUMP_SNAPSHOT` 增加 `LhdcQuality` 到 76 字节）。
 
 | IOCTL | 代码 | 输入 | 输出 |
 |---|---|---|---|
@@ -33,26 +35,31 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
 | `IOCTL_EAD_GET_CONFIG` | `0x00226008` | — | `EAD_CONFIG` |
 
 所有 IOCTL 都是 `METHOD_BUFFERED`，结构全部由 `ULONG` 组成并带 `Size`/`Version`
-校验（版本 1）。`SET_CONFIG` 校验取值范围：`PreferredCodec` 0..2，`LdacEqmid`
-0..2，`TestTone` 0..1；非法组合返回 `STATUS_INVALID_PARAMETER`，结构版本不符返回
-`STATUS_REVISION_MISMATCH`。
+校验（版本 1）。`SET_CONFIG` 校验取值范围：`PreferredCodec` 0..3，`LdacEqmid`
+0..3，`LhdcQuality` 0..4，`TestTone` 0..1；非法组合返回 `STATUS_INVALID_PARAMETER`，
+结构版本不符返回 `STATUS_REVISION_MISMATCH`。
 
 ### 配置语义
 
 `EAD_CONFIG`：
 
-- `PreferredCodec`：0 = 自动（优先 LDAC，失败回退 SBC）；1 = 仅 SBC；2 = 仅 LDAC。
-  在下一次 AVDTP 协商（建立新流）时生效。R5 下停止播放约 2 秒后会话关闭流，
-  重新播放即重新协商。
+- `PreferredCodec`：0 = 自动（依次尝试 LDAC → LHDC V5 → SBC）；1 = 仅 SBC；
+  2 = 仅 LDAC；3 = 仅 LHDC V5。在下一次 AVDTP 协商（建立新流）时生效。R5 下停止播放
+  约 2 秒后会话关闭流，重新播放即重新协商。
 - `LdacEqmid`：0 = HQ（44.1 kHz 909 kbps）、1 = SQ（606 kbps）、2 = MQ（303 kbps）、
   3 = 自动 ABR（从 HQ 开始，按链路健康度每秒评估并在 HQ/SQ/MQ 间升降，
   见 `docs/audio-pump.md` 0.1.0.27）。手动档位在流运行中约 1 秒内通过
   `ldacBT_set_eqmid()` 切换；ABR 模式下 `LdacEqmidInUse` 显示实际档位。
   选择“仅 SBC”时应用会提示：SBC 仅支持 44.1/48 kHz（96 kHz 格式下无声）。
+- `LhdcQuality`：0 = AUTO（编码器从 400 kbps 起步并在协商 min/max 范围内调整）、
+  1 = 400 kbps、2 = 500 kbps、3 = 900 kbps、4 = 1000 kbps；固定档位会被钳制到耳机
+  在 `bitrate_and_depth` 中协商出的范围内。流运行中约 1 秒内通过
+  `lhdcv5_enc_set_bitrate_index()` 切换；`LhdcQualityInUse` 显示实际档位（钳制后的固定档
+  或 AUTO），`BitrateKbps` 显示当前目标码率。
 - `TestTone`：1 = 用泵内生成的 1 kHz 方波替换 WaveRT 缓冲内容，下一帧即生效；
   用于不播放音乐时验证链路。
 
-驱动只在内存中保存配置，PnP 重新启动后恢复默认（自动 / HQ / 测试音关）。
+驱动只在内存中保存配置，PnP 重新启动后恢复默认（自动 / LDAC HQ / LHDC AUTO / 测试音关）。
 应用把配置保存到 `%LOCALAPPDATA%\EAD\config.json`，启动并在控制设备
 可用时自动 `SET_CONFIG` 下发。
 
@@ -63,16 +70,16 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
 
 `EAD_STATUS` 汇总：
 
-- 会话：`Streaming`、`NegotiatedCodec`（0 无 / 1 SBC / 2 LDAC）、`SampleRate`、
+- 会话：`Streaming`、`NegotiatedCodec`（0 无 / 1 SBC / 2 LDAC / 3 LHDC V5）、`SampleRate`、
   `Channels`、`Attempts`；泵快照另带 `BitsPerSample`（端点打开的 PCM 位深
   16/24）。0.1.0.28 起还带 `StreamRate` / `StreamChannels` / `StreamBits`
   （泵告知会话的 KS 流格式，未协商成功时也可用），应用在空闲状态也能显示
   当前 Windows PCM 格式，并在“仅 SBC + 非 44.1/48 kHz”时给出明确提示。
-- 驱动当前配置：`PreferredCodec`、`LdacEqmidConfig`、`TestTone`。
+- 驱动当前配置：`PreferredCodec`、`LdacEqmidConfig`、`LhdcQualityConfig`、`TestTone`。
 - 泵/编码器：`PumpConfigured`、`EncoderCodec`、`BitrateKbps`、`LdacEqmidInUse`、
-  `Frames`、`PacketsSent`、`PacketsFailed`、`FramesPerSec`、`MaxLagMs`、`Resyncs`、
-  `SendMaxUs`、`SendAvgUs`、`WakesPerSec`、`ConfigStatus`（末次编码器配置
-  NTSTATUS，0 正常）。
+  `LhdcQualityInUse`、`Frames`、`PacketsSent`、`PacketsFailed`、`FramesPerSec`、
+  `MaxLagMs`、`Resyncs`、`SendMaxUs`、`SendAvgUs`、`WakesPerSec`、`ConfigStatus`
+  （末次编码器配置 NTSTATUS，0 正常）。
 
 泵不直接暴露对象给 IOCTL：`CAudioPump` 在启动/停止、配置尝试和每秒统计时把
 `EAD_PUMP_SNAPSHOT` 发布到 `CAdapterCommon` 的自旋锁保护区，IOCTL 只读该副本，

@@ -28,14 +28,16 @@
 #define EAD_IOCTL_DEVICE_TYPE        0x22u   /* FILE_DEVICE_UNKNOWN */
 
 /* PreferredCodec values (config) */
-#define EAD_CODEC_PREF_AUTO          0u      /* LDAC preferred, SBC fallback */
+#define EAD_CODEC_PREF_AUTO          0u      /* LDAC -> LHDC -> SBC fallback */
 #define EAD_CODEC_PREF_SBC           1u      /* SBC only */
 #define EAD_CODEC_PREF_LDAC          2u      /* LDAC only */
+#define EAD_CODEC_PREF_LHDC          3u      /* LHDC V5 only */
 
 /* Negotiated/encoder codec values (status) */
 #define EAD_CODEC_ID_NONE            0u
 #define EAD_CODEC_ID_SBC             1u
 #define EAD_CODEC_ID_LDAC            2u
+#define EAD_CODEC_ID_LHDC            3u
 
 /* LdacEqmid values (config and status).
  * Config also accepts EAD_LDAC_EQ_ABR: start at HQ and automatically step
@@ -46,13 +48,22 @@
 #define EAD_LDAC_EQ_MQ               2u      /* 303 kbps */
 #define EAD_LDAC_EQ_ABR              3u      /* automatic bitrate (config only) */
 
+/* LhdcQuality values (config and status).  AUTO lets the encoder pick its
+ * default 400 kbps start and adapt inside the negotiated min/max range. */
+#define EAD_LHDC_QUALITY_AUTO        0u
+#define EAD_LHDC_QUALITY_400         1u
+#define EAD_LHDC_QUALITY_500         2u
+#define EAD_LHDC_QUALITY_900         3u
+#define EAD_LHDC_QUALITY_1000        4u
+
 typedef struct _EAD_CONFIG {
     ULONG Size;             /* sizeof(EAD_CONFIG) = 48 */
     ULONG Version;          /* EAD_IOCTL_VERSION */
     ULONG PreferredCodec;   /* EAD_CODEC_PREF_* */
     ULONG LdacEqmid;        /* EAD_LDAC_EQ_* */
     ULONG TestTone;         /* 0 = off, 1 = 1 kHz square test tone */
-    ULONG Reserved[7];
+    ULONG LhdcQuality;      /* EAD_LHDC_QUALITY_* (was Reserved[0]) */
+    ULONG Reserved[6];
 } EAD_CONFIG;
 
 typedef struct _EAD_STATUS {
@@ -90,7 +101,9 @@ typedef struct _EAD_STATUS {
     ULONG StreamRate;       /* KS stream rate requested by the pump (Hz) */
     ULONG StreamChannels;   /* KS stream channels requested by the pump */
     ULONG StreamBits;       /* KS stream PCM bit depth requested by the pump */
-    ULONG Reserved[3];
+    ULONG LhdcQualityInUse; /* EAD_LHDC_QUALITY_* (was Reserved[0]) */
+    ULONG LhdcQualityConfig;/* configured EAD_LHDC_QUALITY_* (was Reserved[1]) */
+    ULONG Reserved;         /* was Reserved[2] */
 } EAD_STATUS;
 
 /* Internal driver-side copy of the pump figures (not an IOCTL buffer). */
@@ -103,6 +116,7 @@ typedef struct _EAD_PUMP_SNAPSHOT {
     ULONG BitsPerSample;
     ULONG BitrateKbps;
     ULONG LdacEqmid;
+    ULONG LhdcQuality;
     ULONG ConfigStatus;
     ULONG Frames;
     ULONG PacketsSent;

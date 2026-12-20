@@ -41,6 +41,15 @@
 #define A2DP_LDAC_MEDIA_HDR_LEN  1
 #define A2DP_LDAC_MAX_FRAMES     15
 
+/* LHDC V5 media payload header (A2DP vendor codec framing, as implemented by
+ * PipeWire's a2dp-codec-lhdc.c):
+ *   byte 0: latency (bits 1:0) | frame_count (bits 7:2)
+ *   byte 1: media sequence number, incremented once per media packet
+ * The encoder output is a sequence of complete LHDC frames; it is not
+ * fragmented. */
+#define A2DP_LHDC_MEDIA_HDR_LEN  2
+#define A2DP_LHDC_MAX_FRAMES     63
+
 /* The 4-bit frame/fragment counter of Figure 4.3 caps a split at 15. */
 #define A2DP_MAX_FRAGMENTS      15
 
@@ -54,6 +63,7 @@ typedef struct {
     /* stream state, advanced once per packed frame */
     uint16_t seq;
     uint32_t timestamp;
+    uint8_t  media_seq;         /* LHDC per-packet media sequence number */
 } a2dp_media_t;
 
 typedef struct {
@@ -105,6 +115,18 @@ int a2dp_media_pack_sbc_frames(a2dp_media_t *m, const uint8_t *frames,
  * Returns 0 on success, negative if it does not fit or the arguments are bad. */
 int a2dp_media_pack_ldac(a2dp_media_t *m, const uint8_t *ldac, size_t ldac_len,
                          unsigned frame_num, uint8_t *out, size_t out_cap,
+                         size_t *out_len);
+
+/* Pack one LHDC V5 frame sequence into a single media packet:
+ *   RTP header (12) | LHDC media payload header (2) | frame sequence
+ *
+ * `frame_count` is the number of 5 ms LHDC frames in the sequence (1..63);
+ * byte 0 carries it in bits 7:2 with latency bits 1:0 = 0, byte 1 is the
+ * per-packet media sequence number.  RTP timestamp advances by
+ * frame_count * m->samples_per_frame.  Returns 0 on success, negative if it
+ * does not fit or the arguments are bad. */
+int a2dp_media_pack_lhdc(a2dp_media_t *m, const uint8_t *lhdc, size_t lhdc_len,
+                         unsigned frame_count, uint8_t *out, size_t out_cap,
                          size_t *out_len);
 
 #endif /* EAD_A2DP_MEDIA_H */

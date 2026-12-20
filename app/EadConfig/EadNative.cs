@@ -11,10 +11,11 @@ internal struct EadConfigData
 {
     public uint Size;
     public uint Version;
-    public uint PreferredCodec;   // 0 auto, 1 SBC, 2 LDAC
-    public uint LdacEqmid;        // 0 HQ, 1 SQ, 2 MQ
+    public uint PreferredCodec;   // 0 auto, 1 SBC, 2 LDAC, 3 LHDC
+    public uint LdacEqmid;        // 0 HQ, 1 SQ, 2 MQ, 3 ABR
     public uint TestTone;         // 0/1
-    public uint Reserved0, Reserved1, Reserved2, Reserved3, Reserved4, Reserved5, Reserved6;
+    public uint LhdcQuality;      // 0 auto, 1 400k, 2 500k, 3 900k, 4 1000k
+    public uint Reserved0, Reserved1, Reserved2, Reserved3, Reserved4, Reserved5;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -24,7 +25,7 @@ internal struct EadStatusData
     public uint Version;
 
     public uint Streaming;
-    public uint NegotiatedCodec;  // 0 none, 1 SBC, 2 LDAC
+    public uint NegotiatedCodec;  // 0 none, 1 SBC, 2 LDAC, 3 LHDC
     public uint SampleRate;
     public uint Channels;
     public uint Attempts;
@@ -34,7 +35,7 @@ internal struct EadStatusData
     public uint TestTone;
 
     public uint PumpConfigured;
-    public uint EncoderCodec;     // 0 none, 1 SBC, 2 LDAC
+    public uint EncoderCodec;     // 0 none, 1 SBC, 2 LDAC, 3 LHDC
     public uint BitrateKbps;
     public uint LdacEqmidInUse;
     public uint Frames;
@@ -51,7 +52,9 @@ internal struct EadStatusData
     public uint StreamRate;
     public uint StreamChannels;
     public uint StreamBits;
-    public uint Reserved0, Reserved1, Reserved2;
+    public uint LhdcQualityInUse; // 0 auto, 1 400k, 2 500k, 3 900k, 4 1000k
+    public uint LhdcQualityConfig; // configured value
+    public uint Reserved;
 }
 
 internal static class EadNative

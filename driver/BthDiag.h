@@ -125,7 +125,7 @@ void EadDiagPumpStats(_In_ ULONG Frames, _In_ ULONG Sent, _In_ ULONG Failed,
 void EadDiagBufferShape(_In_ ULONG BufferBytes, _In_ ULONG NotifIntervalMs);
 
 /* Negotiated codec summary:
- *   M2Codec      0 = none, 1 = SBC, 2 = LDAC (EAD_CODEC)
+ *   M2Codec      0 = none, 1 = SBC, 2 = LDAC, 3 = LHDC V5 (EAD_CODEC)
  *   M2CodecHz    chosen sampling rate in Hz (44100)
  *   M2CodecInfo  SBC: (min_bitpool << 8) | max_bitpool
  *                LDAC: (sampling mask << 8) | channel mode mask */

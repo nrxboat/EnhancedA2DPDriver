@@ -319,6 +319,64 @@ typedef struct {
     uint8_t channel_mode;     /* AVDTP_LDAC_CM_* (decoded: mask, chosen: one bit) */
 } avdtp_ldac_caps_t;
 
+/* LHDC V5 codec-specific information elements (Savitech/HWA).
+ *
+ * Layout from PipeWire's public a2dp-codec-caps.h / a2dp-codec-lhdc.c
+ * (MIT), used only as protocol fact reference.  The vendor capability
+ * payload is five octets after the 6-octet Vendor ID + Codec ID header:
+ *
+ *   octet 0: sampling frequency bitmask (0x20/0x10/0x04/0x01 for
+ *            44.1/48/96/192 kHz)
+ *   octet 1: bitrate_and_depth:
+ *              bits 7:6 minimum bitrate (0=64, 0x40=160, 0x80=256, 0xC0=400)
+ *              bits 5:4 maximum bitrate (0=1000, 0x10=400, 0x20=500, 0x30=900)
+ *              bits 2:0 depth (0x02=24-bit, 0x04=16-bit)
+ *   octet 2: frame_len_and_version (0x10 = 5 ms, 0x01 = version 1)
+ *   octet 3: features (0x40 = low-latency 10 ms interval)
+ *   octet 4: reserved (0)
+ *
+ * LOSC for the whole Media Codec element is 2 (Media Type + Codec Type) +
+ * 6 (Vendor ID + Codec ID) + 5 = 13 octets. */
+#define AVDTP_LHDC_CAP_LEN              5
+#define AVDTP_LHDC_VENDOR_ID            0x0000053Au
+#define AVDTP_LHDC_COMPANY_ID           0x053Au
+#define AVDTP_LHDC_CODEC_ID             0x4C35u
+
+#define AVDTP_LHDC_SF_44100             0x20
+#define AVDTP_LHDC_SF_48000             0x10
+#define AVDTP_LHDC_SF_96000             0x04
+#define AVDTP_LHDC_SF_192000            0x01
+#define AVDTP_LHDC_SF_MASK              0x3F
+
+#define AVDTP_LHDC_MIN_BITRATE_MASK     0xC0
+#define AVDTP_LHDC_MIN_BITRATE_64K      0x00
+#define AVDTP_LHDC_MIN_BITRATE_160K     0x40
+#define AVDTP_LHDC_MIN_BITRATE_256K     0x80
+#define AVDTP_LHDC_MIN_BITRATE_400K     0xC0
+
+#define AVDTP_LHDC_MAX_BITRATE_MASK     0x30
+#define AVDTP_LHDC_MAX_BITRATE_1000K    0x00
+#define AVDTP_LHDC_MAX_BITRATE_400K     0x10
+#define AVDTP_LHDC_MAX_BITRATE_500K     0x20
+#define AVDTP_LHDC_MAX_BITRATE_900K     0x30
+
+#define AVDTP_LHDC_DEPTH_MASK           0x07
+#define AVDTP_LHDC_DEPTH_24             0x02
+#define AVDTP_LHDC_DEPTH_16             0x04
+
+#define AVDTP_LHDC_VERSION_1            0x01
+#define AVDTP_LHDC_FRAME_LEN_5MS        0x10
+#define AVDTP_LHDC_FRAME_CONFIG         (AVDTP_LHDC_FRAME_LEN_5MS | AVDTP_LHDC_VERSION_1)
+#define AVDTP_LHDC_FEATURE_LL           0x40
+
+typedef struct {
+    uint8_t sampling_freq;      /* AVDTP_LHDC_SF_* (decoded: mask, chosen: one bit) */
+    uint8_t bitrate_and_depth;  /* min/max bitrate codes + depth bit(s) */
+    uint8_t frame_len_and_version;
+    uint8_t features;
+    uint8_t reserved;
+} avdtp_lhdc_caps_t;
+
 /* One decoded capability element. Only the two elements a source needs are
  * decoded into typed form; everything else is preserved raw. */
 typedef struct {
@@ -334,6 +392,7 @@ typedef struct {
                 avdtp_vendor_caps_t vendor;
             } u;
             avdtp_ldac_caps_t ldac;        /* decoded when vendor == Sony LDAC */
+            avdtp_lhdc_caps_t lhdc;        /* decoded when vendor == LHDC V5 */
         } media_codec;
         struct {
             uint16_t cp_type;              /* content protection type */
@@ -428,6 +487,14 @@ int avdtp_build_set_configuration_ldac(uint8_t *out, size_t len,
                                        uint8_t acp_seid, uint8_t int_seid,
                                        const avdtp_ldac_caps_t *ldac);
 
+/* Build a SET_CONFIGURATION command body for the vendor-specific LHDC V5
+ * codec.  out must have room for 2 (ACP+INT SEID) + 2 (media transport) +
+ * 15 (Media Codec: category + LOSC=13 + MediaType + 0xFF + vendor header 6 +
+ * LHDC 5) = 19 octets. */
+int avdtp_build_set_configuration_lhdc(uint8_t *out, size_t len,
+                                       uint8_t acp_seid, uint8_t int_seid,
+                                       const avdtp_lhdc_caps_t *lhdc);
+
 /* Build a command whose whole body is the ACP SEID: GET_CAPABILITIES, OPEN,
  * START, CLOSE, SUSPEND, ABORT.  Writes header + 1 octet, returns 0, or a
  * negative error if the buffer is too small. */
@@ -447,6 +514,11 @@ const avdtp_vendor_caps_t *avdtp_find_vendor(const avdtp_capabilities_t *caps);
  * carry the two LDAC value octets. */
 const avdtp_ldac_caps_t *avdtp_find_ldac(const avdtp_capabilities_t *caps);
 
+/* Find the LHDC V5 vendor capability and return its decoded fields, or NULL
+ * when the element is absent, has another vendor/company/codec ID, or does
+ * not carry the five LHDC value octets. */
+const avdtp_lhdc_caps_t *avdtp_find_lhdc(const avdtp_capabilities_t *caps);
+
 /* Map a single-bit SBC sampling-frequency mask to Hz; 0 if not exactly one bit. */
 uint32_t avdtp_sbc_sf_hz(uint8_t sf_mask);
 
@@ -458,6 +530,9 @@ uint32_t avdtp_ldac_sf_hz(uint8_t sf_mask);
 
 /* Map a single-bit LDAC channel-mode mask to channel count; 0 if not exactly one bit. */
 uint8_t avdtp_ldac_channels(uint8_t cm_mask);
+
+/* Map a single-bit LHDC sampling-frequency mask to Hz; 0 if not exactly one bit. */
+uint32_t avdtp_lhdc_sf_hz(uint8_t sf_mask);
 
 #ifdef __cplusplus
 }

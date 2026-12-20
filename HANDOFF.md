@@ -19,6 +19,7 @@ codecs than the in-box stack offers.
   documentation / WDK headers, and public Microsoft samples
   (`microsoft/Windows-driver-samples` / `sysvad`, MIT).
 - LDAC uses the unmodified AOSP `libldac` (Apache-2.0) submodule.
+- LHDC V5 uses the unmodified `WillyBilly06/LHDC-V5-Encoder` (Apache-2.0; KISS FFT BSD-3) submodule; capability layout cross-checked against PipeWire public headers (protocol facts only).
 - **Do not copy code, tables, or constants from any third-party implementation.**
   Behavior/architecture notes are for interoperability only.
 
@@ -29,8 +30,9 @@ codecs than the in-box stack offers.
 | Thing | Status |
 |---|---|
 | Can we take the A2DP device node from in-box `BthA2dp`? | **YES — measured, not inferred** |
-| Codec availability | LDAC (Apache-2.0) ✅, LC3 (Apache-2.0) ✅, aptX/HD (LGPL) ⚠️, SBC (spec) ✅, aptX LL ❌, LHDC ❌ |
+| Codec availability | LDAC (Apache-2.0) ✅, LHDC V5 (Apache-2.0; hardware validation pending) ✅, LC3 (Apache-2.0) ✅, aptX/HD (LGPL) ⚠️, SBC (spec) ✅, aptX LL ❌ |
 | LDAC encoder building on Windows | ✅ `ldacBT_enc.lib` |
+| LHDC V5 encoder (2026-12-21) | ✅ kernel build/link + `/analyze` clean; user-mode `test/lhdc_test.c` (NO_MALLOC, 96 kHz cap, 48k/16 400k, 96k/24 1000k, mid-stream bitrate switch); AVDTP capability/SET_CONFIGURATION and 2-byte media packet byte-literal tests pass; **hardware validation requires an LHDC V5 headset** (W820NB does not support LHDC) |
 | SBC 2-frames-per-packet (0.1.0.30) | ✅ **PASSED on hardware 2026-12-20**: 48 kHz SBC at 375 single-frame packets/s showed BRB stalls (`M2SendMaxUs 8704`, avg 518 µs); two-frame packets (247 bytes, count 2, timestamp +256, `M2Frames 19500 / M2Sent 9749`) dropped SendMax to 217 µs / avg 101 µs, `M2Wakes 973`, `M2Failed 0`, and the user confirmed the occasional pops disappeared. `M2SbcFrames=1/2` diag override for A/B. |
 | Stream-format status + script hardening (0.1.0.28/0.1.0.29) | ✅ **installed/verified enough**: endpoint formats stay 16/24-bit × 44.1/48/96 kHz (88.2 kHz was tried in 0.1.0.28 and removed — the EDIFIER W820NB does not advertise 88.2 in its LDAC mask, so it produced no matching codec / STATUS_NOT_SUPPORTED); `EAD_STATUS` reports `StreamRate/Channels/Bits` (desired KS format, used by the app for idle display and SBC-vs-96k / unsupported-rate hints); `run-m1-test.ps1` uses `pnputil /restart-device` (no persistent Disable-PnpDevice) and stops with reboot instructions when `setupapi.dev.log` shows `CR_REMOVE_VETOED` / reboot needed. `docs/audio-pump.md` 0.1.0.28/29 |
 | LDAC ABR (0.1.0.27) | ✅ **PASSED on hardware 2026-12-20**: config `LdacEqmid=3` (app "自动（ABR）") accepted; at 48 kHz/24-bit LDAC started at HQ 990 kbps; `M2AbrForceBad=1` stepped down to SQ (660 kbps, mixed 2-frame-HQ/3-frame-SQ packets) and clearing it recovered to HQ 990 kbps with 0 failed sends. `CAudioPump::AbrTick` steps down on failed sends/resyncs/send>5 ms/avg>1.5 ms/fps<75%, steps up after 20 healthy seconds (2-window warmup); manual HQ/SQ/MQ and `M2LdacEqmid` override still work. App shows PCM input vs Bluetooth codec format separately and hints that SBC is 44.1/48 kHz only. Note: a pnputil driver update can be vetoed by query-remove (`CR_REMOVE_VETOED`) and requires a reboot to swap the running image. `docs/audio-pump.md` 0.1.0.27 |
@@ -283,6 +285,7 @@ EnhancedA2dpDriver/
                                    conformance: SBC cap/config, LDAC vendor, DISCOVER)
     build-*.bat, sign-bindtest.ps1, msvc_compat.h, shims/unistd.h
 third_party/libldac/              Sony LDAC, Apache-2.0, AOSP clone (encoder only)
+third_party/lhdcv5/               LHDC V5 C99 encoder, Apache-2.0 + KISS FFT BSD-3
 _tools/specs/                      local copies of public Bluetooth SIG specs (AVDTP 1.3,
                                    A2DP 1.3.2) used for section citations; not build inputs
 ```

@@ -36,6 +36,7 @@ public sealed partial class MainWindow : Window
         _suppressSettingEvents = true;
         CodecCombo.SelectedIndex = (int)_settings.PreferredCodecValue;
         QualityCombo.SelectedIndex = (int)_settings.LdacEqmidValue;
+        LhdcQualityCombo.SelectedIndex = (int)_settings.LhdcQualityValue;
         TestToneSwitch.IsOn = _settings.TestTone;
         _suppressSettingEvents = false;
 
@@ -176,7 +177,17 @@ public sealed partial class MainWindow : Window
     {
         1 => "SBC",
         2 => "LDAC",
+        3 => "LHDC V5",
         _ => "无",
+    };
+
+    private static string LhdcQualityName(uint quality) => quality switch
+    {
+        1 => "400 kbps",
+        2 => "500 kbps",
+        3 => "900 kbps",
+        4 => "1000 kbps",
+        _ => "AUTO（自动）",
     };
 
     private static string QualityName(uint eqmid) => eqmid switch
@@ -192,7 +203,8 @@ public sealed partial class MainWindow : Window
     {
         1 => "仅 SBC",
         2 => "仅 LDAC",
-        _ => "自动（优先 LDAC，回退 SBC）",
+        3 => "仅 LHDC V5",
+        _ => "自动（LDAC → LHDC → SBC）",
     };
 
     private Brush ResBrush(string key, Windows.UI.Color lightFallback, Windows.UI.Color darkFallback)
@@ -307,6 +319,7 @@ public sealed partial class MainWindow : Window
         {
             1 => "sbc",
             2 => "ldac",
+            3 => "lhdc",
             _ => "auto",
         };
         _settings.LdacQuality = QualityCombo.SelectedIndex switch
@@ -315,6 +328,14 @@ public sealed partial class MainWindow : Window
             2 => "mq",
             3 => "abr",
             _ => "hq",
+        };
+        _settings.LhdcQuality = LhdcQualityCombo.SelectedIndex switch
+        {
+            1 => "400",
+            2 => "500",
+            3 => "900",
+            4 => "1000",
+            _ => "auto",
         };
         _settings.TestTone = TestToneSwitch.IsOn;
         _settings.Save();
@@ -355,8 +376,9 @@ public sealed partial class MainWindow : Window
         {
             EadConfigData cfg = new()
             {
-                PreferredCodec = (uint)Math.Clamp(CodecCombo.SelectedIndex, 0, 2),
+                PreferredCodec = (uint)Math.Clamp(CodecCombo.SelectedIndex, 0, 3),
                 LdacEqmid = (uint)Math.Clamp(QualityCombo.SelectedIndex, 0, 3),
+                LhdcQuality = (uint)Math.Clamp(LhdcQualityCombo.SelectedIndex, 0, 4),
                 TestTone = TestToneSwitch.IsOn ? 1u : 0u,
             };
             EadConfigData result = EadNative.SetConfig(cfg);
@@ -365,6 +387,7 @@ public sealed partial class MainWindow : Window
             {
                 1 => "sbc",
                 2 => "ldac",
+                3 => "lhdc",
                 _ => "auto",
             };
             _settings.LdacQuality = result.LdacEqmid switch
@@ -374,10 +397,18 @@ public sealed partial class MainWindow : Window
                 3 => "abr",
                 _ => "hq",
             };
+            _settings.LhdcQuality = result.LhdcQuality switch
+            {
+                1 => "400",
+                2 => "500",
+                3 => "900",
+                4 => "1000",
+                _ => "auto",
+            };
             _settings.TestTone = result.TestTone != 0;
             _settings.Save();
 
-            message = $"首选编码器：{PreferredName(result.PreferredCodec)}；LDAC 质量：{QualityName(result.LdacEqmid)}；测试音：{(result.TestTone != 0 ? "开" : "关")}";
+            message = $"首选编码器：{PreferredName(result.PreferredCodec)}；LDAC 质量：{QualityName(result.LdacEqmid)}；LHDC 质量：{LhdcQualityName(result.LhdcQuality)}；测试音：{(result.TestTone != 0 ? "开" : "关")}";
             return true;
         }
         catch (Exception ex)
@@ -438,6 +469,12 @@ public sealed partial class MainWindow : Window
                 ? $"LDAC · {rateText} · PCM {st.BitsPerSample}-bit 输入 · {st.BitrateKbps} kbps"
                 : "—";
         }
+        else if (st.EncoderCodec == 3)
+        {
+            CodecFormatValue.Text = st.BitrateKbps != 0
+                ? $"LHDC V5 · {rateText} · PCM {st.BitsPerSample}-bit 输入 · {st.BitrateKbps} kbps"
+                : "—";
+        }
         else
         {
             CodecFormatValue.Text = "—";
@@ -446,7 +483,9 @@ public sealed partial class MainWindow : Window
             ? (st.LdacEqmidConfig == 3
                    ? $"{QualityName(st.LdacEqmidInUse)}（ABR 自动）"
                    : $"{QualityName(st.LdacEqmidInUse)}")
-            : "—";
+            : st.EncoderCodec == 3
+                ? LhdcQualityName(st.LhdcQualityInUse)
+                : "—";
 
         if (st.ConfigStatus == 0)
         {
@@ -460,13 +499,13 @@ public sealed partial class MainWindow : Window
         }
 
         DriverConfigValue.Text =
-            $"首选编码器：{PreferredName(st.PreferredCodec)}；LDAC 质量：{QualityName(st.LdacEqmidConfig)}；测试音：{(st.TestTone != 0 ? "开" : "关")}";
+            $"首选编码器：{PreferredName(st.PreferredCodec)}；LDAC 质量：{QualityName(st.LdacEqmidConfig)}；LHDC 质量：{LhdcQualityName(st.LhdcQualityConfig)}；测试音：{(st.TestTone != 0 ? "开" : "关")}";
 
         if (st.Streaming == 0 && st.PreferredCodec == 1 &&
             st.StreamRate != 0 && st.StreamRate != 44100 && st.StreamRate != 48000)
         {
             SetStreamHint(InfoBarSeverity.Warning,
-                $"当前 Windows PCM 格式为 {st.StreamRate} Hz，但 SBC 仅支持 44100/48000 Hz，无法建立流；请把 Windows 声音格式改为 44100 或 48000 Hz，或把首选编码器切回“自动”/“仅 LDAC”。");
+                $"当前 Windows PCM 格式为 {st.StreamRate} Hz，但 SBC 仅支持 44100/48000 Hz，无法建立流；请把 Windows 声音格式改为 44100 或 48000 Hz，或把首选编码器切回“自动”/“仅 LDAC”/“仅 LHDC V5”。");
         }
         else if (st.Streaming == 0 && st.StreamRate != 0 && st.Attempts > 0 &&
                  st.ConfigStatus != 0)
@@ -483,6 +522,11 @@ public sealed partial class MainWindow : Window
         {
             SetStreamHint(InfoBarSeverity.Success,
                 $"LDAC 流正在传输：PCM 输入 {st.BitsPerSample} bit / {st.SampleRate} Hz，LDAC 编码按该位深工作。");
+        }
+        else if (st.NegotiatedCodec == 3)
+        {
+            SetStreamHint(InfoBarSeverity.Success,
+                $"LHDC V5 流正在传输：PCM 输入 {st.BitsPerSample} bit / {st.SampleRate} Hz，编码器按协商位深转换后发送。");
         }
         else if (st.NegotiatedCodec == 1)
         {

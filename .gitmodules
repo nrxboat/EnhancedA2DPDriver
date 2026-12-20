@@ -2,3 +2,6 @@
 	path = third_party/libldac
 	url = https://android.googlesource.com/platform/external/libldac
 	ignore = untracked
+[submodule "third_party/lhdcv5"]
+	path = third_party/lhdcv5
+	url = https://github.com/WillyBilly06/LHDC-V5-Encoder.git

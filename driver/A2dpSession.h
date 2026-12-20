@@ -14,12 +14,12 @@
  *     -> idle: service delay reports / remote teardown
  *
  * The session negotiates the best codec the sink advertises for our endpoint
- * PCM format (16/24-bit x 44.1/48/96 kHz stereo): LDAC when available, SBC
- * otherwise, and keeps the chosen configuration so the audio pump and the
+ * PCM format (16/24-bit x 44.1/48/96 kHz stereo): LDAC, then LHDC V5, then
+ * SBC, and keeps the chosen configuration so the audio pump and the
  * negotiation cannot disagree.
  * All idle audio sink SEPs are queried (GET_CAPABILITIES) because a sink
- * usually exposes one SEP per codec; LDAC is tried first and SBC is the
- * fallback if its SET_CONFIGURATION is rejected.
+ * usually exposes one SEP per codec; SET_CONFIGURATION tries LDAC first,
+ * then LHDC V5, then SBC if the sink rejects the earlier choice.
  *
  * Everything runs at PASSIVE_LEVEL except the port's indication callback,
  * which only sets events.
@@ -48,13 +48,14 @@
  * player releases the sink instead of leaving a stream open forever. */
 #define EAD_STREAM_IDLE_CLOSE_MS     2000
 
-/* The codec the session negotiated for the current stream.  LDAC is preferred
- * when the sink advertises it at a format our endpoint can carry (44.1 kHz
- * stereo); SBC is the fallback. */
+/* The codec the session negotiated for the current stream.  Automatic order
+ * is LDAC -> LHDC V5 -> SBC; each codec is only tried when the sink advertises
+ * it at a format our endpoint can carry. */
 typedef enum {
     EAD_CODEC_NONE = 0,
     EAD_CODEC_SBC  = 1,
-    EAD_CODEC_LDAC = 2
+    EAD_CODEC_LDAC = 2,
+    EAD_CODEC_LHDC = 3
 } EAD_CODEC;
 
 /* Consistent snapshot of the session state published to the pump and the
@@ -64,6 +65,7 @@ typedef struct _EAD_SESSION_STATE {
     EAD_CODEC            Codec;
     avdtp_sbc_caps_t     SbcConfig;
     avdtp_ldac_caps_t    LdacConfig;
+    avdtp_lhdc_caps_t    LhdcConfig;
     ULONG                ConfigSerial;
     ULONG                Attempts;
     ULONG                StreamRate;
@@ -203,6 +205,7 @@ private:
     EAD_CODEC            m_Codec;
     avdtp_sbc_caps_t     m_Config;
     avdtp_ldac_caps_t    m_LdacConfig;
+    avdtp_lhdc_caps_t    m_LhdcConfig;
     ULONG                m_ConfigSerial; /* bumped on each accepted SET_CONFIG */
     BOOLEAN              m_Configured;  /* SET_CONFIGURATION was accepted */
     BOOLEAN              m_Streaming;

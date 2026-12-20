@@ -7,7 +7,7 @@
  * Usage:
  *   ioctl_contract_test.exe                 prints sizes / IOCTL values
  *   ioctl_contract_test.exe --live          GET_CONFIG + GET_STATUS
- *   ioctl_contract_test.exe --set P E T     SET_CONFIG(pref, eqmid, tone)
+ *   ioctl_contract_test.exe --set P E T [Q] SET_CONFIG(pref, eqmid, tone[, lhdcq])
  *===========================================================================*/
 
 #include <windows.h>
@@ -28,14 +28,14 @@ static void test_contract(void)
 {
     printf("sizeof EAD_CONFIG        = %u (expected 48)\n", (unsigned)sizeof(EAD_CONFIG));
     printf("sizeof EAD_STATUS        = %u (expected 124)\n", (unsigned)sizeof(EAD_STATUS));
-    printf("sizeof EAD_PUMP_SNAPSHOT = %u (expected 72)\n", (unsigned)sizeof(EAD_PUMP_SNAPSHOT));
+    printf("sizeof EAD_PUMP_SNAPSHOT = %u (expected 76)\n", (unsigned)sizeof(EAD_PUMP_SNAPSHOT));
     printf("IOCTL_EAD_GET_STATUS     = 0x%08X\n", (unsigned)IOCTL_EAD_GET_STATUS);
     printf("IOCTL_EAD_SET_CONFIG     = 0x%08X\n", (unsigned)IOCTL_EAD_SET_CONFIG);
     printf("IOCTL_EAD_GET_CONFIG     = 0x%08X\n", (unsigned)IOCTL_EAD_GET_CONFIG);
 
     CHECK(sizeof(EAD_CONFIG) == 48, "EAD_CONFIG size drifted");
     CHECK(sizeof(EAD_STATUS) == 124, "EAD_STATUS size drifted");
-    CHECK(sizeof(EAD_PUMP_SNAPSHOT) == 72, "EAD_PUMP_SNAPSHOT size drifted");
+    CHECK(sizeof(EAD_PUMP_SNAPSHOT) == 76, "EAD_PUMP_SNAPSHOT size drifted");
     CHECK(IOCTL_EAD_GET_STATUS == 0x00226000u, "GET_STATUS CTL_CODE drifted");
     CHECK(IOCTL_EAD_SET_CONFIG == 0x0022E004u, "SET_CONFIG CTL_CODE drifted");
     CHECK(IOCTL_EAD_GET_CONFIG == 0x00226008u, "GET_CONFIG CTL_CODE drifted");
@@ -63,14 +63,15 @@ static int get_config(HANDLE h)
         printf("GET_CONFIG failed: %lu\n", GetLastError());
         return 0;
     }
-    printf("config: size=%u version=%u preferred=%u eqmid=%u testtone=%u (ret=%lu)\n",
-           cfg.Size, cfg.Version, cfg.PreferredCodec, cfg.LdacEqmid, cfg.TestTone, ret);
+    printf("config: size=%u version=%u preferred=%u eqmid=%u lhdcq=%u testtone=%u (ret=%lu)\n",
+           cfg.Size, cfg.Version, cfg.PreferredCodec, cfg.LdacEqmid,
+           cfg.LhdcQuality, cfg.TestTone, ret);
     CHECK(cfg.Size == sizeof(cfg) && cfg.Version == EAD_IOCTL_VERSION,
           "GET_CONFIG returned bad header");
     return 1;
 }
 
-static int set_config(HANDLE h, unsigned pref, unsigned eqmid, unsigned tone)
+static int set_config(HANDLE h, unsigned pref, unsigned eqmid, unsigned lhdcq, unsigned tone)
 {
     EAD_CONFIG cfg;
     EAD_CONFIG out;
@@ -81,6 +82,7 @@ static int set_config(HANDLE h, unsigned pref, unsigned eqmid, unsigned tone)
     cfg.Version = EAD_IOCTL_VERSION;
     cfg.PreferredCodec = pref;
     cfg.LdacEqmid = eqmid;
+    cfg.LhdcQuality = lhdcq;
     cfg.TestTone = tone;
     memset(&out, 0, sizeof(out));
     if (!DeviceIoControl(h, IOCTL_EAD_SET_CONFIG, &cfg, sizeof(cfg),
@@ -88,8 +90,8 @@ static int set_config(HANDLE h, unsigned pref, unsigned eqmid, unsigned tone)
         printf("SET_CONFIG failed: %lu\n", GetLastError());
         return 0;
     }
-    printf("set ok: ret=%lu -> preferred=%u eqmid=%u testtone=%u\n",
-           ret, out.PreferredCodec, out.LdacEqmid, out.TestTone);
+    printf("set ok: ret=%lu -> preferred=%u eqmid=%u lhdcq=%u testtone=%u\n",
+           ret, out.PreferredCodec, out.LdacEqmid, out.LhdcQuality, out.TestTone);
     return 1;
 }
 
@@ -106,9 +108,10 @@ static int get_status(HANDLE h)
     printf("status: size=%u ver=%u streaming=%u codec=%u rate=%u ch=%u bits=%u attempts=%u\n",
            st.Size, st.Version, st.Streaming, st.NegotiatedCodec, st.SampleRate,
            st.Channels, st.BitsPerSample, st.Attempts);
-    printf("        pref=%u cfgEq=%u tone=%u pumpConfigured=%u encCodec=%u kbps=%u eqUse=%u\n",
+    printf("        pref=%u cfgEq=%u tone=%u pumpConfigured=%u encCodec=%u kbps=%u eqUse=%u lhdcUse=%u\n",
            st.PreferredCodec, st.LdacEqmidConfig, st.TestTone, st.PumpConfigured,
-           st.EncoderCodec, st.BitrateKbps, st.LdacEqmidInUse);
+           st.EncoderCodec, st.BitrateKbps, st.LdacEqmidInUse,
+           st.LhdcQualityInUse);
     printf("        frames=%u sent=%u failed=%u fps=%u lagMs=%u resyncs=%u "
            "sendMaxUs=%u sendAvgUs=%u wakes=%u cfgStatus=0x%08X\n",
            st.Frames, st.PacketsSent, st.PacketsFailed, st.FramesPerSec,
@@ -136,6 +139,7 @@ int main(int argc, char **argv)
         HANDLE h = open_ctl();
         if (h != INVALID_HANDLE_VALUE) {
             set_config(h, (unsigned)atoi(argv[2]), (unsigned)atoi(argv[3]),
+                       (argc >= 6) ? (unsigned)atoi(argv[5]) : 0u,
                        (unsigned)atoi(argv[4]));
             get_config(h);
             CloseHandle(h);

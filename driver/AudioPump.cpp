@@ -1,5 +1,5 @@
 /*=============================================================================
- * AudioPump.cpp — WaveRT render buffer -> SBC -> AVDTP media packets.
+ * AudioPump.cpp — WaveRT render buffer -> SBC / LDAC / LHDC V5 -> AVDTP media packets.
  *===========================================================================*/
 
 #include "AudioPump.h"
@@ -24,6 +24,88 @@ static const LONGLONG kEadPumpTick = 10000LL;        /* 100 ns units */
 /* Re-attempt interval for a configuration that is not available yet (the
  * AVDTP session may still be negotiating when the client opens the stream). */
 static const LONGLONG kEadConfigDataRetryTicks = 2000000LL;  /* 200 ms */
+
+/* Non-paged pool tag for the LHDC V5 encoder context ('lDhE'). */
+#define EAD_LHDC_POOLTAG    'lDhE'
+
+static void EadPcmToLhdc(const uint8_t *Src, uint8_t *Dst, ULONG Samples,
+                         ULONG SrcBits, ULONG DstBits);
+
+/* LHDC V5 capability helpers.  The negotiated bitrate_and_depth byte uses
+ * the same min/max codes as the AVDTP capability element. */
+static ULONG EadLhdcMinBitrateKbps(uint8_t BitrateAndDepth)
+{
+    switch (BitrateAndDepth & AVDTP_LHDC_MIN_BITRATE_MASK) {
+    case AVDTP_LHDC_MIN_BITRATE_64K:  return 64u;
+    case AVDTP_LHDC_MIN_BITRATE_160K: return 160u;
+    case AVDTP_LHDC_MIN_BITRATE_256K: return 256u;
+    case AVDTP_LHDC_MIN_BITRATE_400K: return 400u;
+    default:                          return 0u;
+    }
+}
+
+static ULONG EadLhdcMaxBitrateKbps(uint8_t BitrateAndDepth)
+{
+    switch (BitrateAndDepth & AVDTP_LHDC_MAX_BITRATE_MASK) {
+    case AVDTP_LHDC_MAX_BITRATE_400K:  return 400u;
+    case AVDTP_LHDC_MAX_BITRATE_500K:  return 500u;
+    case AVDTP_LHDC_MAX_BITRATE_900K:  return 900u;
+    case AVDTP_LHDC_MAX_BITRATE_1000K: return 1000u;
+    default:                           return 0u;
+    }
+}
+
+/* Encoder bitrate-table index bounds for a negotiated kbps range. */
+static ULONG EadLhdcMinIndex(ULONG Rate, ULONG Kbps)
+{
+    if (Kbps <= 64u) {
+        return LHDC_QUALITY_LOW0;
+    }
+    if (Kbps <= 160u) {
+        return LHDC_QUALITY_LOW1;
+    }
+    if (Kbps <= 256u) {
+        /* 44.1 kHz table has LOW3=240 and LOW4=320; 48/96 kHz has LOW3=256. */
+        return (Rate == 44100u) ? LHDC_QUALITY_LOW4 : LHDC_QUALITY_LOW3;
+    }
+    return LHDC_QUALITY_LOW;    /* 400 kbps */
+}
+
+static ULONG EadLhdcMaxIndex(ULONG Kbps)
+{
+    if (Kbps >= 1000u) {
+        return LHDC_QUALITY_HIGH1;
+    }
+    if (Kbps >= 900u) {
+        return LHDC_QUALITY_HIGH;
+    }
+    if (Kbps >= 500u) {
+        return LHDC_QUALITY_MID;
+    }
+    return LHDC_QUALITY_LOW;
+}
+
+static ULONG EadLhdcModeToIndex(ULONG Mode)
+{
+    switch (Mode) {
+    case EAD_LHDC_QUALITY_400:  return LHDC_QUALITY_LOW;
+    case EAD_LHDC_QUALITY_500:  return LHDC_QUALITY_MID;
+    case EAD_LHDC_QUALITY_900:  return LHDC_QUALITY_HIGH;
+    case EAD_LHDC_QUALITY_1000: return LHDC_QUALITY_HIGH1;
+    default:                    return LHDC_QUALITY_AUTO;
+    }
+}
+
+static ULONG EadLhdcIndexToMode(ULONG Index)
+{
+    switch (Index) {
+    case LHDC_QUALITY_LOW:   return EAD_LHDC_QUALITY_400;
+    case LHDC_QUALITY_MID:   return EAD_LHDC_QUALITY_500;
+    case LHDC_QUALITY_HIGH:  return EAD_LHDC_QUALITY_900;
+    case LHDC_QUALITY_HIGH1: return EAD_LHDC_QUALITY_1000;
+    default:                 return EAD_LHDC_QUALITY_AUTO;
+    }
+}
 
 CAudioPump::CAudioPump()
 {
@@ -63,6 +145,15 @@ CAudioPump::CAudioPump()
     m_AbrLastFailed = 0;
     m_AbrLastResyncs = 0;
     RtlZeroMemory(m_LdacStream, sizeof(m_LdacStream));
+    m_LhdcMem = NULL;
+    m_Lhdc = NULL;
+    m_LhdcQuality = 0;
+    m_LhdcMinIndex = 0;
+    m_LhdcMaxIndex = 0;
+    m_LhdcInputBits = 0;
+    m_LhdcFrameBytes = 0;
+    RtlZeroMemory(m_LhdcPcm, sizeof(m_LhdcPcm));
+    RtlZeroMemory(m_LhdcStream, sizeof(m_LhdcStream));
     RtlZeroMemory(m_Pcm16, sizeof(m_Pcm16));
     m_LastConfigTry.QuadPart = 0;
     (void)KeQueryPerformanceCounter(&m_PerfFrequency);
@@ -115,6 +206,21 @@ CAudioPump::~CAudioPump()
         ldacBT_free_handle(m_Ldac);
         m_Ldac = NULL;
     }
+    ReleaseLhdc();
+}
+
+void CAudioPump::ReleaseLhdc()
+{
+    m_Lhdc = NULL;
+    if (m_LhdcMem != NULL) {
+        ExFreePoolWithTag(m_LhdcMem, EAD_LHDC_POOLTAG);
+        m_LhdcMem = NULL;
+    }
+    m_LhdcQuality = 0;
+    m_LhdcMinIndex = 0;
+    m_LhdcMaxIndex = 0;
+    m_LhdcInputBits = 0;
+    m_LhdcFrameBytes = 0;
 }
 
 NTSTATUS CAudioPump::Initialize(_In_ CMiniportWaveRTStream *Stream,
@@ -291,6 +397,13 @@ void CAudioPump::Stop()
     m_Thread = NULL;
     m_SbcPending = 0;
     m_SbcPendingLen = 0;
+    if (m_Codec == EAD_PUMP_CODEC_LHDC) {
+        /* Drop the encoder queue and context on a stop; the next start
+         * reconfigures immediately instead of flushing stale frames. */
+        ReleaseLhdc();
+        m_EncoderReady = FALSE;
+        m_LastConfigTry.QuadPart = 0;
+    }
     PublishStatus();
 }
 
@@ -466,6 +579,10 @@ BOOLEAN CAudioPump::TryConfigure()
         goto record;
     }
 
+    /* Reconfiguration always starts from a clean LHDC context; the other
+     * codecs do not own one. */
+    ReleaseLhdc();
+
     codec = (ULONG)state.Codec;
 
     if (codec == EAD_CODEC_LDAC) {
@@ -576,7 +693,7 @@ BOOLEAN CAudioPump::TryConfigure()
         /* Marker for the captured-packet record's M2Caps field. */
         m_CapsMasks = 0x4C440000u | ((ULONG)ldac->sampling_freq << 8) |
                       (ULONG)ldac->channel_mode;
-        m_Codec = 1;    /* EAD_PUMP_LDAC */
+        m_Codec = EAD_PUMP_CODEC_LDAC;
         m_ConfiguredRate = rate;
         m_ConfiguredChannels = channels;
         m_ConfiguredBits = m_Format.wBitsPerSample;
@@ -596,6 +713,184 @@ BOOLEAN CAudioPump::TryConfigure()
         EAD_DPF("AudioPump: LDAC %u Hz, %u ch, %u bit, eqmid %u%s, %d kbps\n",
                    rate, channels, m_Format.wBitsPerSample, eqmid,
                    abr ? " (ABR)" : "", bitrate);
+        goto record;
+    }
+
+    if (codec == EAD_CODEC_LHDC) {
+        const avdtp_lhdc_caps_t *lhdc = &state.LhdcConfig;
+        ULONG lhdcRate;
+        ULONG depth;
+        ULONG minKbps;
+        ULONG maxKbps;
+        ULONG minIdx;
+        ULONG maxIdx;
+        ULONG wantMode;
+        ULONG wantIdx;
+        ULONG newMode;
+        ULONG inputBits;
+        uint32_t block = 0;
+        uint32_t kbps = 0;
+        int32_t rc;
+        size_t ctxSize;
+        uint8_t *raw;
+        uint8_t *aligned;
+        uint32_t interval;
+        KFLOATING_SAVE fpu;
+
+        lhdcRate = avdtp_lhdc_sf_hz(lhdc->sampling_freq);
+        depth = (ULONG)(lhdc->bitrate_and_depth & AVDTP_LHDC_DEPTH_MASK);
+
+        if (lhdcRate != 44100u && lhdcRate != 48000u && lhdcRate != 96000u) {
+            status = STATUS_NOT_SUPPORTED;
+            goto record;
+        }
+        if (lhdcRate != m_Format.nSamplesPerSec || m_Format.nChannels != 2 ||
+            (m_Format.wBitsPerSample != 16 &&
+             m_Format.wBitsPerSample != 24 &&
+             m_Format.wBitsPerSample != 32)) {
+            status = STATUS_UNSUCCESSFUL;
+            goto record;
+        }
+        if (depth == AVDTP_LHDC_DEPTH_24) {
+            inputBits = 24u;
+        } else if (depth == AVDTP_LHDC_DEPTH_16) {
+            inputBits = 16u;
+        } else {
+            status = STATUS_NOT_SUPPORTED;
+            goto record;
+        }
+
+        minKbps = EadLhdcMinBitrateKbps(lhdc->bitrate_and_depth);
+        maxKbps = EadLhdcMaxBitrateKbps(lhdc->bitrate_and_depth);
+        if (minKbps == 0 || maxKbps == 0 || minKbps > maxKbps) {
+            status = STATUS_NOT_SUPPORTED;
+            goto record;
+        }
+        minIdx = EadLhdcMinIndex(lhdcRate, minKbps);
+        maxIdx = EadLhdcMaxIndex(maxKbps);
+        if (minIdx > maxIdx || maxIdx > LHDC_QUALITY_HIGH1) {
+            status = STATUS_NOT_SUPPORTED;
+            goto record;
+        }
+
+        wantMode = (m_AdapterCommon != NULL)
+                       ? m_AdapterCommon->GetLhdcQuality()
+                       : (ULONG)EAD_LHDC_QUALITY_AUTO;
+        if (wantMode > EAD_LHDC_QUALITY_1000) {
+            wantMode = EAD_LHDC_QUALITY_AUTO;
+        }
+        if (wantMode == EAD_LHDC_QUALITY_AUTO) {
+            wantIdx = LHDC_QUALITY_AUTO;
+            newMode = EAD_LHDC_QUALITY_AUTO;
+        } else {
+            wantIdx = EadLhdcModeToIndex(wantMode);
+            if (wantIdx < minIdx) {
+                wantIdx = minIdx;
+            }
+            if (wantIdx > maxIdx) {
+                wantIdx = maxIdx;
+            }
+            newMode = EadLhdcIndexToMode(wantIdx);
+        }
+
+        ctxSize = lhdcv5_enc_context_size();
+        if (ctxSize == 0 || ctxSize > (size_t)0x20000) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto record;
+        }
+        raw = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+                                         ctxSize + 8u, EAD_LHDC_POOLTAG);
+        if (raw == NULL) {
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto record;
+        }
+        aligned = (uint8_t *)(((ULONG_PTR)raw + 7u) & ~(ULONG_PTR)7u);
+        interval = (lhdc->features & AVDTP_LHDC_FEATURE_LL)
+                       ? LHDC_ENC_INTERVAL_10MS
+                       : LHDC_ENC_INTERVAL_20MS;
+
+        /* The encoder initialises and runs with floating point; save/restore
+         * the kernel FP state around every call into it. */
+        if (!NT_SUCCESS(KeSaveFloatingPointState(&fpu))) {
+            ExFreePoolWithTag(raw, EAD_LHDC_POOLTAG);
+            status = STATUS_UNSUCCESSFUL;
+            goto record;
+        }
+        m_Lhdc = lhdcv5_enc_setup_mem(aligned, LHDC_VERSION_1);
+        rc = LHDC_FRET_ERROR;
+        if (m_Lhdc != NULL) {
+            rc = lhdcv5_enc_init_encoder(
+                     m_Lhdc, lhdcRate, inputBits, wantIdx,
+                     (uint32_t)(EAD_L2CAP_MTU_PREF - A2DP_RTP_HDR_LEN -
+                                A2DP_LHDC_MEDIA_HDR_LEN),
+                     interval);
+            if (rc == LHDC_FRET_SUCCESS) {
+                if (lhdcv5_enc_set_min_bitrate_index(m_Lhdc, minIdx) !=
+                        LHDC_FRET_SUCCESS ||
+                    lhdcv5_enc_set_max_bitrate_index(m_Lhdc, maxIdx) !=
+                        LHDC_FRET_SUCCESS) {
+                    rc = LHDC_FRET_ERROR;
+                }
+            }
+            if (rc == LHDC_FRET_SUCCESS) {
+                rc = lhdcv5_enc_get_block_size(m_Lhdc, &block);
+            }
+            if (rc == LHDC_FRET_SUCCESS) {
+                rc = lhdcv5_enc_get_last_bitrate(m_Lhdc, &kbps);
+            }
+        }
+        KeRestoreFloatingPointState(&fpu);
+
+        if (rc != LHDC_FRET_SUCCESS || m_Lhdc == NULL || block == 0) {
+            m_Lhdc = NULL;
+            ExFreePoolWithTag(raw, EAD_LHDC_POOLTAG);
+            status = STATUS_UNSUCCESSFUL;
+            EAD_DPF("AudioPump: LHDC init failed (err %d)\n", (int)rc);
+            goto record;
+        }
+
+        m_FrameSamples = (ULONG)block;
+        m_FrameBytes = m_FrameSamples * m_Format.nBlockAlign;
+        m_LhdcFrameBytes = m_FrameSamples * 2u * (inputBits / 8u);
+        if (m_FrameBytes == 0 || m_FrameBytes > sizeof(m_Pcm) ||
+            m_FrameSamples * 2u > SIZEOF_ARRAY(m_Pcm) ||
+            m_LhdcFrameBytes > sizeof(m_LhdcPcm)) {
+            m_Lhdc = NULL;
+            ExFreePoolWithTag(raw, EAD_LHDC_POOLTAG);
+            status = STATUS_INVALID_PARAMETER;
+            goto record;
+        }
+        m_LhdcMem = raw;
+        m_LhdcInputBits = inputBits;
+        m_LhdcMinIndex = minIdx;
+        m_LhdcMaxIndex = maxIdx;
+        m_LhdcQuality = newMode;
+
+        a2dp_media_init(&m_Media, EAD_L2CAP_MTU_PREF, 96, 'ALT2',
+                        (uint16_t)m_FrameSamples);
+        m_CapsMasks = 0x4C480000u |
+                      ((ULONG)lhdc->sampling_freq << 8) |
+                      (ULONG)lhdc->bitrate_and_depth;
+        m_Codec = EAD_PUMP_CODEC_LHDC;
+        m_ConfiguredRate = lhdcRate;
+        m_ConfiguredChannels = 2;
+        m_ConfiguredBits = m_Format.wBitsPerSample;
+        m_BitrateKbps = (kbps != 0) ? (ULONG)kbps : 0;
+        m_LdacEqmid = 0;
+        m_LdacAbr = FALSE;
+        m_AbrHealthyWindows = 0;
+        m_AbrWarmup = 0;
+        m_SbcFramesPerPacket = 1;
+        m_SbcPending = 0;
+        m_SbcPendingLen = 0;
+        m_ConfigSerial = state.ConfigSerial;
+        m_EncoderReady = TRUE;
+        configured = TRUE;
+        EAD_DPF("AudioPump: LHDC %u Hz, %u bit input -> %u-bit, "
+                   "%u samples/frame, %u kbps, %u ms interval\n",
+                   lhdcRate, m_Format.wBitsPerSample, inputBits, m_FrameSamples,
+                   m_BitrateKbps, (interval == LHDC_ENC_INTERVAL_10MS) ? 10u : 20u);
+        bitpool = newMode;
         goto record;
     }
 
@@ -651,7 +946,7 @@ BOOLEAN CAudioPump::TryConfigure()
                   ((ULONG)cfg.subbands << 4) |
                   (ULONG)cfg.allocation;
 
-    m_Codec = 0;    /* EAD_PUMP_SBC */
+    m_Codec = EAD_PUMP_CODEC_SBC;
     m_ConfiguredRate = rate;
     m_ConfiguredChannels = channels;
     m_ConfiguredBits = m_Format.wBitsPerSample;
@@ -807,6 +1102,64 @@ void CAudioPump::EncodeLdac(_In_ CA2dpSession *Session)
     SendPacket(Session, m_Packets, (ULONG)outLen);
 }
 
+/* One 5 ms LHDC frame.  The encoder takes packed S16 or packed S24 stereo
+ * input; the stream format may be 16/24/32-bit, so convert (and sign-extend /
+ * truncate) as needed.  LHDC does not fragment frames across media packets,
+ * so a complete encoder output sequence is packed into one packet. */
+void CAudioPump::EncodeLhdc(_In_ CA2dpSession *Session)
+{
+    KFLOATING_SAVE fpu;
+    uint32_t written = 0;
+    uint32_t frames = 0;
+    int32_t rc;
+    size_t outLen = 0;
+
+    if (m_Lhdc == NULL || m_LhdcFrameBytes == 0 ||
+        m_LhdcInputBits == 0) {
+        return;
+    }
+
+    EadPcmToLhdc((const uint8_t *)m_Pcm, m_LhdcPcm,
+                 m_FrameSamples * 2u, m_Format.wBitsPerSample,
+                 m_LhdcInputBits);
+
+    /* The encoder is floating point; the kernel requires the caller to save
+     * and restore the FP state around its use. */
+    if (!NT_SUCCESS(KeSaveFloatingPointState(&fpu))) {
+        return;
+    }
+    rc = lhdcv5_enc_encode(m_Lhdc, m_LhdcPcm, m_LhdcFrameBytes,
+                           m_LhdcStream, sizeof(m_LhdcStream),
+                           &written, &frames);
+    KeRestoreFloatingPointState(&fpu);
+
+    if (rc != LHDC_FRET_SUCCESS) {
+        return;
+    }
+    m_Frames++;
+
+    if (written == 0) {
+        return;     /* encoder is batching frames for the next packet */
+    }
+    if (written > sizeof(m_LhdcStream) ||
+        frames == 0 || frames > A2DP_LHDC_MAX_FRAMES) {
+        return;
+    }
+
+    if (a2dp_media_pack_lhdc(&m_Media, m_LhdcStream, (size_t)written,
+                             (unsigned)frames, m_Packets, sizeof(m_Packets),
+                             &outLen) != 0) {
+        return;
+    }
+
+    if (outLen > 0 && m_Dumped < 2 && m_MaxLevel >= 1000) {
+        EadDiagPacket(m_Packets, (ULONG)outLen, m_CapsMasks, m_Dumped);
+        m_Dumped++;
+    }
+
+    SendPacket(Session, m_Packets, (ULONG)outLen);
+}
+
 /* Sample at Index in a PCM buffer of Bits per sample, normalized to 16-bit
  * scale for the level meter / diagnostics. */
 static INT32 EadPcmLevelSample(const uint8_t *Pcm, ULONG Index, ULONG Bits)
@@ -873,6 +1226,50 @@ static void EadWriteTone(_Out_writes_bytes_(Samples * (Bits / 8u)) uint8_t *Pcm,
             }
         }
         (*Counter)++;
+    }
+}
+
+/* Convert PCM (16/24/32-bit little-endian) to packed S16 or S24 for LHDC.
+ * 16<->24 conversion shifts into/out of the top bits so full scale is kept. */
+static void EadPcmToLhdc(const uint8_t *Src, uint8_t *Dst, ULONG Samples,
+                         ULONG SrcBits, ULONG DstBits)
+{
+    ULONG i;
+
+    for (i = 0; i < Samples; i++) {
+        INT32 v;
+
+        if (SrcBits == 16) {
+            const uint8_t *s = Src + (SIZE_T)i * 2u;
+            v = (INT32)(INT16)((uint16_t)s[0] | ((uint16_t)s[1] << 8));
+        } else if (SrcBits == 24) {
+            const uint8_t *s = Src + (SIZE_T)i * 3u;
+            INT32 raw = (INT32)s[0] | ((INT32)s[1] << 8) |
+                        ((INT32)(INT8)s[2] << 16);
+            v = raw;
+        } else {
+            const uint8_t *s = Src + (SIZE_T)i * 4u;
+            INT32 raw = (INT32)s[0] | ((INT32)s[1] << 8) |
+                        ((INT32)s[2] << 16) | ((INT32)(INT8)s[3] << 24);
+            v = raw;
+        }
+
+        if (DstBits == 24) {
+            INT32 o = (SrcBits == 16) ? (v << 8)
+                    : (SrcBits == 24) ? v
+                                      : (v >> 8);
+            uint8_t *d = Dst + (SIZE_T)i * 3u;
+            d[0] = (uint8_t)(o & 0xFF);
+            d[1] = (uint8_t)((o >> 8) & 0xFF);
+            d[2] = (uint8_t)((o >> 16) & 0xFF);
+        } else {
+            INT16 o = (SrcBits == 16) ? (INT16)v
+                    : (SrcBits == 24) ? (INT16)(v >> 8)
+                                      : (INT16)(v >> 16);
+            uint8_t *d = Dst + (SIZE_T)i * 2u;
+            d[0] = (uint8_t)(o & 0xFF);
+            d[1] = (uint8_t)((uint16_t)o >> 8);
+        }
     }
 }
 
@@ -969,8 +1366,12 @@ void CAudioPump::EncodeOne()
         m_NonSilent++;
     }
 
-    if (m_Codec != 0) {     /* EAD_PUMP_LDAC */
+    if (m_Codec == EAD_PUMP_CODEC_LDAC) {
         EncodeLdac(session);
+        return;
+    }
+    if (m_Codec == EAD_PUMP_CODEC_LHDC) {
+        EncodeLhdc(session);
         return;
     }
 
@@ -1277,9 +1678,10 @@ void CAudioPump::ReportRate()
         return;     /* less than a second has passed */
     }
 
-    /* Once a second, pick up a live LDAC quality change from the control
-     * interface (ldacBT_set_eqmid is designed to be called while streaming). */
+    /* Once a second, pick up a live LDAC/LHDC quality change from the control
+     * interface (both encoders support changing bitrate while streaming). */
     RefreshLdacQuality();
+    RefreshLhdcQuality();
 
     frames = (ULONGLONG)(m_Frames - m_RateFramesStart);
     frames = (frames * (ULONGLONG)m_PerfFrequency.QuadPart) / elapsed;
@@ -1363,7 +1765,8 @@ void CAudioPump::RefreshLdacQuality()
 {
     ULONG want;
 
-    if (!m_EncoderReady || m_Codec != 1 || m_Ldac == NULL) {
+    if (!m_EncoderReady || m_Codec != EAD_PUMP_CODEC_LDAC ||
+        m_Ldac == NULL) {
         return;
     }
 
@@ -1398,6 +1801,66 @@ void CAudioPump::RefreshLdacQuality()
     }
 }
 
+/* Once a second: follow the configured LHDC V5 quality mode.  The encoder's
+ * bitrate setter applies the change once its queued frames drain; the
+ * negotiated min/max range is enforced here as well as at init. */
+void CAudioPump::RefreshLhdcQuality()
+{
+    ULONG wantMode;
+    ULONG wantIdx;
+    ULONG newMode;
+    int32_t rc;
+    uint32_t kbps = 0;
+    KFLOATING_SAVE fpu;
+
+    if (!m_EncoderReady || m_Codec != EAD_PUMP_CODEC_LHDC ||
+        m_Lhdc == NULL) {
+        return;
+    }
+
+    wantMode = (m_AdapterCommon != NULL)
+                   ? m_AdapterCommon->GetLhdcQuality()
+                   : (ULONG)EAD_LHDC_QUALITY_AUTO;
+    if (wantMode > EAD_LHDC_QUALITY_1000) {
+        wantMode = EAD_LHDC_QUALITY_AUTO;
+    }
+    if (wantMode == EAD_LHDC_QUALITY_AUTO) {
+        wantIdx = LHDC_QUALITY_AUTO;
+        newMode = EAD_LHDC_QUALITY_AUTO;
+    } else {
+        wantIdx = EadLhdcModeToIndex(wantMode);
+        if (wantIdx < m_LhdcMinIndex) {
+            wantIdx = m_LhdcMinIndex;
+        }
+        if (wantIdx > m_LhdcMaxIndex) {
+            wantIdx = m_LhdcMaxIndex;
+        }
+        newMode = EadLhdcIndexToMode(wantIdx);
+    }
+    if (newMode == m_LhdcQuality) {
+        return;
+    }
+
+    if (!NT_SUCCESS(KeSaveFloatingPointState(&fpu))) {
+        return;
+    }
+    rc = lhdcv5_enc_set_bitrate_index(m_Lhdc, wantIdx, true);
+    if (rc == LHDC_FRET_SUCCESS) {
+        (void)lhdcv5_enc_get_last_bitrate(m_Lhdc, &kbps);
+    }
+    KeRestoreFloatingPointState(&fpu);
+    if (rc != LHDC_FRET_SUCCESS) {
+        return;
+    }
+
+    m_LhdcQuality = newMode;
+    if (kbps != 0) {
+        m_BitrateKbps = (ULONG)kbps;
+    }
+    EAD_DPF("AudioPump: LHDC quality -> mode %u (%u kbps)\n",
+               m_LhdcQuality, m_BitrateKbps);
+}
+
 /* LDAC ABR: step the quality down one level when the last one-second window
  * shows link trouble, and back up one level after 20 consecutive healthy
  * seconds.  Trouble = any failed send, any backlog resync, a send taking
@@ -1411,7 +1874,8 @@ void CAudioPump::AbrTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
     BOOLEAN unhealthy;
     ULONG target;
 
-    if (!m_EncoderReady || m_Codec != 1 || !m_LdacAbr || m_Ldac == NULL) {
+    if (!m_EncoderReady || m_Codec != EAD_PUMP_CODEC_LDAC ||
+        !m_LdacAbr || m_Ldac == NULL) {
         return;
     }
 
@@ -1503,15 +1967,19 @@ void CAudioPump::PublishStatus()
     RtlZeroMemory(&snapshot, sizeof(snapshot));
     snapshot.Active = (m_Thread != NULL && m_StopFlag == 0) ? 1u : 0u;
     snapshot.Configured = m_EncoderReady ? 1u : 0u;
-    snapshot.Codec = m_EncoderReady
-                         ? ((m_Codec == 0) ? EAD_CODEC_ID_SBC
-                                           : EAD_CODEC_ID_LDAC)
-                         : EAD_CODEC_ID_NONE;
+    snapshot.Codec = !m_EncoderReady
+                         ? EAD_CODEC_ID_NONE
+                         : (m_Codec == EAD_PUMP_CODEC_SBC)
+                               ? EAD_CODEC_ID_SBC
+                               : (m_Codec == EAD_PUMP_CODEC_LDAC)
+                                     ? EAD_CODEC_ID_LDAC
+                                     : EAD_CODEC_ID_LHDC;
     snapshot.SampleRate = m_ConfiguredRate;
     snapshot.Channels = m_ConfiguredChannels;
     snapshot.BitsPerSample = m_ConfiguredBits;
     snapshot.BitrateKbps = m_BitrateKbps;
     snapshot.LdacEqmid = m_LdacEqmid;
+    snapshot.LhdcQuality = m_LhdcQuality;
     snapshot.ConfigStatus = (m_LastCfgStatus == (NTSTATUS)0x7FFFFFFF)
                                 ? (ULONG)STATUS_DEVICE_NOT_READY
                                 : (ULONG)m_LastCfgStatus;

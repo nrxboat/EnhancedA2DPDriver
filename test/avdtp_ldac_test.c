@@ -279,6 +279,71 @@ static void test_ldac_capability(void)
 }
 
 /*-----------------------------------------------------------------------------
+ * 3b. LHDC V5 vendor capability: literal PipeWire/AVDTP wire bytes
+ *---------------------------------------------------------------------------*/
+static void test_lhdc_capability(void)
+{
+    static const uint8_t lhdc_elem[] = {
+        0x07, 0x0D, 0x00, 0xFF,
+        0x3A, 0x05, 0x00, 0x00,
+        0x35, 0x4C,
+        0x35, 0x06, 0x11, 0x40, 0x00
+    };
+    avdtp_capabilities_t caps;
+    const avdtp_vendor_caps_t *vendor;
+    const avdtp_lhdc_caps_t *lhdc;
+
+    printf("\n[3b] LHDC V5 vendor capability - 11-byte vendor element, LOSC 13\n");
+
+    check(avdtp_parse_capabilities(lhdc_elem, sizeof(lhdc_elem), &caps) == 0,
+          "avdtp_parse_capabilities returned 0");
+    check(caps.count == 1, "exactly one capability element decoded");
+    check(caps.caps[0].raw_len == 13u,
+          "LOSC = 13 (MediaType + codec type + vendor header 6 + LHDC 5)");
+
+    vendor = avdtp_find_vendor(&caps);
+    check(vendor != NULL, "avdtp_find_vendor located the vendor capability");
+    if (vendor) {
+        check(vendor->vendor_id == 0x0000053Au,
+              "vendor_id = 0x0000053A (LE, high half zero)");
+        check(vendor->company_id == 0x053Au, "company_id = 0x053A");
+        check(vendor->codec_id == 0x4C35u, "codec_id = 0x4C35");
+        check(vendor->payload_len == 5u, "payload_len = 5");
+    }
+
+    lhdc = avdtp_find_lhdc(&caps);
+    check(lhdc != NULL, "avdtp_find_lhdc located the LHDC fields");
+    if (lhdc) {
+        check(lhdc->sampling_freq == 0x35u, "sampling_freq = 0x35");
+        check(lhdc->bitrate_and_depth == 0x06u, "bitrate_and_depth = 0x06");
+        check(lhdc->frame_len_and_version == 0x11u, "frame_len/version = 0x11");
+        check(lhdc->features == 0x40u, "features = 0x40 (LL)");
+        check(lhdc->reserved == 0u, "reserved = 0");
+    }
+
+    {
+        static const uint8_t not_lhdc[] = {
+            0x07, 0x0D, 0x00, 0xFF,
+            0x2D, 0x01, 0x00, 0x00,
+            0xAA, 0x00,
+            0x35, 0x06, 0x11, 0x40, 0x00
+        };
+        avdtp_capabilities_t other;
+
+        check(avdtp_parse_capabilities(not_lhdc, sizeof(not_lhdc), &other) == 0,
+              "Sony-vendor element with LHDC-like tail parses");
+        check(avdtp_find_lhdc(&other) == NULL,
+              "avdtp_find_lhdc rejects a different vendor/codec ID");
+    }
+
+    check(avdtp_lhdc_sf_hz(AVDTP_LHDC_SF_44100) == 44100u &&
+          avdtp_lhdc_sf_hz(AVDTP_LHDC_SF_48000) == 48000u &&
+          avdtp_lhdc_sf_hz(AVDTP_LHDC_SF_96000) == 96000u &&
+          avdtp_lhdc_sf_hz(AVDTP_LHDC_SF_192000) == 192000u,
+          "single-bit LHDC sampling masks map to Hz");
+}
+
+/*-----------------------------------------------------------------------------
  * 4. DISCOVER SEP records — the two bit positions that were wrong
  *---------------------------------------------------------------------------*/
 static void test_discover(void)
@@ -460,6 +525,60 @@ static void test_set_configuration_ldac(void)
           "a zero sampling mask is refused (INVALID_CAPABILITIES)");
 }
 
+static void test_set_configuration_lhdc(void)
+{
+    static const uint8_t want[19] = {
+        0x08, 0x04,
+        0x01, 0x00,
+        0x07, 0x0D, 0x00, 0xFF,
+        0x3A, 0x05, 0x00, 0x00,
+        0x35, 0x4C,
+        0x10, 0xF2, 0x11, 0x40, 0x00
+    };
+    uint8_t out[24];
+    avdtp_lhdc_caps_t lhdc;
+    int n;
+
+    printf("\n[5c] SET_CONFIGURATION body - LHDC V5 vendor codec, LOSC = 13\n");
+
+    memset(&lhdc, 0, sizeof(lhdc));
+    lhdc.sampling_freq = AVDTP_LHDC_SF_48000;
+    lhdc.bitrate_and_depth = AVDTP_LHDC_MIN_BITRATE_400K |
+                             AVDTP_LHDC_MAX_BITRATE_900K |
+                             AVDTP_LHDC_DEPTH_24;
+    lhdc.frame_len_and_version = AVDTP_LHDC_FRAME_CONFIG;
+    lhdc.features = AVDTP_LHDC_FEATURE_LL;
+
+    n = avdtp_build_set_configuration_lhdc(out, sizeof(out), 2, 1, &lhdc);
+    check(n == 19, "builder reports 19 octets");
+    check(n == 19 && memcmp(out, want, sizeof(want)) == 0,
+          "LHDC body matches the byte literal");
+    if (n == 19 && memcmp(out, want, sizeof(want)) != 0) {
+        int i;
+        printf("      got:  ");
+        for (i = 0; i < n; i++) printf("%02X ", out[i]);
+        printf("\n      want: ");
+        for (i = 0; i < 19; i++) printf("%02X ", want[i]);
+        printf("\n");
+    }
+
+    check(avdtp_build_set_configuration_lhdc(out, 18, 2, 1, &lhdc) ==
+              -AVDTP_ERR_BAD_LENGTH,
+          "an 18-octet buffer is refused (BAD_LENGTH)");
+
+    lhdc.frame_len_and_version = 0x10;
+    check(avdtp_build_set_configuration_lhdc(out, sizeof(out), 2, 1, &lhdc) ==
+              -AVDTP_ERR_INVALID_CAPABILITIES,
+          "a missing version-1 bit is refused (INVALID_CAPABILITIES)");
+
+    lhdc.frame_len_and_version = AVDTP_LHDC_FRAME_CONFIG;
+    lhdc.bitrate_and_depth = AVDTP_LHDC_MIN_BITRATE_400K |
+                             AVDTP_LHDC_MAX_BITRATE_900K;
+    check(avdtp_build_set_configuration_lhdc(out, sizeof(out), 2, 1, &lhdc) ==
+              -AVDTP_ERR_INVALID_CAPABILITIES,
+          "a missing depth bit is refused (INVALID_CAPABILITIES)");
+}
+
 static void test_seid_command(void)
 {
     /* Single-SEID commands carry the ACP SEID in bits 7-2 of the one body
@@ -515,10 +634,12 @@ int main(void)
     test_ldac_encoder();
     test_sbc_capability();
     test_ldac_capability();
+    test_lhdc_capability();
     test_discover();
     test_ldac_packet_layout();
     test_set_configuration();
     test_set_configuration_ldac();
+    test_set_configuration_lhdc();
     test_seid_command();
 
     printf("\n=== %s (%d failing check%s) ===\n",
