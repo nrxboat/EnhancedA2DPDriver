@@ -14,8 +14,9 @@
  *     -> idle: service delay reports / remote teardown
  *
  * The session negotiates the best codec the sink advertises for our endpoint
- * format (44.1 kHz stereo): LDAC when available, SBC otherwise, and keeps the
- * chosen configuration so the audio pump and the negotiation cannot disagree.
+ * PCM format (16/24-bit x 44.1/48/96 kHz stereo): LDAC when available, SBC
+ * otherwise, and keeps the chosen configuration so the audio pump and the
+ * negotiation cannot disagree.
  * All idle audio sink SEPs are queried (GET_CAPABILITIES) because a sink
  * usually exposes one SEP per codec; LDAC is tried first and SBC is the
  * fallback if its SET_CONFIGURATION is rejected.
