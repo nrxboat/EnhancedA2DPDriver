@@ -96,6 +96,72 @@ static ULONG EadLhdcMaxBitrateKbps(uint8_t BitrateAndDepth)
     }
 }
 
+static uint8_t EadSbcSfMask(ULONG Rate)
+{
+    switch (Rate) {
+    case 44100u: return AVDTP_SBC_SF_44100;
+    case 48000u: return AVDTP_SBC_SF_48000;
+    default:     return 0;
+    }
+}
+
+typedef uint8_t (*EadSfMaskFn)(ULONG Rate);
+
+/* Choose the codec sampling-frequency bit that best matches the KS stream
+ * rate.  An exact match wins; otherwise the highest codec rate that divides
+ * the stream rate is chosen (integer decimation in the pump), e.g. a 192 kHz
+ * stream selects 96 kHz over 48 kHz when both are advertised. */
+static uint8_t EadSelectSf(ULONG StreamRate, uint8_t AdvertisedMask,
+                           const ULONG *Rates, size_t RateCount,
+                           EadSfMaskFn MaskFn)
+{
+    uint8_t best = 0;
+    ULONG bestFactor = 0;
+    ULONG bestRate = 0;
+    size_t i;
+
+    for (i = 0; i < RateCount; i++) {
+        uint8_t sf = MaskFn(Rates[i]);
+        ULONG factor;
+
+        if (sf == 0 || (AdvertisedMask & sf) == 0) {
+            continue;
+        }
+        factor = EadDecimationFactor(StreamRate, Rates[i]);
+        if (factor == 0) {
+            continue;
+        }
+        if (best == 0 || factor < bestFactor ||
+            (factor == bestFactor && Rates[i] > bestRate)) {
+            best = sf;
+            bestFactor = factor;
+            bestRate = Rates[i];
+        }
+    }
+    return best;
+}
+
+static uint8_t EadSelectLdacSf(ULONG StreamRate, uint8_t AdvertisedMask)
+{
+    static const ULONG rates[4] = { 44100u, 48000u, 88200u, 96000u };
+
+    return EadSelectSf(StreamRate, AdvertisedMask, rates, 4, EadLdacSfMask);
+}
+
+static uint8_t EadSelectLhdcSf(ULONG StreamRate, uint8_t AdvertisedMask)
+{
+    static const ULONG rates[4] = { 44100u, 48000u, 96000u, 192000u };
+
+    return EadSelectSf(StreamRate, AdvertisedMask, rates, 4, EadLhdcSfMask);
+}
+
+static uint8_t EadSelectSbcSf(ULONG StreamRate, uint8_t AdvertisedMask)
+{
+    static const ULONG rates[2] = { 44100u, 48000u };
+
+    return EadSelectSf(StreamRate, AdvertisedMask, rates, 2, EadSbcSfMask);
+}
+
 /* Build one LHDC V5 SET_CONFIGURATION candidate.
  *
  * Extended=TRUE is the optimistic candidate: it uses the requested sample
@@ -120,12 +186,20 @@ static BOOLEAN EadBuildLhdcCandidate(const avdtp_lhdc_caps_t *Advertised,
     if (Advertised == NULL || Out == NULL) {
         return FALSE;
     }
-    sf = EadLhdcSfMask(RequestedRate);
-    if (sf == 0) {
-        return FALSE;
-    }
-    if (!Extended && (Advertised->sampling_freq & sf) == 0) {
-        return FALSE;
+    if (Extended) {
+        /* Optimistic candidate: exact stream rate, even when the sink's
+         * advertised mask omits it. */
+        sf = EadLhdcSfMask(RequestedRate);
+        if (sf == 0) {
+            return FALSE;
+        }
+    } else {
+        /* Strictly advertised candidate: exact rate, or the best advertised
+         * rate the pump can decimate to. */
+        sf = EadSelectLhdcSf(RequestedRate, Advertised->sampling_freq);
+        if (sf == 0) {
+            return FALSE;
+        }
     }
     if ((Advertised->frame_len_and_version & AVDTP_LHDC_FRAME_CONFIG) !=
         AVDTP_LHDC_FRAME_CONFIG) {
@@ -245,10 +319,11 @@ static NTSTATUS EadChooseSbcBitpool(const avdtp_sbc_caps_t *advertised,
 }
 
 /* Build an ordered list of valid SBC configurations for the stream format the
- * endpoint was opened with.  The rate must match exactly (no resampler) and
- * only the requested channel count is acceptable.  Candidates vary channel
- * mode, block length, subbands and allocation so a sink that advertises a
- * combination but rejects SET_CONFIGURATION gets the next one (review 3.7). */
+ * endpoint was opened with.  The codec rate must equal the stream rate or
+ * divide it (the pump decimates by that integer factor), and only the
+ * requested channel count is acceptable.  Candidates vary channel mode, block
+ * length, subbands and allocation so a sink that advertises a combination but
+ * rejects SET_CONFIGURATION gets the next one (review 3.7). */
 static ULONG EadBuildSbcCandidates(const avdtp_sbc_caps_t *advertised,
                                    ULONG RequestedRate, ULONG RequestedChannels,
                                    avdtp_sbc_caps_t *out, ULONG capacity)
@@ -270,14 +345,8 @@ static ULONG EadBuildSbcCandidates(const avdtp_sbc_caps_t *advertised,
         return 0;
     }
 
-    /* Exact rate: the pump has no resampler. */
-    if (RequestedRate == 44100u &&
-        (advertised->sampling_freq & AVDTP_SBC_SF_44100) != 0) {
-        sf = AVDTP_SBC_SF_44100;
-    } else if (RequestedRate == 48000u &&
-               (advertised->sampling_freq & AVDTP_SBC_SF_48000) != 0) {
-        sf = AVDTP_SBC_SF_48000;
-    } else {
+    sf = EadSelectSbcSf(RequestedRate, advertised->sampling_freq);
+    if (sf == 0) {
         return 0;
     }
 
@@ -1635,27 +1704,30 @@ NTSTATUS CA2dpSession::Negotiate()
 
         if (allowLdac && wantChannels == 2 &&
             (wantBits == 16 || wantBits == 24 || wantBits == 32)) {
-            uint8_t sfMask = EadLdacSfMask(wantRate);
-
             ldac = avdtp_find_ldac(&capabilities);
-            if (ldac != NULL && sfMask != 0 &&
-                (ldac->sampling_freq & sfMask) != 0) {
-                uint8_t cm = 0;
-                unsigned score = 0;
+            if (ldac != NULL) {
+                uint8_t sfMask = EadSelectLdacSf(wantRate,
+                                                 ldac->sampling_freq);
 
-                if ((ldac->channel_mode & AVDTP_LDAC_CM_STEREO) != 0) {
-                    cm = AVDTP_LDAC_CM_STEREO;
-                    score = 2;
-                } else if ((ldac->channel_mode & AVDTP_LDAC_CM_DUAL_CHANNEL) != 0) {
-                    cm = AVDTP_LDAC_CM_DUAL_CHANNEL;
-                    score = 1;
-                }
-                if (score > ldacScore) {
-                    ldacChosen.sampling_freq = sfMask;
-                    ldacChosen.channel_mode = cm;
-                    ldacSeid = candSeid;
-                    ldacScore = score;
-                    haveLdac = TRUE;
+                if (sfMask != 0) {
+                    uint8_t cm = 0;
+                    unsigned score = 0;
+
+                    if ((ldac->channel_mode & AVDTP_LDAC_CM_STEREO) != 0) {
+                        cm = AVDTP_LDAC_CM_STEREO;
+                        score = 2;
+                    } else if ((ldac->channel_mode &
+                                AVDTP_LDAC_CM_DUAL_CHANNEL) != 0) {
+                        cm = AVDTP_LDAC_CM_DUAL_CHANNEL;
+                        score = 1;
+                    }
+                    if (score > ldacScore) {
+                        ldacChosen.sampling_freq = sfMask;
+                        ldacChosen.channel_mode = cm;
+                        ldacSeid = candSeid;
+                        ldacScore = score;
+                        haveLdac = TRUE;
+                    }
                 }
             }
         }
@@ -1682,11 +1754,13 @@ NTSTATUS CA2dpSession::Negotiate()
                                                  TRUE, &cand);
                 haveCandAdv = EadBuildLhdcCandidate(lhdc, wantRate, wantBits,
                                                     FALSE, &candAdv);
-                if (haveCand) {
+                if (haveCand || haveCandAdv) {
+                    const avdtp_lhdc_caps_t *scoreCand =
+                        haveCand ? &cand : &candAdv;
                     unsigned score = 1;
 
-                    if ((cand.bitrate_and_depth & AVDTP_LHDC_DEPTH_MASK) ==
-                        AVDTP_LHDC_DEPTH_24) {
+                    if ((scoreCand->bitrate_and_depth &
+                         AVDTP_LHDC_DEPTH_MASK) == AVDTP_LHDC_DEPTH_24) {
                         score += 2;
                     }
                     if (haveCandAdv &&
@@ -1694,7 +1768,7 @@ NTSTATUS CA2dpSession::Negotiate()
                         score += 1;
                     }
                     if (!haveLhdc || score > lhdcScore) {
-                        lhdcChosen = cand;
+                        lhdcChosen = haveCand ? cand : candAdv;
                         lhdcChosenAdv = candAdv;
                         haveLhdcAdv = haveCandAdv;
                         lhdcSeid = candSeid;
@@ -1768,7 +1842,7 @@ NTSTATUS CA2dpSession::Negotiate()
         if (prefEq > EAD_LDAC_EQ_ABR || prefEq == EAD_LDAC_EQ_ABR) {
             prefEq = EAD_LDAC_EQ_HQ;
         }
-        if (wantRate == 44100u) {
+        if (ldacChosen.sampling_freq == AVDTP_LDAC_SF_44100) {
             ldacKbps = (prefEq == EAD_LDAC_EQ_HQ) ? 909u
                      : (prefEq == EAD_LDAC_EQ_SQ) ? 606u : 303u;
         } else {

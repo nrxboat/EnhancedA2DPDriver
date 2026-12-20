@@ -44,7 +44,7 @@
 | P0 | 发布链路 | 无生产签名、无安装包/服务/卸载流程；ARM64 仅声明未验证；许可与第三方署名未落地 |
 | P0 | 兼容性验证 | 仅单一机器 / 耳机 / Windows 11 26100 实测；无 Win10、多耳机、长稳测试 |
 | P1 | 驱动健壮性 | 蓝牙只启动一次、泵线程错误路径、跨线程状态同步、取消 BRB 误伤、控制设备全局单例 |
-| P2 | 编解码与协议 | 仅 SBC + LDAC；无 AVRCP / Reconfigure / GetAllCaps / Delay Report；无重采样；SBC 配置固定 |
+| P2 | 编解码与协议 | 仅 SBC + LDAC + LHDC V5；无 AVRCP / Reconfigure / Delay Report；仅整数盒式抽取（无通用/非整数重采样与上采样）；SBC 配置固定 |
 | P2 | 产品体验 | 配置不持久化到驱动、应用不驻留/不自启、应用功能与多设备选择有限、无 APO/WMI/WPP |
 | P3 | 工程卫生 | 测试无 CI、脚本硬编码路径、文档漂移、未使用子模块与临时产物 |
 
@@ -164,7 +164,7 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 ### 4.1 编解码器与扩展性
 
 - 仅 SBC + LDAC + LHDC V5（LHDC 已在 OPPO Enco Free 4 上完成 48/96/192 kHz、1000 kbps 协商/传输验证：failed=0；48/96/192 kHz 听感均正常（用户确认））；无 AAC-LC、aptX / aptX HD / aptX LL、LC3。
-- 编解码器未抽象：`m_Codec` 仅 0/1，`m_Encoder` 与 `m_Ldac` 并存于 `CAudioPump`，
+- 编解码器未抽象：`m_Codec` 为 0/1/2/3，`m_Encoder`、`m_Ldac`、`m_Lhdc` 并存于 `CAudioPump`，
   `A2dpSession::Negotiate()`、`AudioPump::TryConfigure()/EncodeOne()`、状态结构与
   应用 UI 均为 SBC/LDAC 硬编码分支；新增一个编解码器要同时改多处并扩展 IOCTL。
 
@@ -178,10 +178,17 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 
 ### 4.3 音频格式与转换
 
-- 无重采样器：Windows 流格式必须与协商格式完全一致，否则静默；
-  SBC 只支持 44.1/48 kHz，96/192 kHz 需要 LDAC/LHDC（`driver/AudioPump.cpp`、`driver/Tables.h`）。
-- 端点 8 种立体声格式（16/24-bit × 44.1/48/96/192 kHz，`driver/Tables.h`）；
-  无单声道，无 88.2/176.4 kHz。
+- 仅支持整数抽取（0.1.0.41）：协商选择与流采样率相等或可被流采样率整除（因子 2..8）
+  的最高编码采样率，编码前对每组输入帧做盒式平均（`include/pcm_resample.h`、
+  `driver/AudioPump.cpp`、`driver/A2dpSession.cpp`）。因此 192 kHz 流可落到 96 kHz
+  LDAC/LHDC 或 48 kHz SBC（4:1），96 kHz 流可落到 48 kHz SBC（2:1）；不支持上采样、
+  非整数比（如 44.1 kHz 流配仅支持 48 kHz 的耳机仍静默），盒式滤波有通带 sinc 下垂且
+  无状态/无延迟，音质不如多相 FIR；端点仍为 8 种立体声格式（16/24-bit × 44.1/48/96/192 kHz，
+  `driver/Tables.h`），无单声道，无 88.2/176.4 kHz。硬件验证（2026-12-21）：OPPO SBC
+  192 kHz→48 kHz（4:1，`failed=0 fps=375`）与 96 kHz→48 kHz（2:1，`failed=0 fps=374`）、
+  OPPO LHDC 192 kHz 原生回归（1000 kbps，`failed=0 fps=199`）、W820NB LDAC 192 kHz→96 kHz
+  （2:1，990 kbps，`failed=0 fps=750`）；`test/resample_test.c` 覆盖抽取因子、16/24/32-bit、
+  负值舍入与 32-bit 极值。
 - SBC 前 24/32→16-bit 直接截断，无舍入/抖动（`EadPcmToS16`，`driver/AudioPump.cpp:852-876`）。
 
 ### 4.4 SBC 与 ABR
@@ -309,8 +316,9 @@ PipeWire 仅作协议参考，不复制其实现。
    （`4de0b5a`）均已实现并完成构建/测试与硬件验证。
 2. **LHDC V5（4.8）已完成实现并在 OPPO Enco Free 4 上验证**：编码器子模块 + AVDTP 能力/协商 +
    5 ms Pump 路径 + 载荷头/IOCTL/应用 + 192 kHz 端点/编码器 + 扩展候选回退；实测 48/96/192 kHz、1 Mbps。
-3. **再补日常可用性**：驱动侧配置持久化（或服务/自启动）与多设备控制面（4.7 / 3.6）；
-   重采样/格式灵活性（4.3）；SBC bitpool 用满对端能力（4.4）；AVRCP 绝对音量（4.2）。
+3. **日常可用性**：驱动侧配置持久化/多设备控制面（4.7 / 3.6）与整数抽取（4.3，0.1.0.41）
+   已完成；余下为通用重采样/非整数比与 88.2 kHz 支持（4.3）、SBC bitpool 用满对端能力（4.4）、
+   AVRCP 绝对音量（4.2）。
 4. **最后产品化与能力扩展**：编解码器抽象层与 AAC/aptX（4.1）、AVDTP Reconfigure /
    Delay Report（4.2）、APO/sysfx 与 WMI/WPP（4.5）、安装器/服务/许可/签名/ARM64（2.1–2.3）、
    兼容性测试矩阵与 CI（2.4 / 5.1）。

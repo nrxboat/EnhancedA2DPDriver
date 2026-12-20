@@ -139,6 +139,8 @@ CAudioPump::CAudioPump()
     m_EncoderReady = FALSE;
     m_FrameBytes = 0;
     m_FrameSamples = 0;
+    m_StreamSamplesPerFrame = 0;
+    m_ResampleFactor = 1;
     m_Codec = 0;
     m_SbcFramesPerPacket = 1;
     m_SbcPending = 0;
@@ -573,6 +575,7 @@ BOOLEAN CAudioPump::TryConfigure()
     ULONG channels = 0;
     ULONG bitpool = 0;
     ULONG codec = 0;
+    ULONG factor = 0;
     NTSTATUS status = STATUS_SUCCESS;
     BOOLEAN configured = FALSE;
     LARGE_INTEGER now;
@@ -643,10 +646,8 @@ BOOLEAN CAudioPump::TryConfigure()
         channels = avdtp_ldac_channels(ldac->channel_mode);
         bitpool = eqmid;    /* M2PumpConfig's low byte carries the EQMID */
 
-        /* No resampler in this driver: the stream must already be the
-         * negotiated format, otherwise the stream stays silent. */
-        if (rate == 0 || rate != m_Format.nSamplesPerSec ||
-            channels != m_Format.nChannels) {
+        factor = EadDecimationFactor(m_Format.nSamplesPerSec, rate);
+        if (rate == 0 || factor == 0 || channels != m_Format.nChannels) {
             status = STATUS_UNSUCCESSFUL;
             EadDiagLdac((ULONG)status, 0, eqmid);
             goto record;
@@ -706,9 +707,12 @@ BOOLEAN CAudioPump::TryConfigure()
          * 88.2/96 kHz; libldac always takes 128 input samples per call. */
         m_LdacSamplesPerFrame = (rate >= 88200u) ? 256u : 128u;
         m_FrameSamples = LDACBT_ENC_LSU;
-        m_FrameBytes = m_FrameSamples * m_Format.nBlockAlign;
+        m_ResampleFactor = factor;
+        m_StreamSamplesPerFrame = m_FrameSamples * factor;
+        m_FrameBytes = m_StreamSamplesPerFrame * m_Format.nBlockAlign;
         if (m_FrameBytes == 0 || m_FrameBytes > sizeof(m_Pcm) ||
-            m_FrameSamples * channels > SIZEOF_ARRAY(m_Pcm)) {
+            m_FrameSamples * channels * (m_Format.wBitsPerSample / 8u) >
+                sizeof(m_Pcm)) {
             status = STATUS_INVALID_PARAMETER;
             EadDiagLdac((ULONG)status, 0, eqmid);
             goto record;
@@ -771,7 +775,8 @@ BOOLEAN CAudioPump::TryConfigure()
             status = STATUS_NOT_SUPPORTED;
             goto record;
         }
-        if (lhdcRate != m_Format.nSamplesPerSec || m_Format.nChannels != 2 ||
+        factor = EadDecimationFactor(m_Format.nSamplesPerSec, lhdcRate);
+        if (factor == 0 || m_Format.nChannels != 2 ||
             (m_Format.wBitsPerSample != 16 &&
              m_Format.wBitsPerSample != 24 &&
              m_Format.wBitsPerSample != 32)) {
@@ -880,10 +885,13 @@ BOOLEAN CAudioPump::TryConfigure()
         }
 
         m_FrameSamples = (ULONG)block;
-        m_FrameBytes = m_FrameSamples * m_Format.nBlockAlign;
+        m_ResampleFactor = factor;
+        m_StreamSamplesPerFrame = m_FrameSamples * factor;
+        m_FrameBytes = m_StreamSamplesPerFrame * m_Format.nBlockAlign;
         m_LhdcFrameBytes = m_FrameSamples * 2u * (inputBits / 8u);
         if (m_FrameBytes == 0 || m_FrameBytes > sizeof(m_Pcm) ||
-            m_FrameSamples * 2u > SIZEOF_ARRAY(m_Pcm) ||
+            m_FrameSamples * 2u * (m_Format.wBitsPerSample / 8u) >
+                sizeof(m_Pcm) ||
             m_LhdcFrameBytes > sizeof(m_LhdcPcm)) {
             m_Lhdc = NULL;
             ExFreePoolWithTag(raw, EAD_LHDC_POOLTAG);
@@ -945,12 +953,9 @@ BOOLEAN CAudioPump::TryConfigure()
     channels = (cfg.channel_mode == SBC_CM_MONO) ? 1u : 2u;
     bitpool = cfg.bitpool;
 
-    /* No resampler in this driver: the stream must already be the negotiated
-     * format, otherwise the stream stays silent (the diag records both
-     * formats, which is how a mismatch is meant to be diagnosed).  SBC is
-     * always 16-bit on the wire; EncodeOne converts 24/32-bit PCM. */
-    if (rate == 0 || rate != m_Format.nSamplesPerSec ||
-        channels != m_Format.nChannels ||
+    /* SBC is always 16-bit on the wire; EncodeOne converts 24/32-bit PCM. */
+    factor = EadDecimationFactor(m_Format.nSamplesPerSec, rate);
+    if (rate == 0 || factor == 0 || channels != m_Format.nChannels ||
         (m_Format.wBitsPerSample != 16 && m_Format.wBitsPerSample != 24 &&
          m_Format.wBitsPerSample != 32)) {
         status = STATUS_UNSUCCESSFUL;
@@ -963,10 +968,13 @@ BOOLEAN CAudioPump::TryConfigure()
     }
 
     m_FrameSamples = (ULONG)m_Encoder.nsamples;
-    m_FrameBytes = m_FrameSamples * m_Format.nBlockAlign;
+    m_ResampleFactor = factor;
+    m_StreamSamplesPerFrame = m_FrameSamples * factor;
+    m_FrameBytes = m_StreamSamplesPerFrame * m_Format.nBlockAlign;
     if (m_FrameBytes == 0 ||
         m_FrameBytes > sizeof(m_Pcm) ||
-        m_FrameSamples * channels > SIZEOF_ARRAY(m_Pcm)) {
+        m_FrameSamples * channels * (m_Format.wBitsPerSample / 8u) >
+            sizeof(m_Pcm)) {
         status = STATUS_INVALID_PARAMETER;
         goto record;
     }
@@ -1362,7 +1370,8 @@ void CAudioPump::EncodeOne()
     }
     sampleCount = m_FrameSamples * m_Format.nChannels;
     if (sampleCount == 0 ||
-        (ULONGLONG)sampleCount * (bits / 8u) > sizeof(m_Pcm)) {
+        (ULONGLONG)sampleCount * (bits / 8u) > sizeof(m_Pcm) ||
+        m_FrameBytes == 0 || m_FrameBytes > sizeof(m_Pcm)) {
         return;
     }
 
@@ -1373,8 +1382,11 @@ void CAudioPump::EncodeOne()
          * stream/codec is rejected" from "nothing reached the endpoint".  Its
          * odd harmonics also spread across the lower subbands, which is
          * useful when checking the filterbank's band mapping.  Also reachable
-         * from the control interface (TestTone config). */
-        ULONG period = (m_Format.nSamplesPerSec + 500u) / 1000u;
+         * from the control interface (TestTone config).  Generated directly
+         * at the negotiated codec rate so the resample factor does not apply. */
+        ULONG toneRate = (m_ConfiguredRate != 0) ? m_ConfiguredRate
+                                                 : m_Format.nSamplesPerSec;
+        ULONG period = (toneRate + 500u) / 1000u;
 
         EadWriteTone(pcm, sampleCount, bits, m_Format.nChannels, period,
                         &m_ToneCounter);
@@ -1387,6 +1399,13 @@ void CAudioPump::EncodeOne()
         } else {
             RtlCopyMemory(pcm, (uint8_t *)m_Buffer + offset, first);
             RtlCopyMemory(pcm + first, m_Buffer, m_FrameBytes - first);
+        }
+        /* Integer decimation when the stream runs faster than the codec
+         * (e.g. 192 kHz stream -> 96 kHz LDAC/LHDC or 48 kHz SBC).  The
+         * decimated frame occupies the first m_FrameSamples frames of m_Pcm. */
+        if (m_ResampleFactor > 1u) {
+            EadDecimatePcm(pcm, m_FrameSamples, m_Format.nChannels, bits,
+                           m_ResampleFactor);
         }
     }
 

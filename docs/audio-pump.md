@@ -6,7 +6,10 @@ audio clean through the headset.**  The long crackle hunt (CRC 0.1.0.16, pacing
 the sections at the end.  **0.1.0.23 adds LDAC** (libldac in the kernel,
 LDAC-first AVDTP negotiation with SBC fallback) — **verified on hardware
 2026-12-20**: LDAC 44.1 kHz STEREO, 909 kbps HQ, 673-byte packets, audio
-confirmed normal by the user.
+confirmed normal by the user.  **0.1.0.41 adds integer decimation** for
+higher-rate KS streams (verified on hardware 2026-12-21: OPPO SBC 192 kHz
+stream → 48 kHz 4:1, 96 kHz → 48 kHz 2:1; LHDC 192 kHz exact regression;
+W820NB LDAC 192 kHz → 96 kHz 2:1, 990 kbps, `failed=0`).
 
 This is the last software piece between a WASAPI client and the headset: the
 SBC codec and the media packetiser are now compiled **into the kernel driver**
@@ -41,15 +44,18 @@ CMiniportWaveRTStream position engine  ── QueryLinearPosition() ─┐
   of `QueryLinearPosition()`, so the client's accounting and the encoded audio
   cannot drift. 1 ms polling keeps the latency of that coupling below one frame
   period (≈2.9 ms at 44.1 kHz, 16 blocks × 8 subbands).
-- **No resampler.** The stream format must equal the negotiated SBC
-  configuration (rate, channel count, 16-bit).  The endpoint therefore
-  advertises **exactly 44.1 kHz / stereo / 16-bit** (`driver/Tables.h`) — the
-  format the session negotiates.  An earlier revision advertised 44.1-48 kHz
-  and mono as well; the engine then chose 48 kHz while AVDTP had negotiated
-  44.1 kHz, and the pump (correctly) refused to send: silence
-  (`M2PumpStatus 0xC0000001`, `M2PumpStream 0xBB800210` vs
-  `M2PumpConfig 0xAC440234`).  If the codec path ever supports another rate,
-  the pin table and the session's preference order must change together.
+- **Integer decimation, not a general resampler.** The endpoint advertises
+  stereo 16/24-bit at 44.1/48/96/192 kHz (`driver/Tables.h`).  Negotiation
+  picks a codec rate equal to the stream rate when possible, otherwise the
+  highest advertised codec rate that divides the stream rate (e.g. 192 kHz
+  stream → 96 kHz LDAC/LHDC or 48 kHz SBC; 96 kHz stream → 48 kHz SBC).  The
+  pump averages each group of `factor` input frames (boxcar) before encoding;
+  factors 2..8 are supported.  A stream rate that no advertised codec rate
+  divides (for example 44.1 kHz into a 48 kHz-only sink) is refused and stays
+  silent rather than sending nonsense.  The boxcar is deliberately simple: it
+  has a sinc droop in the passband and modest alias rejection, but no
+  floating point, no state across frames, and no latency.  Channels must
+  match the negotiated configuration (stereo).
 - **The position engine is time-based, not DMA-based.** If the client
   underruns, the pump still reads the buffer at the timeline rate and encodes
   whatever is there. There is no write pointer to detect an underrun; adding
@@ -117,10 +123,12 @@ How to read a silent test:
 
 - `M2PumpStatus = 0xC00000BB` (`STATUS_NOT_SUPPORTED`) → the negotiated SBC
   configuration could not be mapped (capability masks not single-bit).
-- `M2PumpStatus = 0xC0000001` (`STATUS_UNSUCCESSFUL`) → **stream format
-  differs from the negotiated SBC**; compare `M2PumpStream` with `M2PumpConfig`.
-  This is the "client rendered at 48 kHz while the sink negotiated 44.1 kHz"
-  case the driver cannot fix without a resampler.
+- `M2PumpStatus = 0xC0000001` (`STATUS_UNSUCCESSFUL`) → **stream format is
+  incompatible with the negotiated codec** (rate not equal to and not an
+  integer multiple of the codec rate, channel mismatch, or unsupported bit
+  depth); compare `M2PumpStream` with `M2PumpConfig`.  For example a 44.1 kHz
+  stream into a sink that only advertises 48 kHz cannot be matched by integer
+  decimation.
 - `M2PumpStatus = 0xC00000A3` (`STATUS_DEVICE_NOT_READY`) → the pump is alive
   but the session was not streaming at the last check (renegotiation in
   progress); it retries every 200 ms.

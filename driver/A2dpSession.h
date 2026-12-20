@@ -14,12 +14,15 @@
  *     -> idle: service delay reports / remote teardown
  *
  * The session negotiates the best codec the sink advertises for our endpoint
- * PCM format (16/24-bit x 44.1/48/96/192 kHz stereo): LDAC, then LHDC V5, then
- * SBC, and keeps the chosen configuration so the audio pump and the
- * negotiation cannot disagree.
+ * PCM format (16/24-bit x 44.1/48/96/192 kHz stereo): LDAC and LHDC V5 are
+ * the same primary tier (ordered by configured target bitrate), then SBC as
+ * the fallback, and keeps the chosen configuration so the audio pump and the
+ * negotiation cannot disagree.  A codec rate equal to the stream rate is
+ * preferred; otherwise the highest advertised rate that divides the stream
+ * rate is selected and the pump decimates by that integer factor.
  * All idle audio sink SEPs are queried (GET_CAPABILITIES) because a sink
- * usually exposes one SEP per codec; SET_CONFIGURATION tries LDAC first,
- * then LHDC V5, then SBC if the sink rejects the earlier choice.
+ * usually exposes one SEP per codec; SET_CONFIGURATION tries the primary
+ * codecs in tier order, then SBC if the sink rejects the earlier choices.
  *
  * Everything runs at PASSIVE_LEVEL except the port's indication callback,
  * which only sets events.
@@ -32,6 +35,7 @@
 #include "BthTransport.h"
 #include "BthDiag.h"
 #include <avdtp.h>
+#include <pcm_resample.h>
 
 /* AVDTP response timeout per request.  The spec's signalling procedures
  * expect an answer well inside this; a miss means the peer or the stack is

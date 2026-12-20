@@ -16,10 +16,11 @@
  * never touches the buffer ahead of the position the stream reports as played,
  * so what the client believes was consumed and what was encoded cannot drift.
  *
- * Rate/format matching: the stream format must equal the negotiated SBC
- * configuration (sample rate, channel count, 16-bit).  There is no resampler
- * in this driver; a mismatch leaves the stream silent rather than sending
- * nonsense.  The endpoint advertises only formats the codec can carry.
+ * Rate/format matching: the codec rate must equal the stream rate or divide
+ * it by an integer factor (2..8); the pump decimates by that factor with a
+ * boxcar average before encoding.  A rate that cannot be matched leaves the
+ * stream silent rather than sending nonsense.  Channels must match, and SBC
+ * always takes 16-bit PCM (24/32-bit stream input is converted).
  *===========================================================================*/
 
 #ifndef _EAD_AUDIOPUMP_H_
@@ -110,8 +111,10 @@ private:
     sbc_encoder_t          m_Encoder;
     a2dp_media_t           m_Media;
     BOOLEAN                m_EncoderReady;
-    ULONG                  m_FrameBytes;     /* PCM bytes per encode call */
-    ULONG                  m_FrameSamples;   /* PCM samples/ch per encode call */
+    ULONG                  m_FrameBytes;     /* input stream bytes per encode call */
+    ULONG                  m_FrameSamples;   /* output PCM samples/ch per encode call */
+    ULONG                  m_StreamSamplesPerFrame; /* input samples/ch per call */
+    ULONG                  m_ResampleFactor; /* input samples per output sample (1/2/4...) */
     ULONG                  m_Codec;          /* 0 = SBC, 1 = LDAC */
     ULONG                  m_SbcFramesPerPacket; /* 1 or 2 complete SBC frames */
     ULONG                  m_SbcPending;      /* first frame buffered for a pair */
