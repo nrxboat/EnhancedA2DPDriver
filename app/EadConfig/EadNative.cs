@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.Win32.SafeHandles;
@@ -99,9 +100,31 @@ internal static class EadNative
         out EadConfigData lpOutBuffer, uint nOutBufferSize,
         out uint lpBytesReturned, IntPtr lpOverlapped);
 
-    private static SafeFileHandle Open()
+    // Per-FDO control devices are named \\.\EadCtl, \\.\EadCtl1, ...
+    // (the first adapter keeps the historical name).  Enumerate the names
+    // that currently exist so a second paired headset's settings/status stay
+    // reachable; gaps are possible after a device removal, hence the scan.
+    public static List<string> EnumerateDevicePaths()
     {
-        SafeFileHandle h = CreateFileW(DevicePath, GenericRead | GenericWrite,
+        var paths = new List<string>();
+        for (int i = 0; i < 32; i++)
+        {
+            string path = i == 0 ? DevicePath : $@"\\.\EadCtl{i}";
+            SafeFileHandle h = CreateFileW(path, GenericRead | GenericWrite,
+                                           FileShareRead | FileShareWrite, IntPtr.Zero,
+                                           OpenExisting, FileAttributeNormal, IntPtr.Zero);
+            if (!h.IsInvalid)
+            {
+                paths.Add(path);
+            }
+            h.Dispose();
+        }
+        return paths;
+    }
+
+    private static SafeFileHandle Open(string path)
+    {
+        SafeFileHandle h = CreateFileW(path, GenericRead | GenericWrite,
                                        FileShareRead | FileShareWrite, IntPtr.Zero,
                                        OpenExisting, FileAttributeNormal, IntPtr.Zero);
         if (h.IsInvalid)
@@ -113,9 +136,11 @@ internal static class EadNative
         return h;
     }
 
-    public static EadStatusData GetStatus()
+    public static EadStatusData GetStatus() => GetStatus(DevicePath);
+
+    public static EadStatusData GetStatus(string path)
     {
-        using SafeFileHandle h = Open();
+        using SafeFileHandle h = Open(path);
         uint size = (uint)Marshal.SizeOf<EadStatusData>();
         if (!DeviceIoControlStatus(h, IoctlGetStatus, IntPtr.Zero, 0,
                                    out EadStatusData st, size, out _, IntPtr.Zero))
@@ -130,9 +155,11 @@ internal static class EadNative
         return st;
     }
 
-    public static EadConfigData GetConfig()
+    public static EadConfigData GetConfig() => GetConfig(DevicePath);
+
+    public static EadConfigData GetConfig(string path)
     {
-        using SafeFileHandle h = Open();
+        using SafeFileHandle h = Open(path);
         uint size = (uint)Marshal.SizeOf<EadConfigData>();
         if (!DeviceIoControlConfig(h, IoctlGetConfig, IntPtr.Zero, 0,
                                    out EadConfigData cfg, size, out _, IntPtr.Zero))
@@ -147,11 +174,13 @@ internal static class EadNative
         return cfg;
     }
 
-    public static EadConfigData SetConfig(EadConfigData cfg)
+    public static EadConfigData SetConfig(EadConfigData cfg) => SetConfig(cfg, DevicePath);
+
+    public static EadConfigData SetConfig(EadConfigData cfg, string path)
     {
         cfg.Size = (uint)Marshal.SizeOf<EadConfigData>();
         cfg.Version = IoctlVersion;
-        using SafeFileHandle h = Open();
+        using SafeFileHandle h = Open(path);
         if (!DeviceIoControlSetConfig(h, IoctlSetConfig, ref cfg, cfg.Size,
                                       out EadConfigData outCfg, cfg.Size, out _, IntPtr.Zero))
         {

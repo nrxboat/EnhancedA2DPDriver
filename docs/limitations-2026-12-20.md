@@ -31,7 +31,7 @@
 > **2026-12-20 P1 第二批修复（代码已完成，待硬件验证）**：
 > 3.1 `CA2dpSession` 在每次协商前重试 `CA2dpBthTransport::Initialize`（蓝牙未就绪不再永久失效，外层 2 s 退避）；
 > 3.5 `SubmitBrb` 超时后取消该单个 IRP 并等待其完成，不再无限静默等待；
-> 3.6 控制设备按 FDO 实例化（首个保留 `\.\EadCtl`，其余 `\.\EadCtl<N>`，移除全局单例与无锁竞态；应用多设备选择仍属 P2）；
+> 3.6 控制设备按 FDO 实例化（首个保留 `\\.\EadCtl`，其余 `\.\EadCtl<N>`，移除全局单例与无锁竞态；应用多设备选择仍属 P2）；
 > 3.8 `RequestResponse` 在协商等待期间应答 peer command（DELAY_REPORT→ACCEPT、CLOSE/ABORT→ACCEPT 并中止等待、未知→GENERAL_REJECT）。
 > `build-driver.bat` / `-diag` / `build-analyze.bat` 与全部用户态测试通过。
 
@@ -163,7 +163,7 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 
 ### 4.1 编解码器与扩展性
 
-- 仅 SBC + LDAC + LHDC V5（LHDC 硬件验证待 LHDC V5 耳机）；无 AAC-LC、aptX / aptX HD / aptX LL、LC3。
+- 仅 SBC + LDAC + LHDC V5（LHDC 已在 OPPO Enco Free 4 上完成协商/传输验证：48 kHz / 400 kbps，failed=0；听感确认待反馈）；无 AAC-LC、aptX / aptX HD / aptX LL、LC3。
 - 编解码器未抽象：`m_Codec` 仅 0/1，`m_Encoder` 与 `m_Ldac` 并存于 `CAudioPump`，
   `A2dpSession::Negotiate()`、`AudioPump::TryConfigure()/EncodeOne()`、状态结构与
   应用 UI 均为 SBC/LDAC 硬编码分支；新增一个编解码器要同时改多处并扩展 IOCTL。
@@ -200,7 +200,8 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 ### 4.6 单流、单设备
 
 - `ValidateStreamCreate` 仅允许一个已打开流（`driver/MiniportWaveRT.cpp:797-801`）；
-  控制面为全局单例（见 3.6），不支持多耳机并发或应用选择设备。
+  控制面已按 FDO 实例化（3.6）；应用会枚举所有 `\\.\EadCtl<N>` 并下发配置、优先显示
+  正在传输的设备，但还不支持多耳机同时播放或按耳机名称选择设备。
 
 ### 4.7 设置持久化与配置应用
 
@@ -253,7 +254,10 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 2 字节载荷头 + RTP 打包、码率实时切换；`EAD_CONFIG.LhdcQuality` 与
 `EAD_STATUS.LhdcQualityInUse`（使用保留槽位，结构大小不变）；应用支持“仅 LHDC V5”
 与质量档 AUTO/400/500/900/1000；用户态测试覆盖能力字节、SET_CONFIGURATION、媒体包与
-编码器编码/码率切换。硬件验证需要 LHDC V5 耳机（当前 EDIFIER W820NB 双金标版不支持 LHDC）。
+编码器编码/码率切换。2026-12-21 在 OPPO Enco Free 4 上硬件验证：自动模式协商到 LHDC V5
+（48 kHz / 24-bit PCM 输入 / 400 kbps，耳机声明的上限为 400 kbps），`failed=0`，稳态
+199 帧/秒、发送平均约 288 µs；听感确认待用户反馈。旧 EDIFIER W820NB 节点仍占用
+`\\.\EadCtl`，OPPO 节点为 `\\.\EadCtl1`，应用已改为枚举全部控制设备并优先显示正在传输的设备。
 
 **可行性**：编码器已有可移植 C99 实现 `WillyBilly06/LHDC-V5-Encoder`（commit
 `3f9d198`，Apache-2.0；`lhdcv5_fft.c` 另含 KISS FFT BSD-3-Clause），为 AOSP Rust

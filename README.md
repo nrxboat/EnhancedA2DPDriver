@@ -188,7 +188,7 @@ pnputil /add-driver EadA2dp.inf /install
 | **M1** | 驱动能在 BTHENUM 上赢得设备节点，注册出 Wave + Topology 端点 | ✅ 2026-10-23 硬件通过 |
 | **M2a** | AVDTP 会话：发现 → 能力 → 配置 → OPEN → 传输通道 → START | ✅ 2026-10-24 硬件通过 |
 | **M2c** | 音频泵：WaveRT 缓冲 → SBC 编码 → RTP 打包 → L2CAP 发送 | ✅ 2026-12-20 硬件出声（0.1.0.19，无破音）；0.1.0.20 补 R5 流生命周期 + 默认 JOINT_STEREO；0.1.0.22 修首次启动对齐 |
-| **M3** | LDAC / LHDC V5 / AAC 等扩展编解码器 | ✅ LDAC 2026-12-20 硬件验证通过（0.1.0.23：44.1 kHz/909 kbps HQ，673 字节封包，声音正常）；✅ LHDC V5 已实现（0.1.0.31：子模块 + AVDTP 能力/协商 + 5 ms Pump 路径 + 2 字节载荷头 + IOCTL/应用，自动优先级 LDAC → LHDC → SBC），硬件验证待 LHDC V5 耳机；AAC 等待做 |
+| **M3** | LDAC / LHDC V5 / AAC 等扩展编解码器 | ✅ LDAC 2026-12-20 硬件验证通过（0.1.0.23：44.1 kHz/909 kbps HQ，673 字节封包，声音正常）；✅ LHDC V5 已实现（0.1.0.31：子模块 + AVDTP 能力/协商 + 5 ms Pump 路径 + 2 字节载荷头 + IOCTL/应用，自动优先级 LDAC → LHDC → SBC）；2026-12-21 在 OPPO Enco Free 4 上硬件协商/传输通过（48 kHz / 24-bit PCM / 400 kbps，failed=0，稳态 199 fps），听感确认待反馈；AAC 等待做 |
 | **M3b** | 配置应用与控制接口（0.1.0.24）：控制设备 + IOCTL（GET_STATUS/GET_CONFIG/SET_CONFIG）、编码器偏好/LDAC 质量/测试音、每秒状态轮询 | ✅ 2026-12-20 硬件验证通过：免管理员打开控制设备、SQ 实时切换、测试音、SBC↔自动切换、配置持久化；`docs/config-app.md` |
 | **M3c** | 高规格端点（0.1.0.25/0.1.0.26/0.1.0.29）：16/24-bit × 44.1/48/96 kHz，流格式驱动 LDAC/SBC 协商（96k LDAC 990 kbps） | ✅ 2026-12-20 硬件验证通过：16-bit 96 kHz、24-bit 96 kHz / 48 kHz LDAC 990 kbps 声音正常；0.1.0.26 补齐 `DataRangeIntersection` 使 24-bit 格式可选；0.1.0.29 去掉耳机不支持的 88.2 kHz、空闲状态流格式上报和脚本健壮性修复（`docs/audio-pump.md`） |
 | **M4** | 低延迟调优、自适应码率、多设备并发 | 🟡 LDAC ABR 自动升降档已验证（0.1.0.27）；0.1.0.30 SBC 每包 2 帧已验证（247 字节包，SendMax 8704→217 µs，48 kHz 爆音消失）；多设备并发待做 |

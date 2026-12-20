@@ -1,6 +1,8 @@
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
@@ -20,6 +22,8 @@ public sealed partial class MainWindow : Window
     private bool _pushedInitial;
     private bool _suppressSettingEvents;
     private bool _windowSized;
+    private string? _activeCtlPath;
+    private int _ctlCount;
 
     public MainWindow()
     {
@@ -248,8 +252,11 @@ public sealed partial class MainWindow : Window
         if (connected)
         {
             ConnectionDot.Fill = SuccessBrush();
-            DeviceStatusText.Text = "已连接驱动控制设备";
-            ToolTipService.SetToolTip(ConnectionPill, "控制设备：" + EadNative.DevicePath);
+            DeviceStatusText.Text = _ctlCount > 1
+                ? $"已连接驱动控制设备（{_ctlCount}）"
+                : "已连接驱动控制设备";
+            ToolTipService.SetToolTip(ConnectionPill,
+                "当前设备：" + (_activeCtlPath ?? EadNative.DevicePath));
         }
         else
         {
@@ -265,12 +272,48 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            EadStatusData st = EadNative.GetStatus();
+            List<string> paths = EadNative.EnumerateDevicePaths();
+            if (paths.Count == 0)
+            {
+                throw new InvalidOperationException("未找到驱动控制设备");
+            }
+
+            var entries = new List<(string Path, EadStatusData Status)>();
+            foreach (string path in paths)
+            {
+                try
+                {
+                    entries.Add((path, EadNative.GetStatus(path)));
+                }
+                catch
+                {
+                    // The device may have gone away between enumeration and the
+                    // query; skip it and keep the remaining adapters.
+                }
+            }
+            if (entries.Count == 0)
+            {
+                throw new InvalidOperationException("未找到驱动控制设备");
+            }
+            _ctlCount = entries.Count;
+
+            // Follow the adapter that is actually streaming; otherwise keep
+            // the previously selected one; otherwise prefer the adapter with
+            // the most negotiation attempts (the most recently used headset).
+            var chosen = entries.FirstOrDefault(e => e.Status.Streaming != 0);
+            if (chosen.Path == null)
+            {
+                chosen = entries.FirstOrDefault(e => e.Path == _activeCtlPath);
+            }
+            if (chosen.Path == null)
+            {
+                chosen = entries.OrderByDescending(e => e.Status.Attempts).First();
+            }
+            _activeCtlPath = chosen.Path;
 
             if (!_connected)
             {
                 _connected = true;
-                SetConnectionState(true, null);
                 if (!_pushedInitial)
                 {
                     _pushedInitial = true;
@@ -280,16 +323,25 @@ public sealed partial class MainWindow : Window
                     {
                         ApplyInfoBar.IsOpen = false;
                     }
-                    st = EadNative.GetStatus();
+                    try
+                    {
+                        chosen.Status = EadNative.GetStatus(chosen.Path);
+                    }
+                    catch
+                    {
+                        // Keep the status we already read.
+                    }
                 }
             }
 
-            UpdateStatus(st);
+            SetConnectionState(true, null);
+            UpdateStatus(chosen.Status);
         }
         catch (Exception ex)
         {
             _connected = false;
             _pushedInitial = false;
+            _ctlCount = 0;
             SetConnectionState(false, ex.Message);
             ClearDynamicValues();
         }
@@ -381,23 +433,48 @@ public sealed partial class MainWindow : Window
                 LhdcQuality = (uint)Math.Clamp(LhdcQualityCombo.SelectedIndex, 0, 4),
                 TestTone = TestToneSwitch.IsOn ? 1u : 0u,
             };
-            EadConfigData result = EadNative.SetConfig(cfg);
+            List<string> paths = EadNative.EnumerateDevicePaths();
+            if (paths.Count == 0)
+            {
+                throw new InvalidOperationException("未找到驱动控制设备");
+            }
+            EadConfigData? result = null;
+            int applied = 0;
+            Exception? lastError = null;
+            foreach (string path in paths)
+            {
+                try
+                {
+                    EadConfigData r = EadNative.SetConfig(cfg, path);
+                    result ??= r;
+                    applied++;
+                }
+                catch (Exception ex)
+                {
+                    lastError = ex;
+                }
+            }
+            if (result == null)
+            {
+                throw lastError ?? new InvalidOperationException("设置下发失败");
+            }
+            EadConfigData final = result.Value;
 
-            _settings.PreferredCodec = result.PreferredCodec switch
+            _settings.PreferredCodec = final.PreferredCodec switch
             {
                 1 => "sbc",
                 2 => "ldac",
                 3 => "lhdc",
                 _ => "auto",
             };
-            _settings.LdacQuality = result.LdacEqmid switch
+            _settings.LdacQuality = final.LdacEqmid switch
             {
                 1 => "sq",
                 2 => "mq",
                 3 => "abr",
                 _ => "hq",
             };
-            _settings.LhdcQuality = result.LhdcQuality switch
+            _settings.LhdcQuality = final.LhdcQuality switch
             {
                 1 => "400",
                 2 => "500",
@@ -405,10 +482,11 @@ public sealed partial class MainWindow : Window
                 4 => "1000",
                 _ => "auto",
             };
-            _settings.TestTone = result.TestTone != 0;
+            _settings.TestTone = final.TestTone != 0;
             _settings.Save();
 
-            message = $"首选编码器：{PreferredName(result.PreferredCodec)}；LDAC 质量：{QualityName(result.LdacEqmid)}；LHDC 质量：{LhdcQualityName(result.LhdcQuality)}；测试音：{(result.TestTone != 0 ? "开" : "关")}";
+            string scope = applied > 1 ? $"（已应用到 {applied} 个控制设备）" : "";
+            message = $"首选编码器：{PreferredName(final.PreferredCodec)}；LDAC 质量：{QualityName(final.LdacEqmid)}；LHDC 质量：{LhdcQualityName(final.LhdcQuality)}；测试音：{(final.TestTone != 0 ? "开" : "关")}{scope}";
             return true;
         }
         catch (Exception ex)

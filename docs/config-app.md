@@ -16,6 +16,10 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
 
 - 设备在 PnP `IRP_MN_REMOVE_DEVICE` 时注销符号链接并删除；控制设备持有一份
   `CAdapterCommon` 引用，移除时先拆除控制设备再释放 adapter common。
+- 每个 FDO 一个控制设备：首个实例占用 `\\.\EadCtl`，后续实例为 `\\.\EadCtl1`、
+  `\\.\EadCtl2`……（P1 3.6）。应用会枚举当前存在的全部控制设备，把配置下发到
+  所有设备，并优先显示正在传输（`Streaming=1`）的设备状态；空闲时保留上次选择，
+  首次则选择 `Attempts` 最大的（最近使用过的）设备。
 - `DriverEntry` 在 `PcInitializeAdapterDriver` 之后保存 PortCls 原先的
   `IRP_MJ_CREATE` / `IRP_MJ_CLEANUP` / `IRP_MJ_CLOSE` / `IRP_MJ_DEVICE_CONTROL`
   分发函数，并用包装函数替换：只有控制设备的请求由本模块处理，其他设备对象

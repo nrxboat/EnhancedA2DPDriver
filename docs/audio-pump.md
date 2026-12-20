@@ -754,5 +754,9 @@ the Bluetooth codec: the driver encodes that PCM into LDAC at 909 kbps.
   `test/lhdc_test.c` (static context, 48k/16 400k, 96k/24 1000k, mid-stream
   bitrate switch, 96 kHz cap), AVDTP LHDC capability/SET_CONFIGURATION byte
   literals (`test/avdtp_ldac_test.c`), and LHDC media packet byte literals
-  (`test/a2dp_media_test.c`) pass.  **Hardware validation needs an LHDC V5
-  headset** (the W820NB does not support LHDC).
+  (`test/a2dp_media_test.c`) pass.  **Hardware 2026-12-21 (OPPO Enco Free 4):**
+  negotiated LHDC V5 at 48 kHz / 24-bit PCM input / 400 kbps (the headset's
+  advertised max), `failed=0`, steady 199 frames/s, send avg ~288 µs; audible
+  confirmation pending user feedback.  Note: with two paired A2DP nodes the
+  first adapter owns `\\.\EadCtl` and later ones `\\.\EadCtl<N>`; the app now
+  enumerates all and prefers the streaming device.

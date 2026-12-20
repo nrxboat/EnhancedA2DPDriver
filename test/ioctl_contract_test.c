@@ -6,8 +6,10 @@
  *
  * Usage:
  *   ioctl_contract_test.exe                 prints sizes / IOCTL values
- *   ioctl_contract_test.exe --live          GET_CONFIG + GET_STATUS
- *   ioctl_contract_test.exe --set P E T [Q] SET_CONFIG(pref, eqmid, tone[, lhdcq])
+ *   ioctl_contract_test.exe --live [N]      GET_CONFIG + GET_STATUS (N = EadCtlN suffix)
+ *   ioctl_contract_test.exe --probe         list existing \\.\EadCtl[0..8] devices
+ *   ioctl_contract_test.exe --set P E T [Q] [N]
+ *                                           SET_CONFIG(pref, eqmid, tone[, lhdcq[, dev]])
  *===========================================================================*/
 
 #include <windows.h>
@@ -41,13 +43,15 @@ static void test_contract(void)
     CHECK(IOCTL_EAD_GET_CONFIG == 0x00226008u, "GET_CONFIG CTL_CODE drifted");
 }
 
+static const char *g_ctl_path = EAD_IOCTL_WIN32_PATH;
+
 static HANDLE open_ctl(void)
 {
-    HANDLE h = CreateFileA(EAD_IOCTL_WIN32_PATH, GENERIC_READ | GENERIC_WRITE,
+    HANDLE h = CreateFileA(g_ctl_path, GENERIC_READ | GENERIC_WRITE,
                            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
-        printf("open %s failed: %lu\n", EAD_IOCTL_WIN32_PATH, GetLastError());
+        printf("open %s failed: %lu\n", g_ctl_path, GetLastError());
         return INVALID_HANDLE_VALUE;
     }
     return h;
@@ -126,8 +130,32 @@ int main(int argc, char **argv)
 {
     test_contract();
 
-    if (argc > 1 && strcmp(argv[1], "--live") == 0) {
-        HANDLE h = open_ctl();
+    if (argc > 1 && strcmp(argv[1], "--probe") == 0) {
+        int i;
+        for (i = 0; i <= 8; i++) {
+            char path[64];
+            HANDLE h;
+            if (i == 0) snprintf(path, sizeof(path), "\\\\.\\EadCtl");
+            else snprintf(path, sizeof(path), "\\\\.\\EadCtl%d", i);
+            g_ctl_path = path;
+            h = open_ctl();
+            if (h != INVALID_HANDLE_VALUE) {
+                printf("probe: %s OK\n", path);
+                CloseHandle(h);
+            }
+        }
+    } else if (argc > 1 && strcmp(argv[1], "--live") == 0) {
+        HANDLE h;
+        static char pbuf[64];
+        if (argc > 2) {
+            if (argv[2][0] >= '0' && argv[2][0] <= '9') {
+                snprintf(pbuf, sizeof(pbuf), "\\\\.\\EadCtl%d", atoi(argv[2]));
+                g_ctl_path = pbuf;
+            } else {
+                g_ctl_path = argv[2];
+            }
+        }
+        h = open_ctl();
         if (h != INVALID_HANDLE_VALUE) {
             get_config(h);
             get_status(h);
@@ -136,7 +164,13 @@ int main(int argc, char **argv)
             failures++;
         }
     } else if (argc > 1 && strcmp(argv[1], "--set") == 0 && argc >= 5) {
-        HANDLE h = open_ctl();
+        static char sbuf[64];
+        HANDLE h;
+        if (argc >= 7) {
+            snprintf(sbuf, sizeof(sbuf), "\\\\.\\EadCtl%d", atoi(argv[6]));
+            g_ctl_path = sbuf;
+        }
+        h = open_ctl();
         if (h != INVALID_HANDLE_VALUE) {
             set_config(h, (unsigned)atoi(argv[2]), (unsigned)atoi(argv[3]),
                        (argc >= 6) ? (unsigned)atoi(argv[5]) : 0u,
