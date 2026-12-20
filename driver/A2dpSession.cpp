@@ -235,6 +235,7 @@ CA2dpSession::CA2dpSession()
 {
     m_Transport = NULL;
     m_Fdo = NULL;
+    m_Pdo = NULL;
     m_Adapter = NULL;
     m_Thread = NULL;
     KeInitializeSpinLock(&m_StateLock);
@@ -363,13 +364,15 @@ ULONG CA2dpSession::StreamBits() const
 
 NTSTATUS CA2dpSession::Initialize(_In_ CA2dpBthTransport *Transport,
                                   _In_ PDEVICE_OBJECT Fdo,
+                                  _In_ PDEVICE_OBJECT Pdo,
                                   _In_opt_ CAdapterCommon *Adapter)
 {
-    if (Transport == NULL || Fdo == NULL) {
+    if (Transport == NULL || Fdo == NULL || Pdo == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
     m_Transport = Transport;
     m_Fdo = Fdo;
+    m_Pdo = Pdo;
     m_Adapter = Adapter;
     return STATUS_SUCCESS;
 }
@@ -590,13 +593,18 @@ void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut)
     /* Stage 1 (session start) is recorded by the adapter before it creates
      * this thread, so a thread-creation failure is visible too. */
 
-    /* The adapter acquired the BRB interface before starting this thread. */
-    EadDiagRecord(EAD_DIAG_TRANSPORT_INIT,
-                     m_Transport->IsReady() ? STATUS_SUCCESS : STATUS_DEVICE_NOT_READY,
-                     0, 0);
+    /* The adapter tries the BRB interface in StartDevice, but the radio may
+     * not be ready yet (boot / reconnect).  Retry it here on every attempt;
+     * the outer loop backs off 2 s while audio is still requested. */
     if (!m_Transport->IsReady()) {
-        status = STATUS_DEVICE_NOT_READY;
-        goto done;
+        status = m_Transport->Initialize(m_Fdo, m_Pdo);
+        EadDiagRecord(EAD_DIAG_TRANSPORT_INIT, status,
+                      (ULONG)(ULONG_PTR)m_Pdo, 0);
+        if (!NT_SUCCESS(status)) {
+            goto done;
+        }
+    } else {
+        EadDiagRecord(EAD_DIAG_TRANSPORT_INIT, STATUS_SUCCESS, 0, 0);
     }
 
     /* The address property belongs to the enumerator-created device, so it is
@@ -1221,11 +1229,48 @@ NTSTATUS CA2dpSession::RequestResponse(_In_ uint8_t ExpectedSignal,
             return status;
         }
 
+    if (type == AVDTP_MSG_COMMAND) {
+        /* A peer command arrived while we are waiting for our own response.
+         * Answer it per AVDTP instead of silently dropping it (review 3.8):
+         * DELAY_REPORT -> ACCEPT, CLOSE/ABORT -> ACCEPT (and stop waiting),
+         * anything else -> GENERAL_REJECT. */
+        uint8_t reply[AVDTP_HDR_LEN];
+        avdtp_signal_id_t replySignal;
+        avdtp_msg_type_t replyType;
+
+        if (signal == AVDTP_SIG_CLOSE || signal == AVDTP_SIG_ABORT) {
+            uint8_t seid = 0;
+
+            if (payloadLength >= 1) {
+                seid = (uint8_t)((Payload[0] >> 2) & 0x3Fu);
+            }
+            if (seid >= 1 && seid <= 62 &&
+                avdtp_build_header(reply, sizeof(reply), tl, AVDTP_PKT_SINGLE,
+                                   AVDTP_MSG_RESPONSE_ACCEPT,
+                                   (avdtp_signal_id_t)signal) == 0) {
+                (void)m_Transport->Send(m_Signalling, reply, AVDTP_HDR_LEN);
+            }
+            return STATUS_CANCELLED;
+        }
+        if (signal == AVDTP_SIG_DELAY_REPORT) {
+            replySignal = AVDTP_SIG_DELAY_REPORT;
+            replyType = AVDTP_MSG_RESPONSE_ACCEPT;
+        } else {
+            replySignal = (avdtp_signal_id_t)signal;
+            replyType = AVDTP_MSG_GENERAL_REJECT;
+        }
+        if (avdtp_build_header(reply, sizeof(reply), tl, AVDTP_PKT_SINGLE,
+                               replyType, replySignal) == 0) {
+            (void)m_Transport->Send(m_Signalling, reply, AVDTP_HDR_LEN);
+        }
+        continue;
+    }
+
     if (signal != ExpectedSignal ||
         tl != ExpectedTl ||
         (type != AVDTP_MSG_RESPONSE_ACCEPT && type != AVDTP_MSG_RESPONSE_REJECT))
     {
-        continue;   /* not our response: a late/reordered one, or a peer command */
+        continue;   /* late/reordered response, or not a response */
     }
 
         if (type == AVDTP_MSG_RESPONSE_REJECT) {

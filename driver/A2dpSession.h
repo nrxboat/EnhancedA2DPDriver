@@ -82,6 +82,7 @@ public:
      * common); the session only uses them.  `Adapter` supplies the user's
      * preferred-codec configuration (may be NULL for defaults). */
     NTSTATUS Initialize(_In_ CA2dpBthTransport *Transport, _In_ PDEVICE_OBJECT Fdo,
+                        _In_ PDEVICE_OBJECT Pdo,
                         _In_opt_ CAdapterCommon *Adapter);
 
     NTSTATUS Start();
@@ -173,6 +174,7 @@ private:
 
     CA2dpBthTransport   *m_Transport;
     PDEVICE_OBJECT       m_Fdo;
+    PDEVICE_OBJECT       m_Pdo;
     CAdapterCommon      *m_Adapter;
     PETHREAD             m_Thread;
     KEVENT               m_StopEvent;

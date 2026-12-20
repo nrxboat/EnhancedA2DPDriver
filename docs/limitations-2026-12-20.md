@@ -27,6 +27,13 @@
 > 3.9 `bufferDurationMs` 64 位计算与空闲循环忽略超大 peer 命令。
 > `build-driver.bat` / `-diag` / `build-analyze.bat` 与全部用户态测试通过；
 > 因机器已恢复，尚未重新安装做硬件验证。
+>
+> **2026-12-20 P1 第二批修复（代码已完成，待硬件验证）**：
+> 3.1 `CA2dpSession` 在每次协商前重试 `CA2dpBthTransport::Initialize`（蓝牙未就绪不再永久失效，外层 2 s 退避）；
+> 3.5 `SubmitBrb` 超时后取消该单个 IRP 并等待其完成，不再无限静默等待；
+> 3.6 控制设备按 FDO 实例化（首个保留 `\.\EadCtl`，其余 `\.\EadCtl<N>`，移除全局单例与无锁竞态；应用多设备选择仍属 P2）；
+> 3.8 `RequestResponse` 在协商等待期间应答 peer command（DELAY_REPORT→ACCEPT、CLOSE/ABORT→ACCEPT 并中止等待、未知→GENERAL_REJECT）。
+> `build-driver.bat` / `-diag` / `build-analyze.bat` 与全部用户态测试通过。
 
 ---
 

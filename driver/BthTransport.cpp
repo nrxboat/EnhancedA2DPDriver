@@ -257,14 +257,18 @@ NTSTATUS CA2dpBthTransport::SubmitBrb(_In_ PBRB Brb, _In_ ULONG TimeoutMs,
             status = KeWaitForSingleObject(&event, Executive, KernelMode,
                                            FALSE, &timeout);
             if (status == STATUS_TIMEOUT) {
-                /* Do NOT cancel and free: the port still owns the IRP and the
-                 * caller owns the BRB, so abandoning either is a later
-                 * use-after-free.  Waiting further risks a hung session
-                 * thread (recoverable) while freeing here risks a bugcheck
-                 * (not) - so wait.  The timeout has done its job by making
-                 * the stall visible. */
-                EAD_DPF("BthTransport: BRB type 0x%04X still pending after %u ms\n",
+                /* Cancel just this BRB and wait for the port to complete it
+                 * (STATUS_CANCELLED).  Never free while the port may still own
+                 * the IRP: if the port ignores the cancel we still wait, but
+                 * the cancel is the regular way to unblock the caller
+                 * (review 3.5). */
+                EAD_DPF("BthTransport: BRB type 0x%04X still pending after %u ms; cancelling\n",
                            Brb->BrbHeader.Type, TimeoutMs);
+                KeAcquireSpinLock(&m_PendingLock, &oldIrql);
+                if (m_PendingIrps[slot] == irp) {
+                    (void)IoCancelIrp(irp);
+                }
+                KeReleaseSpinLock(&m_PendingLock, oldIrql);
                 KeWaitForSingleObject(&event, Executive, KernelMode, FALSE, NULL);
             }
         } else {

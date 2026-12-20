@@ -95,11 +95,24 @@ public:
     void  PublishPumpSnapshot(_In_ const EAD_PUMP_SNAPSHOT *Snapshot);
     void  GetPumpSnapshot(_Out_ EAD_PUMP_SNAPSHOT *Snapshot);
 
+    /* Per-adapter control device (review 3.6): each FDO owns its own device
+     * object/symlink instead of a driver-wide singleton. */
+    PDEVICE_OBJECT GetControlDevice(void) const { return m_ControlDevice; }
+    const UNICODE_STRING *GetControlLinkName(void) const { return &m_ControlLinkName; }
+    BOOLEAN ControlIsFixed(void) const { return m_ControlIsFixed; }
+    void SetControlDevice(_In_opt_ PDEVICE_OBJECT Device,
+                          _In_opt_ PCWSTR LinkName, _In_ BOOLEAN IsFixed);
+
 private:
     PDEVICE_OBJECT      m_pDeviceObject;
     POWER_STATE         m_PowerState;
     CA2dpBthTransport  *m_pTransport;
     CA2dpSession       *m_pSession;
+
+    PDEVICE_OBJECT      m_ControlDevice;
+    UNICODE_STRING      m_ControlLinkName;
+    WCHAR               m_ControlLinkBuf[64];
+    BOOLEAN             m_ControlIsFixed;
 
     volatile LONG       m_PreferredCodec;
     volatile LONG       m_LdacEqmid;
@@ -108,10 +121,11 @@ private:
     EAD_PUMP_SNAPSHOT m_PumpSnapshot;
 };
 
-/* Control device lifecycle (Adapter.cpp).  One control device is created with
- * the first adapter instance and destroyed on its PnP removal. */
+/* Control device lifecycle (Adapter.cpp).  Each adapter instance creates its
+ * own control device; the first one keeps the fixed \\.\EadCtl symlink for
+ * the existing app, further instances use \\.\EadCtl<N>. */
 NTSTATUS EadCreateControlDevice(_In_ PDEVICE_OBJECT Fdo,
-                                   _In_ CAdapterCommon *Adapter);
-void     EadDestroyControlDevice(_In_ PDEVICE_OBJECT Fdo);
+                                _In_ CAdapterCommon *Adapter);
+void     EadDestroyControlDevice(_In_ CAdapterCommon *Adapter);
 
 #endif /* _EAD_A2DP_ADAPTER_H_ */

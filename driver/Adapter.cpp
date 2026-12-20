@@ -354,7 +354,12 @@ NTSTATUS PnpHandler
         {
             /* The control device holds a reference to the adapter common;
              * tear it down before the extension's reference is released. */
-            EadDestroyControlDevice(DeviceObject);
+            CAdapterCommon *adapter =
+                static_cast<CAdapterCommon *>(extension->m_pCommon);
+            if (adapter != NULL)
+            {
+                EadDestroyControlDevice(adapter);
+            }
             if (extension->m_pCommon != NULL)
             {
                 EAD_SAFE_RELEASE(extension->m_pCommon);
@@ -394,8 +399,36 @@ typedef struct _EAD_CONTROL_DEVICE_EXTENSION
     BOOLEAN         Removed;
 } EAD_CONTROL_DEVICE_EXTENSION, *PEAD_CONTROL_DEVICE_EXTENSION;
 
-static PDEVICE_OBJECT g_EadControlDevice = NULL;
-static PDEVICE_OBJECT g_EadControlOwnerFdo = NULL;
+/* First adapter keeps the historical \Device\EadCtl / \DosDevices\EadCtl
+ * names; additional adapters get a numeric suffix.  The fixed-name claim is
+ * an atomic CAS so two concurrent StartDevice calls cannot collide. */
+static volatile LONG g_EadControlFixedInUse = 0;
+static volatile LONG g_EadControlSerial = 0;
+
+static void EadFormatControlName(_Out_writes_(Capacity) PWSTR Out,
+                                 _In_ size_t Capacity,
+                                 _In_ PCWSTR Base, _In_ ULONG Suffix)
+{
+    size_t n = 0;
+
+    while (Base[n] != L'\0' && n + 1 < Capacity) {
+        Out[n] = Base[n];
+        n++;
+    }
+    if (Suffix != 0) {
+        WCHAR digits[12];
+        int count = 0;
+
+        while (Suffix > 0 && count < (int)(sizeof(digits) / sizeof(digits[0]))) {
+            digits[count++] = (WCHAR)(L'0' + (Suffix % 10));
+            Suffix /= 10;
+        }
+        while (count > 0 && n + 1 < Capacity) {
+            Out[n++] = digits[--count];
+        }
+    }
+    Out[n] = L'\0';
+}
 
 static BOOLEAN EadIsControlDevice(_In_opt_ PDEVICE_OBJECT DeviceObject)
 {
@@ -662,6 +695,11 @@ static NTSTATUS EadCtlDeviceControlDispatch(_In_ PDEVICE_OBJECT DeviceObject,
     }
 }
 
+/* The analyzer cannot see that SetControlDevice transfers ownership of the
+ * device object to Adapter (freed in EadDestroyControlDevice), so it reports
+ * C6014 on the allocation path; suppress it locally with this reason. */
+#pragma warning(push)
+#pragma warning(disable: 6014)
 NTSTATUS EadCreateControlDevice(_In_ PDEVICE_OBJECT Fdo,
                                    _In_ CAdapterCommon *Adapter)
 {
@@ -670,6 +708,10 @@ NTSTATUS EadCreateControlDevice(_In_ PDEVICE_OBJECT Fdo,
     UNICODE_STRING deviceName;
     UNICODE_STRING linkName;
     UNICODE_STRING sddl;
+    WCHAR deviceNameBuf[64];
+    WCHAR linkNameBuf[64];
+    BOOLEAN useFixed;
+    ULONG suffix = 0;
     PDEVICE_OBJECT device = NULL;
     PEAD_CONTROL_DEVICE_EXTENSION ext;
     NTSTATUS status;
@@ -678,13 +720,23 @@ NTSTATUS EadCreateControlDevice(_In_ PDEVICE_OBJECT Fdo,
     {
         return STATUS_INVALID_PARAMETER;
     }
-    if (g_EadControlDevice != NULL)
+    if (Adapter->GetControlDevice() != NULL)
     {
         return STATUS_OBJECT_NAME_COLLISION;
     }
 
-    RtlInitUnicodeString(&deviceName, EAD_IOCTL_DEVICE_NAME);
-    RtlInitUnicodeString(&linkName, EAD_IOCTL_SYMLINK_NAME);
+    useFixed = (InterlockedCompareExchange(&g_EadControlFixedInUse, 1, 0) == 0)
+                   ? TRUE : FALSE;
+    if (!useFixed)
+    {
+        suffix = (ULONG)InterlockedIncrement(&g_EadControlSerial);
+    }
+    EadFormatControlName(deviceNameBuf, sizeof(deviceNameBuf) / sizeof(WCHAR),
+                         L"\\Device\\EadCtl", suffix);
+    EadFormatControlName(linkNameBuf, sizeof(linkNameBuf) / sizeof(WCHAR),
+                         L"\\DosDevices\\EadCtl", suffix);
+    RtlInitUnicodeString(&deviceName, deviceNameBuf);
+    RtlInitUnicodeString(&linkName, linkNameBuf);
     RtlInitUnicodeString(&sddl, EAD_CONTROL_SDDL);
 
     status = IoCreateDeviceSecure(Fdo->DriverObject,
@@ -698,6 +750,10 @@ NTSTATUS EadCreateControlDevice(_In_ PDEVICE_OBJECT Fdo,
                                   &device);
     if (!NT_SUCCESS(status))
     {
+        if (useFixed)
+        {
+            InterlockedExchange(&g_EadControlFixedInUse, 0);
+        }
         return status;
     }
 
@@ -722,50 +778,75 @@ NTSTATUS EadCreateControlDevice(_In_ PDEVICE_OBJECT Fdo,
         KeReleaseSpinLock(&ext->Lock, oldIrql);
         IoDeleteDevice(device);
         Adapter->Release();
+        if (useFixed)
+        {
+            InterlockedExchange(&g_EadControlFixedInUse, 0);
+        }
         return status;
     }
 
-    g_EadControlOwnerFdo = Fdo;
-    g_EadControlDevice = device;
+    /* Ownership of `device` transfers to Adapter (released by
+     * EadDestroyControlDevice on PnP removal); the analyzer cannot see
+     * through the setter. */
+#pragma warning(suppress: 6014)
+    Adapter->SetControlDevice(device, linkNameBuf, useFixed);
     return STATUS_SUCCESS;
 }
+#pragma warning(pop)
 
-void EadDestroyControlDevice(_In_ PDEVICE_OBJECT Fdo)
+void EadDestroyControlDevice(_In_ CAdapterCommon *Adapter)
 {
     PAGED_CODE();
 
-    PDEVICE_OBJECT device = g_EadControlDevice;
-    UNICODE_STRING linkName;
+    PDEVICE_OBJECT device;
     PEAD_CONTROL_DEVICE_EXTENSION ext;
-    CAdapterCommon *adapter = NULL;
+    CAdapterCommon *adapterRef = NULL;
     KIRQL oldIrql;
+    WCHAR linkBuf[64];
+    UNICODE_STRING linkName;
+    const UNICODE_STRING *link;
 
+    if (Adapter == NULL)
+    {
+        return;
+    }
+    device = Adapter->GetControlDevice();
     if (device == NULL)
     {
         return;
     }
-    if (Fdo != NULL && g_EadControlOwnerFdo != Fdo)
-    {
-        return;
-    }
-
-    g_EadControlDevice = NULL;
-    g_EadControlOwnerFdo = NULL;
-
-    RtlInitUnicodeString(&linkName, EAD_IOCTL_SYMLINK_NAME);
-    IoDeleteSymbolicLink(&linkName);
 
     ext = (PEAD_CONTROL_DEVICE_EXTENSION)device->DeviceExtension;
     KeAcquireSpinLock(&ext->Lock, &oldIrql);
     ext->Removed = TRUE;
-    adapter = ext->Adapter;
+    adapterRef = ext->Adapter;
     ext->Adapter = NULL;
     KeReleaseSpinLock(&ext->Lock, oldIrql);
 
-    IoDeleteDevice(device);
-    if (adapter != NULL)
+    link = Adapter->GetControlLinkName();
+    if (link != NULL && link->Length > 0 && link->Buffer != NULL)
     {
-        adapter->Release();
+        USHORT len = link->Length;
+
+        if (len >= sizeof(linkBuf))
+        {
+            len = sizeof(linkBuf) - sizeof(WCHAR);
+        }
+        RtlCopyMemory(linkBuf, link->Buffer, len);
+        linkBuf[len / sizeof(WCHAR)] = L'\0';
+        RtlInitUnicodeString(&linkName, linkBuf);
+        IoDeleteSymbolicLink(&linkName);
+    }
+
+    IoDeleteDevice(device);
+    if (Adapter->ControlIsFixed())
+    {
+        InterlockedExchange(&g_EadControlFixedInUse, 0);
+    }
+    Adapter->SetControlDevice(NULL, NULL, FALSE);
+    if (adapterRef != NULL)
+    {
+        adapterRef->Release();
     }
 }
 
@@ -841,6 +922,10 @@ NTSTATUS CAdapterCommon::Init(_In_ PDEVICE_OBJECT DeviceObject)
     m_PowerState.DeviceState = PowerDeviceD0;
     m_pTransport = NULL;
     m_pSession = NULL;
+    m_ControlDevice = NULL;
+    m_ControlLinkBuf[0] = L'\0';
+    RtlInitUnicodeString(&m_ControlLinkName, NULL);
+    m_ControlIsFixed = FALSE;
 
     /* Defaults: automatic codec choice (LDAC preferred, SBC fallback), LDAC
      * HQ (909 kbps), test tone off.  The app persists and pushes its config;
@@ -877,16 +962,15 @@ NTSTATUS CAdapterCommon::StartBluetooth(_In_ PDEVICE_OBJECT Pdo)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* Interface acquisition and the local-address BRB happen here, at
-     * PASSIVE_LEVEL in the start path, so the session thread starts with a
-     * transport that is known to work. */
+    /* Try the BRB interface here at PASSIVE_LEVEL; if the radio is not ready
+     * yet (boot/reconnect), keep the transport and let the session thread
+     * retry Initialize() on each negotiation attempt (review 3.1). */
     status = m_pTransport->Initialize(m_pDeviceObject, Pdo);
     EadDiagRecord(EAD_DIAG_TRANSPORT_INIT, status, (ULONG)(ULONG_PTR)Pdo, 0);
     if (!NT_SUCCESS(status))
     {
-        delete m_pTransport;
-        m_pTransport = NULL;
-        return status;
+        EAD_DPF("StartBluetooth: transport not ready 0x%08X; session will retry\n",
+                   status);
     }
 
     m_pSession = new (POOL_FLAG_NON_PAGED, EAD_POOLTAG) CA2dpSession();
@@ -898,7 +982,7 @@ NTSTATUS CAdapterCommon::StartBluetooth(_In_ PDEVICE_OBJECT Pdo)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    status = m_pSession->Initialize(m_pTransport, m_pDeviceObject, this);
+    status = m_pSession->Initialize(m_pTransport, m_pDeviceObject, Pdo, this);
     if (!NT_SUCCESS(status))
     {
         delete m_pSession;
@@ -918,9 +1002,12 @@ NTSTATUS CAdapterCommon::StartBluetooth(_In_ PDEVICE_OBJECT Pdo)
         m_pTransport->Uninitialize();
         delete m_pTransport;
         m_pTransport = NULL;
+        return status;
     }
 
-    return status;
+    /* The session thread is alive even if the initial transport QI failed; it
+     * retries when the pump asks for a stream. */
+    return STATUS_SUCCESS;
 }
 
 void CAdapterCommon::StopBluetooth()
@@ -945,6 +1032,32 @@ void CAdapterCommon::StopBluetooth()
 /*=============================================================================
  * Control-interface configuration and pump snapshot
  *===========================================================================*/
+
+void CAdapterCommon::SetControlDevice(_In_opt_ PDEVICE_OBJECT Device,
+                                      _In_opt_ PCWSTR LinkName,
+                                      _In_ BOOLEAN IsFixed)
+{
+    m_ControlDevice = Device;
+    m_ControlIsFixed = IsFixed;
+    if (LinkName != NULL)
+    {
+        size_t i = 0;
+        const size_t cap = sizeof(m_ControlLinkBuf) / sizeof(m_ControlLinkBuf[0]);
+
+        while (i + 1 < cap && LinkName[i] != L'\0')
+        {
+            m_ControlLinkBuf[i] = LinkName[i];
+            i++;
+        }
+        m_ControlLinkBuf[i] = L'\0';
+        RtlInitUnicodeString(&m_ControlLinkName, m_ControlLinkBuf);
+    }
+    else
+    {
+        m_ControlLinkBuf[0] = L'\0';
+        RtlInitUnicodeString(&m_ControlLinkName, NULL);
+    }
+}
 
 void CAdapterCommon::SetConfiguration(_In_ ULONG PreferredCodec,
                                       _In_ ULONG LdacEqmid,
