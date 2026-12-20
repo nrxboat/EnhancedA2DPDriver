@@ -10,6 +10,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Windows.Graphics;
+using WinRT.Interop;
 
 namespace EadConfig;
 
@@ -18,6 +19,8 @@ public sealed partial class MainWindow : Window
     private readonly AppSettings _settings;
     private readonly DispatcherQueueTimer _timer;
     private readonly DispatcherQueueTimer _infoTimer;
+    private TrayIcon? _tray;
+    private bool _allowClose;
     private sealed class DeviceEntry
     {
         public string Path = "";
@@ -249,7 +252,62 @@ public sealed partial class MainWindow : Window
         QualityCombo.SelectedIndex = (int)settings.LdacEqmidValue;
         LhdcQualityCombo.SelectedIndex = (int)settings.LhdcQualityValue;
         TestToneSwitch.IsOn = settings.TestTone;
+        StartupSwitch.IsOn = StartupManager.IsEnabled();
         _suppressSettingEvents = false;
+    }
+
+    public void InitializeTray()
+    {
+        if (_tray != null)
+        {
+            return;
+        }
+        IntPtr hwnd = WindowNative.GetWindowHandle(this);
+        _tray = new TrayIcon(hwnd, ShowFromTray, ExitApplication);
+        AppWindow.Closing += OnAppWindowClosing;
+    }
+
+    private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    {
+        if (_allowClose)
+        {
+            return;
+        }
+        args.Cancel = true;
+        AppWindow.Hide();
+    }
+
+    public void ShowFromTray()
+    {
+        AppWindow.Show();
+        Activate();
+    }
+
+    public void StartMinimized()
+    {
+        AppWindow.Hide();
+    }
+
+    public void ExitApplication()
+    {
+        _allowClose = true;
+        _tray?.Dispose();
+        _tray = null;
+        Close();
+    }
+
+    private void Startup_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSettingEvents)
+        {
+            return;
+        }
+        StartupManager.SetEnabled(StartupSwitch.IsOn);
+        ShowApplyInfo(InfoBarSeverity.Success, "已保存",
+            StartupSwitch.IsOn
+                ? "下次登录 Windows 时将自动启动并最小化到系统托盘。"
+                : "已取消开机自动启动。",
+            autoClose: true);
     }
 
     private void ReadControlsIntoDeviceSettings()

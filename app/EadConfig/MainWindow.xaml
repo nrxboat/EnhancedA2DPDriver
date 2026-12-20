@@ -263,6 +263,27 @@
                                               Toggled="Settings_Toggled" />
                             </Grid>
                         </Border>
+
+                        <Border Style="{StaticResource SettingCardBorderStyle}">
+                            <Grid ColumnSpacing="20">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="开机自动启动" Style="{ThemeResource BodyTextBlockStyle}" />
+                                    <TextBlock Text="登录 Windows 后自动启动并最小化到系统托盘，保持各设备配置及时下发；关闭窗口会最小化到托盘，托盘菜单可退出。"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+                                <ToggleSwitch Grid.Column="1" x:Name="StartupSwitch" MinWidth="0"
+                                              VerticalAlignment="Center"
+                                              OnContent="开启" OffContent="关闭"
+                                              AutomationProperties.Name="开机自动启动"
+                                              Toggled="Startup_Toggled" />
+                            </Grid>
+                        </Border>
                     </StackPanel>
 
                     <InfoBar x:Name="ApplyInfoBar" IsOpen="False" IsClosable="True" />

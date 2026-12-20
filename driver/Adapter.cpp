@@ -1119,6 +1119,143 @@ static NTSTATUS EadReadBluetoothIdentity(_In_ PDEVICE_OBJECT Pdo,
     return STATUS_NOT_FOUND;
 }
 
+/*-----------------------------------------------------------------------------
+ * Per-device persisted configuration
+ *
+ * The configuration lives under the service key in a per-Bluetooth-address
+ * subkey (Config_<12 hex digits>).  It is loaded in Init and saved whenever
+ * the control device changes the configuration, so the chosen codec and
+ * quality survive a reboot even if the configuration app is not running.
+ *---------------------------------------------------------------------------*/
+static void EadFormatConfigKeyPath(_Out_writes_(Cch) PWSTR Path,
+                                   _In_ size_t Cch,
+                                   _In_ ULONG AddressLow,
+                                   _In_ ULONG AddressHigh)
+{
+    static const WCHAR prefix[] =
+        L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\EadA2dp\\Config_";
+    ULONGLONG address = ((ULONGLONG)AddressHigh << 32) | AddressLow;
+    static const WCHAR hex[] = L"0123456789ABCDEF";
+    size_t n = 0;
+    int i;
+
+    while (prefix[n] != L'\0' && n + 1 < Cch) {
+        Path[n] = prefix[n];
+        n++;
+    }
+    for (i = 11; i >= 0 && n + 1 < Cch; i--) {
+        Path[n++] = hex[(address >> (i * 4)) & 0x0F];
+    }
+    Path[n] = L'\0';
+}
+
+static NTSTATUS EadOpenConfigKey(_In_ ULONG AddressLow, _In_ ULONG AddressHigh,
+                                 _In_ BOOLEAN Create, _Out_ PHANDLE KeyOut)
+{
+    WCHAR path[160];
+    UNICODE_STRING name;
+    OBJECT_ATTRIBUTES attr;
+    ULONG disposition = 0;
+    NTSTATUS status;
+
+    EadFormatConfigKeyPath(path, sizeof(path) / sizeof(WCHAR),
+                           AddressLow, AddressHigh);
+    RtlInitUnicodeString(&name, path);
+    InitializeObjectAttributes(&attr, &name,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    if (Create) {
+        status = ZwCreateKey(KeyOut, KEY_READ | KEY_WRITE, &attr, 0, NULL,
+                             REG_OPTION_NON_VOLATILE, &disposition);
+    } else {
+        status = ZwOpenKey(KeyOut, KEY_READ, &attr);
+    }
+    return status;
+}
+
+#pragma warning(push)
+#pragma warning(disable: 28199) /* ZwQueryValueKey fills the buffer through a pointer */
+static ULONG EadReadConfigDword(_In_ HANDLE Key, _In_ PCWSTR Name,
+                                _In_ ULONG Default)
+{
+    UNICODE_STRING valueName;
+    UCHAR buffer[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + sizeof(ULONG)];
+    ULONG length = 0;
+    ULONG value = Default;
+
+    RtlZeroMemory(buffer, sizeof(buffer));
+    RtlInitUnicodeString(&valueName, Name);
+    if (NT_SUCCESS(ZwQueryValueKey(Key, &valueName, KeyValuePartialInformation,
+                                   buffer, sizeof(buffer), &length))) {
+        PKEY_VALUE_PARTIAL_INFORMATION info =
+            (PKEY_VALUE_PARTIAL_INFORMATION)buffer;
+
+        if (info->Type == REG_DWORD && info->DataLength == sizeof(ULONG)) {
+            value = *(ULONG *)info->Data;
+        }
+    }
+    return value;
+}
+#pragma warning(pop)
+
+static void EadWriteConfigDword(_In_ HANDLE Key, _In_ PCWSTR Name,
+                                _In_ ULONG Value)
+{
+    UNICODE_STRING valueName;
+
+    RtlInitUnicodeString(&valueName, Name);
+    (void)ZwSetValueKey(Key, &valueName, 0, REG_DWORD, &Value, sizeof(Value));
+}
+
+static void EadLoadPersistedConfig(_In_ ULONG AddressLow, _In_ ULONG AddressHigh,
+                                   _Inout_ PULONG PreferredCodec,
+                                   _Inout_ PULONG LdacEqmid,
+                                   _Inout_ PULONG LhdcQuality,
+                                   _Inout_ PULONG TestTone)
+{
+    HANDLE key = NULL;
+    ULONG v;
+
+    if (!NT_SUCCESS(EadOpenConfigKey(AddressLow, AddressHigh, FALSE, &key))) {
+        return;
+    }
+    v = EadReadConfigDword(key, L"PreferredCodec", *PreferredCodec);
+    if (v <= EAD_CODEC_PREF_LHDC) {
+        *PreferredCodec = v;
+    }
+    v = EadReadConfigDword(key, L"LdacEqmid", *LdacEqmid);
+    if (v <= EAD_LDAC_EQ_ABR) {
+        *LdacEqmid = v;
+    }
+    v = EadReadConfigDword(key, L"LhdcQuality", *LhdcQuality);
+    if (v <= EAD_LHDC_QUALITY_1000) {
+        *LhdcQuality = v;
+    }
+    v = EadReadConfigDword(key, L"TestTone", *TestTone);
+    if (v <= 1u) {
+        *TestTone = v;
+    }
+    ZwClose(key);
+}
+
+static void EadSavePersistedConfig(_In_ ULONG AddressLow, _In_ ULONG AddressHigh,
+                                   _In_ ULONG PreferredCodec,
+                                   _In_ ULONG LdacEqmid,
+                                   _In_ ULONG LhdcQuality,
+                                   _In_ ULONG TestTone)
+{
+    HANDLE key = NULL;
+
+    if (!NT_SUCCESS(EadOpenConfigKey(AddressLow, AddressHigh, TRUE, &key))) {
+        return;
+    }
+    EadWriteConfigDword(key, L"PreferredCodec", PreferredCodec);
+    EadWriteConfigDword(key, L"LdacEqmid", LdacEqmid);
+    EadWriteConfigDword(key, L"LhdcQuality", LhdcQuality);
+    EadWriteConfigDword(key, L"TestTone", TestTone);
+    ZwClose(key);
+}
+
 static void EadApplyDynamicFriendlyName(_In_ PDEVICE_OBJECT Pdo,
                                         _In_opt_ PCWSTR DeviceName)
 {
@@ -1188,6 +1325,19 @@ NTSTATUS CAdapterCommon::Init(_In_ PDEVICE_OBJECT DeviceObject,
     m_LdacEqmid = EAD_LDAC_EQ_HQ;
     m_LhdcQuality = EAD_LHDC_QUALITY_AUTO;
     m_TestTone = 0;
+    {
+        ULONG pref = (ULONG)m_PreferredCodec;
+        ULONG eq = (ULONG)m_LdacEqmid;
+        ULONG lhdc = (ULONG)m_LhdcQuality;
+        ULONG tone = (ULONG)m_TestTone;
+
+        EadLoadPersistedConfig(m_DeviceAddressLow, m_DeviceAddressHigh,
+                               &pref, &eq, &lhdc, &tone);
+        m_PreferredCodec = (LONG)pref;
+        m_LdacEqmid = (LONG)eq;
+        m_LhdcQuality = (LONG)lhdc;
+        m_TestTone = (LONG)tone;
+    }
 
     KeInitializeSpinLock(&m_PumpLock);
     RtlZeroMemory(&m_PumpSnapshot, sizeof(m_PumpSnapshot));
@@ -1340,6 +1490,8 @@ void CAdapterCommon::SetConfiguration(_In_ ULONG PreferredCodec,
     InterlockedExchange(&m_LdacEqmid, (LONG)LdacEqmid);
     InterlockedExchange(&m_LhdcQuality, (LONG)LhdcQuality);
     InterlockedExchange(&m_TestTone, (LONG)TestTone);
+    EadSavePersistedConfig(m_DeviceAddressLow, m_DeviceAddressHigh,
+                           PreferredCodec, LdacEqmid, LhdcQuality, TestTone);
 }
 
 void CAdapterCommon::GetConfiguration(_Out_ EAD_CONFIG *Config) const

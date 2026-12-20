@@ -70,9 +70,10 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
 - `TestTone`：1 = 用泵内生成的 1 kHz 方波替换 WaveRT 缓冲内容，下一帧即生效；
   用于不播放音乐时验证链路。
 
-驱动只在内存中保存配置，PnP 重新启动后恢复默认（自动 / LDAC HQ / LHDC AUTO / 测试音关）。
-应用把配置保存到 `%LOCALAPPDATA%\EAD\config.json`，启动并在控制设备
-可用时自动 `SET_CONFIG` 下发。
+驱动按蓝牙地址把每台设备的配置持久化到服务键 `HKLM\\SYSTEM\\CurrentControlSet\\Services\\EadA2dp\\Config_<12位地址>`
+（`PreferredCodec` / `LdacEqmid` / `LhdcQuality` / `TestTone`），StartDevice 时自动恢复；
+应用同时把每台设备的配置保存到 `%LOCALAPPDATA%\\EAD\\config.json` 的 `Devices` 字典，
+启动并在控制设备可用时自动 `SET_CONFIG` 下发。
 
 `-diag` 构建中的原有旋钮仍可用：`M2ForceSbc=1` 强制仅 SBC；
 `M2LdacEqmid=0/1/2` 在设置时覆盖应用配置（未设置时使用应用配置）。
@@ -143,11 +144,16 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
   （采样率/码率/PCM 输入位深）、两列键值信息（PCM 输入格式、LDAC 使用中质量档、
   编码器配置状态、控制设备配置），底部为 `InfoBar` 状态提示（空闲=Informational，
   LDAC 传输中=Success，SBC+不支持采样率/协商失败=Warning/Error）。
-- 设置区：以 SettingsCard 风格卡片呈现「首选编码器」「LDAC 质量」「测试音」。
+- 设置区：以 SettingsCard 风格卡片呈现「控制设备」「首选编码器」「LDAC 质量」
+  「LHDC V5 质量」「测试音」「开机自动启动」；设备下拉框按蓝牙名称+地址列出，
+  每台设备独立保存/下发配置。
   按设置页规范取消独立“应用”按钮，更改立即 `SET_CONFIG` 并保存到
-  `%LOCALAPPDATA%\EAD\config.json`（成功/警告/失败通过 `InfoBar` 反馈，
+  `%LOCALAPPDATA%\\EAD\\config.json`（成功/警告/失败通过 `InfoBar` 反馈，
   成功 3 秒后自动收起）；驱动控制设备未连接时先在本地保存，连接恢复后自动下发。
   页脚提供「打开 Windows 声音设置」HyperlinkButton（`ms-settings:sound`）。
+- 托盘/自启动：单实例互斥锁（`Local\EnhancedA2dpDriver.Config`）；关闭窗口最小化到
+  系统托盘（`TrayIcon.cs`，消息窗口 + `Shell_NotifyIcon`，右键菜单“打开配置/退出”）；
+  “开机自动启动”开关写 HKCU Run（`"...\EadConfig.exe" --minimized`），登录后隐藏启动到托盘。
 - 实时统计卡：帧率、最大延迟、唤醒/秒、发送耗时平均/最大、Resync、累计编码帧、
   已发/失败包、协商尝试次数，3 列网格；每秒轮询一次（每次打开/关闭控制设备，
   PnP 禁用/重启用时自动重连）。
@@ -187,7 +193,7 @@ app\EadConfig\bin\x64\Release\net8.0-windows10.0.19041.0\win-x64\EadConfig.exe
   `GET_CONFIG` 变为 `eqmid=1`，诊断值 `M2LdacEq 1` / `M2LdacBitrate 606` /
   `M2PumpConfig 0xAC440201`，流保持 LDAC 44.1 kHz 立体声，`M2Failed 0`、
   `M2Rate 344`、`M2LagMs 3`；切回后设置持久化到
-  `%LOCALAPPDATA%\EAD\config.json`。
+  `%LOCALAPPDATA%\\EAD\\config.json`。
 - 用户确认：SQ 声音正常；测试音开关正常；首选编码器切“仅 SBC”后显示 SBC
   并正常出声，切回“自动”重新播放回到 LDAC；关闭重开应用后 SQ 设置保留并
   自动下发。

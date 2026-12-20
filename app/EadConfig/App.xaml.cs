@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.UI.Xaml;
 
 namespace EadConfig;
@@ -14,6 +15,7 @@ public partial class App : Application
     private static extern int SetCurrentProcessExplicitAppUserModelID(string appId);
 
     private Window? _window;
+    private Mutex? _instanceMutex;
 
     public App()
     {
@@ -23,7 +25,35 @@ public partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        _window = new MainWindow();
-        _window.Activate();
+        _instanceMutex = new Mutex(true, @"Local\EnhancedA2dpDriver.Config", out bool createdNew);
+        if (!createdNew)
+        {
+            _instanceMutex.Dispose();
+            _instanceMutex = null;
+            Application.Current.Exit();
+            return;
+        }
+
+        var window = new MainWindow();
+        _window = window;
+        window.InitializeTray();
+
+        bool minimized = false;
+        foreach (string arg in Environment.GetCommandLineArgs())
+        {
+            if (string.Equals(arg, "--minimized", StringComparison.OrdinalIgnoreCase))
+            {
+                minimized = true;
+                break;
+            }
+        }
+        if (minimized)
+        {
+            window.StartMinimized();
+        }
+        else
+        {
+            window.Activate();
+        }
     }
 }
