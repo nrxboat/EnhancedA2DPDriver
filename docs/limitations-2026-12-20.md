@@ -237,14 +237,58 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 
 ---
 
+## 4.8 LHDC V5 接入计划（已评估，排在剩余 P1 之后）
+
+评估日期 2026-12-20；本轮只记录计划，未改驱动。
+
+**可行性**：编码器已有可移植 C99 实现 `WillyBilly06/LHDC-V5-Encoder`（commit
+`3f9d198`，Apache-2.0；`lhdcv5_fft.c` 另含 KISS FFT BSD-3-Clause），为 AOSP Rust
+实现的逐字节移植；约 3.7k 行、12 个 `.c`，支持 44.1/48/96/192 kHz、S16/S24 packed、
+5 ms 帧、码率索引 0..8（64..1000 kbps，>1 Mbps 会被核心拒绝）。`LHDCV5_NO_MALLOC`
+可去掉 malloc/free，上下文 96 kHz 约 73 KB、48 kHz 约 51 KB；WDK `libcntpr.lib`
+提供 `cos/sin/floor/sqrtf`，编码/初始化需 `KeSaveFloatingPointState` 包裹。
+
+**A2DP 协议字段**（参考 PipeWire `a2dp-codec-caps.h` / `a2dp-codec-lhdc.c`，MIT，
+仅作协议事实参考）：
+- Vendor ID `0x0000053A`（`3A 05 00 00`），Codec ID `0x4C35`（`35 4C`）
+- 能力元素 11 字节：`sampling_freq`（0x20/0x10/0x04/0x01 对应
+  44.1/48/96/192 kHz）；`bitrate_and_depth`（bit7:6 最小码率 64/160/256/400k，
+  bit5:4 最大码率 1000/400/500/900k，bit2:0 位深 0x02=24-bit、0x04=16-bit）；
+  `frame_len_and_version` 必须含 0x10（5 ms）+ 0x01（version 1）= `0x11`；
+  `features` bit6=0x40 低延迟（双方支持则编码间隔 10 ms，否则 20 ms）；
+  `reserved`=0
+- AVDTP 元素 `07 0D 00 FF 3A 05 00 00 35 4C <5 字节>`（LOSC=13，
+  SET_CONFIGURATION body 17 字节）
+- A2DP 媒体载荷头 2 字节：byte0 低 2 位 latency、高 6 位 frame_count；
+  byte1 media seq_number；编码器 MTU = L2CAP MTU - 14；RTP timestamp 按
+  `frame_count × samples_per_frame` 前进
+- 质量档建议：400 / 500 / 900 / 1000 kbps + AUTO；自动优先级暂定
+  **LDAC → LHDC → SBC**（待用户确认）
+
+**分阶段实施**（在剩余 P1 3.1/3.5/3.6/3.8 修完后开始）：
+1. `third_party/lhdcv5` 子模块 + 内核编译 shim/`LhdcSupport` + 用户态编码/封包测试；
+   默认 `LHDCV5_MAX_SAMPLE_RATE=96000`（约 73 KB 非分页池/流）。
+2. `avdtp.h/.c` 增加 LHDC 能力解析/构造/查找；`A2dpSession` 增加
+   `EAD_CODEC_LHDC` 与 44.1/48/96 kHz × 16/24-bit 协商、LL 10 ms/20 ms 选择。
+3. `AudioPump` 增加 5 ms 累积缓冲、S16/S24 packed 输入、LHDC 编码与
+   2 字节载荷头 + RTP 打包、码率切换、状态/诊断。
+4. IOCTL/配置应用增加 LHDC 偏好与质量选项（结构版本/保留字段、契约测试同步）。
+5. 验证：内核构建/`/analyze`/用户态向量；硬件验证需要 LHDC V5 耳机
+   （当前 EDIFIER W820NB 双金标版不支持 LHDC）。
+
+**风险/合规**：编码器 Apache-2.0 + KISS FFT BSD-3 声明需随二进制保留；LHDC 是
+Savitech/HWA 编解码器，商业产品需评估 LHDC 授权/认证（参考仓库 README 提示）；
+PipeWire 仅作协议参考，不复制其实现。
+
 ## 6. 建议改进顺序
 
-1. **先修正确性/可靠性（P1）**：泵线程错误路径（3.2）、跨线程状态发布（3.3）、
-   按通道取消 BRB（3.4）、蓝牙启动重试/PnP 通知（3.1）、控制设备按 FDO 实例化（3.6）、
-   SBC 多候选协商（3.7）。
-2. **再补日常可用性**：驱动侧配置持久化（或服务/自启动）与多设备控制面（4.7 / 3.6）；
+1. **先修正确性/可靠性（P1）**：剩余 3.1 蓝牙启动重试/PnP 通知、3.5 BRB 超时策略、
+   3.6 控制设备按 FDO 实例化、3.8 协商期间对端命令；3.2/3.3/3.4/3.7/3.9 已完成（`d7c4113`）。
+2. **然后做 LHDC V5（4.8）**：编码器子模块 + AVDTP 能力/协商 + 5 ms Pump 路径 +
+   载荷头/IOCTL/应用；硬件验证需 LHDC V5 耳机。
+3. **再补日常可用性**：驱动侧配置持久化（或服务/自启动）与多设备控制面（4.7 / 3.6）；
    重采样/格式灵活性（4.3）；SBC bitpool 用满对端能力（4.4）；AVRCP 绝对音量（4.2）。
-3. **然后才是产品化与能力扩展**：编解码器抽象层与 AAC/aptX（4.1）、AVDTP Reconfigure /
+4. **最后产品化与能力扩展**：编解码器抽象层与 AAC/aptX（4.1）、AVDTP Reconfigure /
    Delay Report（4.2）、APO/sysfx 与 WMI/WPP（4.5）、安装器/服务/许可/签名/ARM64（2.1–2.3）、
    兼容性测试矩阵与 CI（2.4 / 5.1）。
 
