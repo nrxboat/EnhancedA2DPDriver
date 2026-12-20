@@ -187,8 +187,8 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
   `driver/Tables.h`），无单声道，无 88.2/176.4 kHz。硬件验证（2026-12-21）：OPPO SBC
   192 kHz→48 kHz（4:1，`failed=0 fps=375`）与 96 kHz→48 kHz（2:1，`failed=0 fps=374`）、
   OPPO LHDC 192 kHz 原生回归（1000 kbps，`failed=0 fps=199`）、W820NB LDAC 192 kHz→96 kHz
-  （2:1，990 kbps，`failed=0 fps=750`）；`test/resample_test.c` 覆盖抽取因子、16/24/32-bit、
-  负值舍入与 32-bit 极值。
+  （2:1，990 kbps，`failed=0 fps=750`）；三个场景的 1 kHz 测试音听感正常（用户确认）；
+  `test/resample_test.c` 覆盖抽取因子、16/24/32-bit、负值舍入与 32-bit 极值。
 - SBC 前 24/32→16-bit 直接截断，无舍入/抖动（`EadPcmToS16`，`driver/AudioPump.cpp:852-876`）。
 
 ### 4.4 SBC 与 ABR
