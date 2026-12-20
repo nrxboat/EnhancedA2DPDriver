@@ -515,27 +515,25 @@ static NTSTATUS EadHandleControlIoctl(_In_ CAdapterCommon *Adapter,
             session = Adapter->GetBluetoothSession();
             if (session != NULL)
             {
-                EAD_CODEC codec = session->Codec();
+                EAD_SESSION_STATE state;
 
-                st.Streaming = session->IsStreaming() ? 1u : 0u;
-                st.NegotiatedCodec = (ULONG)codec;
-                st.Attempts = session->Attempts();
-                st.StreamRate = session->StreamRate();
-                st.StreamChannels = session->StreamChannels();
-                st.StreamBits = session->StreamBits();
-                if (codec == EAD_CODEC_SBC)
+                RtlZeroMemory(&state, sizeof(state));
+                session->GetState(&state);
+                st.Streaming = state.Streaming ? 1u : 0u;
+                st.NegotiatedCodec = (ULONG)state.Codec;
+                st.Attempts = state.Attempts;
+                st.StreamRate = state.StreamRate;
+                st.StreamChannels = state.StreamChannels;
+                st.StreamBits = state.StreamBits;
+                if (state.Codec == EAD_CODEC_SBC)
                 {
-                    const avdtp_sbc_caps_t *sbc = session->SbcConfiguration();
-
-                    st.SampleRate = avdtp_sbc_sf_hz(sbc->sampling_freq);
-                    st.Channels = avdtp_sbc_channels(sbc->channel_mode);
+                    st.SampleRate = avdtp_sbc_sf_hz(state.SbcConfig.sampling_freq);
+                    st.Channels = avdtp_sbc_channels(state.SbcConfig.channel_mode);
                 }
-                else if (codec == EAD_CODEC_LDAC)
+                else if (state.Codec == EAD_CODEC_LDAC)
                 {
-                    const avdtp_ldac_caps_t *ldac = session->LdacConfiguration();
-
-                    st.SampleRate = avdtp_ldac_sf_hz(ldac->sampling_freq);
-                    st.Channels = avdtp_ldac_channels(ldac->channel_mode);
+                    st.SampleRate = avdtp_ldac_sf_hz(state.LdacConfig.sampling_freq);
+                    st.Channels = avdtp_ldac_channels(state.LdacConfig.channel_mode);
                 }
             }
 

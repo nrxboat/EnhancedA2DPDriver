@@ -236,7 +236,15 @@ NTSTATUS CMiniportWaveRTStream::AllocateBufferWithNotification
     }
 
     m_ulNotificationsPerBuffer = NotificationCount;
-    bufferDurationMs = (m_ulBufferSize * 1000) / m_ulDmaMovementRate;
+    {
+        ULONGLONG durationMs = ((ULONGLONG)m_ulBufferSize * 1000ull) /
+                               m_ulDmaMovementRate;
+
+        if (durationMs > 0xFFFFFFFFull) {
+            durationMs = 0xFFFFFFFFull;
+        }
+        bufferDurationMs = (ULONG)durationMs;
+    }
     m_ulNotificationIntervalMs = bufferDurationMs / NotificationCount;
 
     /* -diag: record the buffer the engine asked for.  The pump must consume
@@ -632,6 +640,7 @@ NTSTATUS CMiniportWaveRTStream::SetState
         {
             KIRQL oldIrql;
             LARGE_INTEGER qpc = KeQueryPerformanceCounter(NULL);
+            NTSTATUS startStatus = STATUS_SUCCESS;
 
             KeAcquireSpinLock(&m_PositionLock, &oldIrql);
             /* Re-seed the clocks so a pause interval is not counted as
@@ -642,17 +651,22 @@ NTSTATUS CMiniportWaveRTStream::SetState
             m_hnsDpcCarry = 0;
             KeReleaseSpinLock(&m_PositionLock, oldIrql);
 
+            if (m_pPump != NULL)
+            {
+                startStatus = m_pPump->Start();
+                if (!NT_SUCCESS(startStatus))
+                {
+                    /* Leave the stream stopped rather than pretending RUN. */
+                    return startStatus;
+                }
+            }
+
             if (m_ulNotificationIntervalMs > 0 && m_pNotificationTimer != NULL)
             {
                 ExSetTimer(m_pNotificationTimer,
                            -(LONGLONG)kEadTimerTickHns,
                            kEadTimerTickHns,
                            NULL);
-            }
-
-            if (m_pPump != NULL)
-            {
-                (void)m_pPump->Start();
             }
         }
         break;

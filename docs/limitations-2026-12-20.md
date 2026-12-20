@@ -18,6 +18,15 @@
 > - 5.2 的 `test/build-libldac.bat` 硬编码路径已改为相对仓库根路径；`driver/build-driver.bat` 仍硬编码本机 VS/WDK 路径。
 > - 5.3 的 README “SBC/AAC-LC/LC3” 表述已修正为“SBC 已实现；AAC-LC / LC3 尚未实现”。
 > - 其余 P0/P1/P2/P3 项仍待处理，行号以本基线仓库为准。
+>
+> **2026-12-20 P1 第一批修复（代码已完成，待硬件验证）**：
+> 3.2 泵/会话线程引用失败清理 + `SetState(KSSTATE_RUN)` 返回失败；
+> 3.3 `m_StateLock` 保护会话状态 + `EAD_SESSION_STATE` 快照供泵/IOCTL 读取；
+> 3.4 BRB 取消按 `CONTROL`/`MEDIA` 范围（泵 Stop 只取消媒体通道）；
+> 3.7 SBC 多候选 `SET_CONFIGURATION` 回退；
+> 3.9 `bufferDurationMs` 64 位计算与空闲循环忽略超大 peer 命令。
+> `build-driver.bat` / `-diag` / `build-analyze.bat` 与全部用户态测试通过；
+> 因机器已恢复，尚未重新安装做硬件验证。
 
 ---
 

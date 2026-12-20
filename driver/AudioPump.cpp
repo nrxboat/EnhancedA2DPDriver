@@ -8,6 +8,12 @@
 #include "BthDiag.h"
 #include "MiniportWaveRT.h"
 
+/* Declared in ntifs.h (which cannot be mixed with ntddk.h in this TU); the
+ * kernel exports it for waiting on a raw thread handle. */
+extern "C" NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(
+    _In_ HANDLE Handle, _In_ BOOLEAN Alertable,
+    _In_opt_ PLARGE_INTEGER Timeout);
+
 /* 1 ms between checks.  The SBC frame period is ~2.9 ms at 44.1 kHz with 16
  * blocks x 8 subbands, so one frame is encoded within a millisecond of the
  * position that made it available.  A poll costs far less than a timer per
@@ -179,10 +185,26 @@ NTSTATUS CAudioPump::Start()
 
     status = ObReferenceObjectByHandle(threadHandle, THREAD_ALL_ACCESS, NULL,
                                        KernelMode, (PVOID *)&m_Thread, NULL);
-    ZwClose(threadHandle);
     if (!NT_SUCCESS(status)) {
+        /* The thread is already running and holds a pointer to this pump.
+         * We could not reference it, but we still hold the raw thread handle:
+         * signal stop, wait for the thread to exit, and only then return
+         * failure.  Otherwise the caller could free this object while the
+         * thread is still executing in Run(). */
         m_Thread = NULL;
+        InterlockedExchange(&m_StopFlag, 1);
+        KeSetEvent(&m_StopEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&m_WakeEvent, IO_NO_INCREMENT, FALSE);
+        (void)ZwWaitForSingleObject(threadHandle, FALSE, NULL);
+        ZwClose(threadHandle);
+        InterlockedExchange(&m_StopFlag, 0);
+        KeClearEvent(&m_StopEvent);
+        KeClearEvent(&m_WakeEvent);
+        EadDiagPumpStart(status);
+        PublishStatus();
+        return status;
     }
+    ZwClose(threadHandle);
 
     /* Arm the 1 ms high-resolution wake.  Period is in 100 ns units; negative
      * due time = relative.  The thread is already waiting on m_WakeEvent. */
@@ -194,7 +216,7 @@ NTSTATUS CAudioPump::Start()
     /* Review R5: a stream is now being played.  The AVDTP session only opens
      * (and keeps) a stream while this demand is set; it closes it after the
      * idle timeout once Stop() clears the demand. */
-    if (NT_SUCCESS(status)) {
+    {
         CA2dpSession *session = m_AdapterCommon->GetBluetoothSession();
 
         if (session != NULL) {
@@ -207,7 +229,7 @@ NTSTATUS CAudioPump::Start()
         }
     }
     PublishStatus();
-    return status;
+    return STATUS_SUCCESS;
 }
 
 void CAudioPump::Stop()
@@ -240,11 +262,11 @@ void CAudioPump::Stop()
                       ? m_AdapterCommon->GetBluetoothSession()
                       : NULL;
         if (session != NULL) {
-            session->CancelPendingIo();
+            session->CancelPendingMediaIo();
         }
         KeWaitForSingleObject(m_Thread, Executive, KernelMode, FALSE, NULL);
         if (session != NULL) {
-            session->ClearCancelPendingIo();
+            session->ClearCancelPendingMediaIo();
         }
     }
 
@@ -405,6 +427,7 @@ static BOOLEAN EadMapSbcConfig(const avdtp_sbc_caps_t *caps, sbc_config_t *cfg)
 BOOLEAN CAudioPump::TryConfigure()
 {
     CA2dpSession *session = NULL;
+    EAD_SESSION_STATE state;
     const avdtp_sbc_caps_t *caps = NULL;
     sbc_config_t cfg;
     ULONG rate = 0;
@@ -418,6 +441,7 @@ BOOLEAN CAudioPump::TryConfigure()
     ULONG encoderKey;
 
     RtlZeroMemory(&cfg, sizeof(cfg));
+    RtlZeroMemory(&state, sizeof(state));
 
     if (m_AdapterCommon == NULL) {
         status = STATUS_DEVICE_NOT_READY;
@@ -432,15 +456,20 @@ BOOLEAN CAudioPump::TryConfigure()
     m_LastConfigTry = now;
 
     session = m_AdapterCommon->GetBluetoothSession();
-    if (session == NULL || !session->IsStreaming()) {
+    if (session == NULL) {
+        status = STATUS_DEVICE_NOT_READY;
+        goto record;
+    }
+    session->GetState(&state);
+    if (!state.Streaming) {
         status = STATUS_DEVICE_NOT_READY;
         goto record;
     }
 
-    codec = (ULONG)session->Codec();
+    codec = (ULONG)state.Codec;
 
     if (codec == EAD_CODEC_LDAC) {
-        const avdtp_ldac_caps_t *ldac = session->LdacConfiguration();
+        const avdtp_ldac_caps_t *ldac = &state.LdacConfig;
         ULONG eqmode = EadDiagLdacEqmidRequested();
         ULONG eqmid;
         BOOLEAN abr = FALSE;
@@ -560,7 +589,7 @@ BOOLEAN CAudioPump::TryConfigure()
         m_AbrWarmup = abr ? 2u : 0u;
         m_AbrLastFailed = m_Failed;
         m_AbrLastResyncs = m_Resyncs;
-        m_ConfigSerial = session->ConfigSerial();
+        m_ConfigSerial = state.ConfigSerial;
         m_EncoderReady = TRUE;
         configured = TRUE;
         EadDiagLdac((ULONG)STATUS_SUCCESS, m_LdacBitrate, eqmid);
@@ -575,7 +604,7 @@ BOOLEAN CAudioPump::TryConfigure()
         goto record;
     }
 
-    caps = session->SbcConfiguration();
+    caps = &state.SbcConfig;
     if (!EadMapSbcConfig(caps, &cfg)) {
         status = STATUS_NOT_SUPPORTED;
         goto record;
@@ -655,7 +684,7 @@ BOOLEAN CAudioPump::TryConfigure()
                             (ULONGLONG)rate) /
                             (1000ull * (ULONGLONG)(m_FrameSamples != 0
                                                        ? m_FrameSamples : 1u)));
-    m_ConfigSerial = session->ConfigSerial();
+    m_ConfigSerial = state.ConfigSerial;
     m_EncoderReady = TRUE;
     configured = TRUE;
     EAD_DPF("AudioPump: SBC %u Hz, %u ch, %u bit input, %u blocks, %u subbands, "
@@ -1072,10 +1101,15 @@ void CAudioPump::PumpOnce()
     /* A renegotiated stream (after an idle close or a failed attempt) gets a
      * new ConfigSerial: re-initialise the encoder so a codec or format change
      * from one stream to the next is picked up. */
-    if (m_EncoderReady && session != NULL && session->IsStreaming() &&
-        session->ConfigSerial() != m_ConfigSerial) {
-        m_EncoderReady = FALSE;
-        m_LastConfigTry.QuadPart = 0;
+    if (m_EncoderReady && session != NULL) {
+        EAD_SESSION_STATE state;
+
+        RtlZeroMemory(&state, sizeof(state));
+        session->GetState(&state);
+        if (state.Streaming && state.ConfigSerial != m_ConfigSerial) {
+            m_EncoderReady = FALSE;
+            m_LastConfigTry.QuadPart = 0;
+        }
     }
     if (!m_EncoderReady && !TryConfigure()) {
         return;

@@ -57,6 +57,21 @@ typedef enum {
     EAD_CODEC_LDAC = 2
 } EAD_CODEC;
 
+/* Consistent snapshot of the session state published to the pump and the
+ * control-status path (all fields copied under m_StateLock). */
+typedef struct _EAD_SESSION_STATE {
+    BOOLEAN              Streaming;
+    EAD_CODEC            Codec;
+    avdtp_sbc_caps_t     SbcConfig;
+    avdtp_ldac_caps_t    LdacConfig;
+    ULONG                ConfigSerial;
+    ULONG                Attempts;
+    ULONG                StreamRate;
+    ULONG                StreamChannels;
+    ULONG                StreamBits;
+    L2CAP_CHANNEL_HANDLE Media;
+} EAD_SESSION_STATE;
+
 class CA2dpSession
 {
 public:
@@ -72,30 +87,28 @@ public:
     NTSTATUS Start();
     void     Stop();
 
-    BOOLEAN IsStreaming() const { return m_Streaming; }
+    BOOLEAN IsStreaming() const;
+    EAD_CODEC Codec() const;
 
-    /* The negotiated codec and its configuration (SET_CONFIGURATION); valid
-     * once the session is streaming.  The pump reads the one matching
-     * Codec(), so the two sides cannot disagree. */
-    EAD_CODEC Codec() const { return m_Codec; }
-    const avdtp_sbc_caps_t *SbcConfiguration() const { return &m_Config; }
-    const avdtp_ldac_caps_t *LdacConfiguration() const { return &m_LdacConfig; }
+    /* Consistent snapshot of the negotiated codec/configuration and stream
+     * format; safe to call from another thread (pump / control IOCTL). */
+    void GetState(_Out_ EAD_SESSION_STATE *State) const;
 
     /* Incremented on every accepted SET_CONFIGURATION.  The pump compares
      * this with the value it configured against, so a renegotiated stream
      * (possibly a different codec) re-initialises its encoder instead of
      * sending the old codec's data into the new stream. */
-    ULONG ConfigSerial() const { return m_ConfigSerial; }
+    ULONG ConfigSerial() const;
 
     /* Number of negotiation attempts so far (status reporting). */
-    ULONG Attempts() const { return m_Attempt; }
+    ULONG Attempts() const;
 
     /* The KS stream format the pump last told the session about (0 until the
      * first pump Start).  Reported in status even before negotiation succeeds,
      * so the app can explain format/codec mismatches (e.g. SBC at 96 kHz). */
-    ULONG StreamRate() const { return m_FormatRate; }
-    ULONG StreamChannels() const { return m_FormatChannels; }
-    ULONG StreamBits() const { return m_FormatBits; }
+    ULONG StreamRate() const;
+    ULONG StreamChannels() const;
+    ULONG StreamBits() const;
 
     /* One media packet on the transport channel.  Called from the audio pump
      * thread; returns STATUS_DEVICE_NOT_READY when no stream is running, and
@@ -105,12 +118,10 @@ public:
 
     /* Emergency unblock for the audio pump's Stop path: if a media transfer
      * has not completed after a second, the link is effectively dead, so the
-     * pump cancels the outstanding BRB (whichever thread owns it - a stuck
-     * link makes that distinction moot) and re-arms submission afterwards. */
-    void CancelPendingIo();
-    void ClearCancelPendingIo();
-
-    L2CAP_CHANNEL_HANDLE MediaChannel() const { return m_Media; }
+     * pump cancels outstanding media BRBs only (the session's signalling BRBs
+     * are left alone) and re-arms media submission afterwards. */
+    void CancelPendingMediaIo();
+    void ClearCancelPendingMediaIo();
 
     /* Review R5: the stream's lifetime follows the audio stream, not a
      * timer.  The audio pump calls this when its KS stream enters/leaves RUN;
@@ -170,11 +181,16 @@ private:
     KEVENT               m_AudioEvent;  /* set while the pump wants a stream */
     volatile LONG        m_Stop;
     volatile LONG        m_AudioActive; /* R5: the pump's KS stream is RUN */
-    volatile ULONG       m_FormatRate;
-    volatile ULONG       m_FormatChannels;
-    volatile ULONG       m_FormatBits;
-    volatile ULONG       m_FormatSerial;       /* bumped on format change */
-    volatile ULONG       m_ConfigFormatSerial; /* format serial negotiated */
+
+    /* Everything below that the pump or the control-status path reads is
+     * protected by m_StateLock; the session thread updates it only under the
+     * lock.  (Keeps ARM64 weak-memory-order from exposing stale/torn config.) */
+    KSPIN_LOCK           m_StateLock;
+    ULONG                m_FormatRate;
+    ULONG                m_FormatChannels;
+    ULONG                m_FormatBits;
+    ULONG                m_FormatSerial;       /* bumped on format change */
+    ULONG                m_ConfigFormatSerial; /* format serial negotiated */
 
     L2CAP_CHANNEL_HANDLE m_Signalling;
     L2CAP_CHANNEL_HANDLE m_Media;
@@ -182,10 +198,10 @@ private:
     uint8_t              m_Tl;
     uint8_t              m_LocalSeid;
     uint8_t              m_RemoteSeid;
-    EAD_CODEC         m_Codec;
+    EAD_CODEC            m_Codec;
     avdtp_sbc_caps_t     m_Config;
     avdtp_ldac_caps_t    m_LdacConfig;
-    volatile ULONG       m_ConfigSerial; /* bumped on each accepted SET_CONFIG */
+    ULONG                m_ConfigSerial; /* bumped on each accepted SET_CONFIG */
     BOOLEAN              m_Configured;  /* SET_CONFIGURATION was accepted */
     BOOLEAN              m_Streaming;
     ULONG                m_Attempt;     /* negotiation attempts so far */

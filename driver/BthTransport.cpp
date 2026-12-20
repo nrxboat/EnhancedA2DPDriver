@@ -31,7 +31,9 @@ CA2dpBthTransport::CA2dpBthTransport()
     m_Peer = 0;
     KeInitializeSpinLock(&m_PendingLock);
     RtlZeroMemory(m_PendingIrps, sizeof(m_PendingIrps));
-    m_CancelRequested = FALSE;
+    RtlZeroMemory(m_PendingScope, sizeof(m_PendingScope));
+    m_CancelAll = FALSE;
+    m_CancelMedia = FALSE;
 }
 
 CA2dpBthTransport::~CA2dpBthTransport()
@@ -127,8 +129,10 @@ NTSTATUS CA2dpBthTransport::Initialize(_In_ PDEVICE_OBJECT Fdo, _In_ PDEVICE_OBJ
     m_Fdo = Fdo;
     m_Target = Target;
     ObReferenceObject(m_Target);
-    m_CancelRequested = FALSE;
+    m_CancelAll = FALSE;
+    m_CancelMedia = FALSE;
     RtlZeroMemory(m_PendingIrps, sizeof(m_PendingIrps));
+    RtlZeroMemory(m_PendingScope, sizeof(m_PendingScope));
     m_Peer = 0;
 
     status = QueryProfileInterface();
@@ -172,7 +176,8 @@ void CA2dpBthTransport::Uninitialize()
  * BRB submission
  *===========================================================================*/
 
-NTSTATUS CA2dpBthTransport::SubmitBrb(_In_ PBRB Brb, _In_ ULONG TimeoutMs)
+NTSTATUS CA2dpBthTransport::SubmitBrb(_In_ PBRB Brb, _In_ ULONG TimeoutMs,
+                                       _In_ EAD_BRB_SCOPE Scope)
 {
     NTSTATUS            status;
     PIRP                irp;
@@ -222,11 +227,13 @@ NTSTATUS CA2dpBthTransport::SubmitBrb(_In_ PBRB Brb, _In_ ULONG TimeoutMs)
     for (i = 0; i < EAD_MAX_PENDING_BRBS; i++) {
         if (m_PendingIrps[i] == NULL) {
             m_PendingIrps[i] = irp;
+            m_PendingScope[i] = Scope;
             slot = i;
             break;
         }
     }
-    cancelNow = m_CancelRequested;
+    cancelNow = m_CancelAll ||
+                (Scope == EAD_BRB_SCOPE_MEDIA && m_CancelMedia);
     KeReleaseSpinLock(&m_PendingLock, oldIrql);
 
     if (slot == EAD_MAX_PENDING_BRBS) {
@@ -280,6 +287,7 @@ NTSTATUS CA2dpBthTransport::SubmitBrb(_In_ PBRB Brb, _In_ ULONG TimeoutMs)
      * cancel against a freed IRP is a use-after-free. */
     KeAcquireSpinLock(&m_PendingLock, &oldIrql);
     m_PendingIrps[slot] = NULL;
+    m_PendingScope[slot] = EAD_BRB_SCOPE_CONTROL;
     KeReleaseSpinLock(&m_PendingLock, oldIrql);
 
     IoFreeIrp(irp);
@@ -297,7 +305,7 @@ void CA2dpBthTransport::CancelPending()
      * the lock) first, or every subsequent BRB is cancelled the moment it is
      * submitted. */
     KeAcquireSpinLock(&m_PendingLock, &oldIrql);
-    m_CancelRequested = TRUE;
+    m_CancelAll = TRUE;
     for (i = 0; i < EAD_MAX_PENDING_BRBS; i++) {
         if (m_PendingIrps[i] != NULL) {
             /* Cancelling under the lock serializes with the pointer withdrawal
@@ -310,20 +318,37 @@ void CA2dpBthTransport::CancelPending()
     KeReleaseSpinLock(&m_PendingLock, oldIrql);
 }
 
-void CA2dpBthTransport::ClearCancelPending()
+void CA2dpBthTransport::CancelPendingMedia()
+{
+    KIRQL oldIrql;
+    ULONG i;
+
+    KeAcquireSpinLock(&m_PendingLock, &oldIrql);
+    m_CancelMedia = TRUE;
+    for (i = 0; i < EAD_MAX_PENDING_BRBS; i++) {
+        if (m_PendingIrps[i] != NULL &&
+            m_PendingScope[i] == EAD_BRB_SCOPE_MEDIA) {
+            (void)IoCancelIrp(m_PendingIrps[i]);
+        }
+    }
+    KeReleaseSpinLock(&m_PendingLock, oldIrql);
+}
+
+void CA2dpBthTransport::ClearCancelPendingMedia()
 {
     KIRQL   oldIrql;
-    BOOLEAN anyPending = FALSE;
+    BOOLEAN anyMedia = FALSE;
     ULONG   i;
 
     KeAcquireSpinLock(&m_PendingLock, &oldIrql);
     for (i = 0; i < EAD_MAX_PENDING_BRBS; i++) {
-        if (m_PendingIrps[i] != NULL) {
-            anyPending = TRUE;
+        if (m_PendingIrps[i] != NULL &&
+            m_PendingScope[i] == EAD_BRB_SCOPE_MEDIA) {
+            anyMedia = TRUE;
         }
     }
-    if (!anyPending) {
-        m_CancelRequested = FALSE;
+    if (!anyMedia) {
+        m_CancelMedia = FALSE;
     }
     KeReleaseSpinLock(&m_PendingLock, oldIrql);
 }
@@ -582,7 +607,8 @@ NTSTATUS CA2dpBthTransport::CloseChannel(_In_ L2CAP_CHANNEL_HANDLE Handle)
 NTSTATUS CA2dpBthTransport::Send(_In_ L2CAP_CHANNEL_HANDLE Handle,
                                  _In_reads_bytes_(Length) const void *Data,
                                  _In_ ULONG Length,
-                                 _In_ ULONG TimeoutMs)
+                                 _In_ ULONG TimeoutMs,
+                                 _In_ EAD_BRB_SCOPE Scope)
 {
     PBRB        brb;
     NTSTATUS    status;
@@ -605,7 +631,7 @@ NTSTATUS CA2dpBthTransport::Send(_In_ L2CAP_CHANNEL_HANDLE Handle,
     brb->BrbL2caAclTransfer.Timeout = 0;
     brb->BrbL2caAclTransfer.RemainingBufferSize = 0;
 
-    status = SubmitBrb(brb, TimeoutMs);
+    status = SubmitBrb(brb, TimeoutMs, Scope);
 
     /* A write completes only after the port took the whole buffer; a shorter
      * count would mean the frame was truncated, which must not be silent. */

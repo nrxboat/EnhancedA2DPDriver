@@ -66,6 +66,14 @@
  * spare; CancelPending walks the table (review R4, 2026-12-20). */
 #define EAD_MAX_PENDING_BRBS     8
 
+/* Cancellation scope: control-path BRBs (signalling/open/close) are only
+ * cancelled on full teardown; the pump's emergency unblock cancels media
+ * transfers only, so a live session's signalling read/reply is not aborted. */
+typedef enum {
+    EAD_BRB_SCOPE_CONTROL = 0,
+    EAD_BRB_SCOPE_MEDIA   = 1
+} EAD_BRB_SCOPE;
+
 class CA2dpBthTransport
 {
 public:
@@ -120,7 +128,8 @@ public:
     NTSTATUS Send(_In_ L2CAP_CHANNEL_HANDLE Handle,
                   _In_reads_bytes_(Length) const void *Data,
                   _In_ ULONG Length,
-                  _In_ ULONG TimeoutMs = EAD_BRB_IO_TIMEOUT_MS);
+                  _In_ ULONG TimeoutMs = EAD_BRB_IO_TIMEOUT_MS,
+                  _In_ EAD_BRB_SCOPE Scope = EAD_BRB_SCOPE_CONTROL);
 
     /* BRB_L2CA_ACL_TRANSFER, direction in, with timeout.  Returns the bytes
      * actually received (short reads are normal: one L2CAP PDU per call).
@@ -131,19 +140,21 @@ public:
                      _In_ ULONG TimeoutMs,
                      _Out_ ULONG *BytesReceived);
 
-    /* Cancels the BRB currently in flight, if any.  This is the regular way
-     * to unblock a waiting submitter during teardown; without it, a port that
-     * never completes a BRB would hang the session thread and the removal
-     * path with it.  Safe to call from PASSIVE_LEVEL at any time. */
+    /* Cancels every BRB currently in flight (full teardown path).  This is
+     * the regular way to unblock a waiting submitter during removal; without
+     * it, a port that never completes a BRB would hang the session thread and
+     * the removal path with it.  Safe to call from PASSIVE_LEVEL at any time. */
     void CancelPending();
 
-    /* Re-arms submission after a CancelPending that was used as an emergency
-     * unblock (the flag is one-way; see CancelPending).  No-op while a BRB is
-     * still in flight. */
-    void ClearCancelPending();
+    /* Cancels only in-flight media-scope BRBs and remembers the media cancel
+     * for subsequent media submits until ClearCancelPendingMedia(); control
+     * (signalling) BRBs are left alone. */
+    void CancelPendingMedia();
+    void ClearCancelPendingMedia();
 
 private:
-    NTSTATUS SubmitBrb(_In_ PBRB Brb, _In_ ULONG TimeoutMs);
+    NTSTATUS SubmitBrb(_In_ PBRB Brb, _In_ ULONG TimeoutMs,
+                       _In_ EAD_BRB_SCOPE Scope = EAD_BRB_SCOPE_CONTROL);
     NTSTATUS QueryProfileInterface();
     NTSTATUS QueryLocalAddress();
 
@@ -162,7 +173,9 @@ private:
      * without it. */
     KSPIN_LOCK                   m_PendingLock;
     PIRP                         m_PendingIrps[EAD_MAX_PENDING_BRBS];
-    BOOLEAN                      m_CancelRequested;
+    EAD_BRB_SCOPE                m_PendingScope[EAD_MAX_PENDING_BRBS];
+    BOOLEAN                      m_CancelAll;
+    BOOLEAN                      m_CancelMedia;
 };
 
 #endif /* _EAD_BTHTRANSPORT_H_ */

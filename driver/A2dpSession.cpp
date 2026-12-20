@@ -6,6 +6,12 @@
 #include "A2dpSession.h"
 #include "Adapter.h"
 
+/* Declared in ntifs.h (which cannot be mixed with ntddk.h here); the kernel
+ * exports it for waiting on a raw thread handle. */
+extern "C" NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(
+    _In_ HANDLE Handle, _In_ BOOLEAN Alertable,
+    _In_opt_ PLARGE_INTEGER Timeout);
+
 /*-----------------------------------------------------------------------------
  * SBC configuration selection
  *
@@ -14,19 +20,6 @@
  * order is what a good source wants first: 44.1 kHz joint stereo, 16 blocks,
  * 8 subbands, loudness allocation (A2DP 1.3.2 4.3.2).
  *---------------------------------------------------------------------------*/
-
-static uint8_t EadPickMask(const uint8_t advertised, const uint8_t *preference,
-                              size_t count)
-{
-    size_t i;
-
-    for (i = 0; i < count; i++) {
-        if ((advertised & preference[i]) != 0) {
-            return preference[i];
-        }
-    }
-    return 0;
-}
 
 /* Octets-per-block check: the SBC frame length formula (A2DP App. B 12.9)
  * divides by 8, so a configuration whose total bit count is not a multiple of
@@ -70,94 +63,37 @@ static uint8_t EadLdacSfMask(ULONG Rate)
     }
 }
 
-/* Choose an SBC configuration for the stream format the endpoint was opened
- * with: the rate must match exactly (no resampler) and only the requested
- * channel count is acceptable.  The pump converts 24/32-bit PCM to 16-bit
- * for SBC, so any supported bit depth is fine here. */
-static NTSTATUS EadChooseSbcConfiguration(const avdtp_sbc_caps_t *advertised,
-                                             ULONG RequestedRate,
-                                             ULONG RequestedChannels,
-                                             avdtp_sbc_caps_t *chosen)
-{
-    /* Joint stereo first: it is the classic 44.1 kHz / 328 kb/s configuration
-     * and typically sounds better at the same bitpool.  The bring-up bisect
-     * that preferred plain STEREO while the CRC was suspect is over - the
-     * round-trip test covers the joint path (join bits + their CRC coverage).
-     * The -diag build can flip to plain STEREO at run time (M2PlainStereo). */
-    uint8_t cm_pref[3] = { AVDTP_SBC_CM_JOINT_STEREO, AVDTP_SBC_CM_STEREO,
-                           AVDTP_SBC_CM_DUAL_CHANNEL };
-    static const uint8_t bl_pref[4] = { AVDTP_SBC_BL_16, AVDTP_SBC_BL_12,
-                                        AVDTP_SBC_BL_8, AVDTP_SBC_BL_4 };
-    static const uint8_t sb_pref[2] = { AVDTP_SBC_SUBBANDS_8, AVDTP_SBC_SUBBANDS_4 };
-    static const uint8_t am_pref[2] = { AVDTP_SBC_ALLOC_LOUDNESS, AVDTP_SBC_ALLOC_SNR };
+/* Maximum number of SBC SET_CONFIGURATION fallbacks tried for one sink SEP.
+ * 3 channel modes x 4 block lengths x 2 subband counts x 2 allocations = 48. */
+#define EAD_MAX_SBC_CANDIDATES 48
 
-    uint8_t bitpool;
+/* Pick a byte-aligned bitpool for one (channel mode, blocks, subbands)
+ * combination, preferring the classic 53 and staying inside the sink's
+ * advertised min/max range.  The -diag M2Bitpool knob still overrides. */
+static NTSTATUS EadChooseSbcBitpool(const avdtp_sbc_caps_t *advertised,
+                                    uint8_t channel_mode, uint8_t block_length,
+                                    uint8_t subbands, uint8_t *bitpoolOut)
+{
+    uint8_t bitpool = 53;
     unsigned limit;
     int delta;
 
-    if (advertised == NULL || chosen == NULL) {
+    if (advertised == NULL || bitpoolOut == NULL ||
+        advertised->min_bitpool > advertised->max_bitpool) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (RequestedChannels != 1 && RequestedChannels != 2) {
-        return STATUS_NOT_SUPPORTED;
-    }
-
-    RtlZeroMemory(chosen, sizeof(*chosen));
-
-    /* Exact rate: the pump has no resampler. */
-    if (RequestedRate == 44100u &&
-        (advertised->sampling_freq & AVDTP_SBC_SF_44100) != 0) {
-        chosen->sampling_freq = AVDTP_SBC_SF_44100;
-    } else if (RequestedRate == 48000u &&
-               (advertised->sampling_freq & AVDTP_SBC_SF_48000) != 0) {
-        chosen->sampling_freq = AVDTP_SBC_SF_48000;
-    } else {
-        return STATUS_NOT_SUPPORTED;
-    }
-
-    if (RequestedChannels == 1) {
-        if ((advertised->channel_mode & AVDTP_SBC_CM_MONO) == 0) {
-            return STATUS_NOT_SUPPORTED;
-        }
-        chosen->channel_mode = AVDTP_SBC_CM_MONO;
-    } else {
-        if (EadDiagPlainStereoRequested()) {
-            cm_pref[0] = AVDTP_SBC_CM_STEREO;
-            cm_pref[1] = AVDTP_SBC_CM_JOINT_STEREO;
-        }
-        chosen->channel_mode = EadPickMask(advertised->channel_mode, cm_pref, 3);
-        if (chosen->channel_mode == 0) {
-            return STATUS_NOT_SUPPORTED;
-        }
-    }
-
-    chosen->block_length  = EadPickMask(advertised->block_length, bl_pref, 4);
-    chosen->subbands      = EadPickMask(advertised->subbands, sb_pref, 2);
-    chosen->allocation    = EadPickMask(advertised->allocation, am_pref, 2);
-
-    if (chosen->block_length == 0 || chosen->subbands == 0 ||
-        chosen->allocation == 0) {
-        return STATUS_NOT_SUPPORTED;
-    }
-
-    /* 44.1 kHz joint stereo, 16 blocks, 8 subbands at bitpool 53 is the
-     * classic 328 kb/s configuration (SBC frame length 119 octets). */
-    bitpool = 53;
     {
-        /* -diag knob: forcing a bitpool is how a sink that chokes on the
-         * full-rate stream can be told apart from one that rejects the
-         * bitstream outright. */
         ULONG forced = EadDiagBitpoolOverride();
 
         if (forced > 0 && forced <= 0xFF) {
             bitpool = (uint8_t)forced;
         }
     }
-    limit = ((chosen->channel_mode == AVDTP_SBC_CM_MONO) ||
-             (chosen->channel_mode == AVDTP_SBC_CM_DUAL_CHANNEL))
+    limit = ((channel_mode == AVDTP_SBC_CM_MONO) ||
+             (channel_mode == AVDTP_SBC_CM_DUAL_CHANNEL))
                 ? 16u
                 : 32u;
-    limit *= (chosen->subbands == AVDTP_SBC_SUBBANDS_8) ? 8u : 4u;
+    limit *= (subbands == AVDTP_SBC_SUBBANDS_8) ? 8u : 4u;
 
     if (bitpool > advertised->max_bitpool) {
         bitpool = advertised->max_bitpool;
@@ -166,28 +102,129 @@ static NTSTATUS EadChooseSbcConfiguration(const avdtp_sbc_caps_t *advertised,
         bitpool = advertised->min_bitpool;
     }
 
-    /* Move off a non-byte-aligned value if the sink's range allows it. */
-    for (delta = 0; delta <= 4; delta++) {
-        int candidate;
+    /* Prefer a nearby byte-aligned value; then scan outward through the whole
+     * advertised range so an unusual min/max range still yields a candidate. */
+    for (delta = 0; delta <= 255; delta++) {
         int sign;
 
         for (sign = (delta == 0) ? 1 : -1; sign <= 1; sign += 2) {
-            candidate = (int)bitpool + sign * delta;
+            int candidate = (int)bitpool + sign * delta;
+
             if (candidate < (int)advertised->min_bitpool ||
                 candidate > (int)advertised->max_bitpool ||
                 candidate <= 0 || (unsigned)candidate > limit) {
                 continue;
             }
-            if (EadBitpoolByteAligned(chosen->channel_mode, chosen->block_length,
-                                         chosen->subbands, (uint8_t)candidate)) {
-                chosen->min_bitpool = (uint8_t)candidate;
-                chosen->max_bitpool = (uint8_t)candidate;
+            if (EadBitpoolByteAligned(channel_mode, block_length,
+                                      subbands, (uint8_t)candidate)) {
+                *bitpoolOut = (uint8_t)candidate;
                 return STATUS_SUCCESS;
             }
         }
     }
-
     return STATUS_INVALID_PARAMETER;
+}
+
+/* Build an ordered list of valid SBC configurations for the stream format the
+ * endpoint was opened with.  The rate must match exactly (no resampler) and
+ * only the requested channel count is acceptable.  Candidates vary channel
+ * mode, block length, subbands and allocation so a sink that advertises a
+ * combination but rejects SET_CONFIGURATION gets the next one (review 3.7). */
+static ULONG EadBuildSbcCandidates(const avdtp_sbc_caps_t *advertised,
+                                   ULONG RequestedRate, ULONG RequestedChannels,
+                                   avdtp_sbc_caps_t *out, ULONG capacity)
+{
+    uint8_t cm_pref[3] = { AVDTP_SBC_CM_JOINT_STEREO, AVDTP_SBC_CM_STEREO,
+                           AVDTP_SBC_CM_DUAL_CHANNEL };
+    static const uint8_t bl_pref[4] = { AVDTP_SBC_BL_16, AVDTP_SBC_BL_12,
+                                        AVDTP_SBC_BL_8, AVDTP_SBC_BL_4 };
+    static const uint8_t sb_pref[2] = { AVDTP_SBC_SUBBANDS_8, AVDTP_SBC_SUBBANDS_4 };
+    static const uint8_t am_pref[2] = { AVDTP_SBC_ALLOC_LOUDNESS, AVDTP_SBC_ALLOC_SNR };
+    uint8_t sf = 0;
+    ULONG count = 0;
+    size_t ci, bi, si, ai;
+
+    if (advertised == NULL || out == NULL || capacity == 0) {
+        return 0;
+    }
+    if (RequestedChannels != 1 && RequestedChannels != 2) {
+        return 0;
+    }
+
+    /* Exact rate: the pump has no resampler. */
+    if (RequestedRate == 44100u &&
+        (advertised->sampling_freq & AVDTP_SBC_SF_44100) != 0) {
+        sf = AVDTP_SBC_SF_44100;
+    } else if (RequestedRate == 48000u &&
+               (advertised->sampling_freq & AVDTP_SBC_SF_48000) != 0) {
+        sf = AVDTP_SBC_SF_48000;
+    } else {
+        return 0;
+    }
+
+    if (RequestedChannels == 1) {
+        if ((advertised->channel_mode & AVDTP_SBC_CM_MONO) == 0) {
+            return 0;
+        }
+        cm_pref[0] = AVDTP_SBC_CM_MONO;
+        cm_pref[1] = 0;
+        cm_pref[2] = 0;
+    } else if (EadDiagPlainStereoRequested()) {
+        cm_pref[0] = AVDTP_SBC_CM_STEREO;
+        cm_pref[1] = AVDTP_SBC_CM_JOINT_STEREO;
+    }
+
+    for (ci = 0; ci < 3; ci++) {
+        uint8_t cm = cm_pref[ci];
+
+        if (cm == 0 || (advertised->channel_mode & cm) == 0) {
+            continue;
+        }
+        if ((RequestedChannels == 1 && cm != AVDTP_SBC_CM_MONO) ||
+            (RequestedChannels == 2 && cm == AVDTP_SBC_CM_MONO)) {
+            continue;
+        }
+        for (bi = 0; bi < 4; bi++) {
+            uint8_t bl = bl_pref[bi];
+
+            if ((advertised->block_length & bl) == 0) {
+                continue;
+            }
+            for (si = 0; si < 2; si++) {
+                uint8_t sb = sb_pref[si];
+
+                if ((advertised->subbands & sb) == 0) {
+                    continue;
+                }
+                for (ai = 0; ai < 2; ai++) {
+                    uint8_t am = am_pref[ai];
+                    uint8_t bp;
+                    avdtp_sbc_caps_t *c;
+
+                    if ((advertised->allocation & am) == 0) {
+                        continue;
+                    }
+                    if (!NT_SUCCESS(EadChooseSbcBitpool(advertised, cm, bl,
+                                                        sb, &bp))) {
+                        continue;
+                    }
+                    c = &out[count++];
+                    RtlZeroMemory(c, sizeof(*c));
+                    c->sampling_freq = sf;
+                    c->channel_mode = cm;
+                    c->block_length = bl;
+                    c->subbands = sb;
+                    c->allocation = am;
+                    c->min_bitpool = bp;
+                    c->max_bitpool = bp;
+                    if (count >= capacity) {
+                        return count;
+                    }
+                }
+            }
+        }
+    }
+    return count;
 }
 
 /*=============================================================================
@@ -200,6 +237,7 @@ CA2dpSession::CA2dpSession()
     m_Fdo = NULL;
     m_Adapter = NULL;
     m_Thread = NULL;
+    KeInitializeSpinLock(&m_StateLock);
     KeInitializeEvent(&m_StopEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&m_ReceiveEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&m_DisconnectEvent, NotificationEvent, FALSE);
@@ -236,6 +274,91 @@ CA2dpSession::CA2dpSession()
 CA2dpSession::~CA2dpSession()
 {
     Stop();
+}
+
+void CA2dpSession::GetState(_Out_ EAD_SESSION_STATE *State) const
+{
+    KIRQL oldIrql;
+    CA2dpSession *self = const_cast<CA2dpSession *>(this);
+
+    if (State == NULL) {
+        return;
+    }
+    KeAcquireSpinLock(&self->m_StateLock, &oldIrql);
+    State->Streaming = self->m_Streaming;
+    State->Codec = self->m_Codec;
+    State->SbcConfig = self->m_Config;
+    State->LdacConfig = self->m_LdacConfig;
+    State->ConfigSerial = self->m_ConfigSerial;
+    State->Attempts = self->m_Attempt;
+    State->StreamRate = self->m_FormatRate;
+    State->StreamChannels = self->m_FormatChannels;
+    State->StreamBits = self->m_FormatBits;
+    State->Media = self->m_Media;
+    KeReleaseSpinLock(&self->m_StateLock, oldIrql);
+}
+
+BOOLEAN CA2dpSession::IsStreaming() const
+{
+    EAD_SESSION_STATE state;
+
+    RtlZeroMemory(&state, sizeof(state));
+    GetState(&state);
+    return state.Streaming;
+}
+
+EAD_CODEC CA2dpSession::Codec() const
+{
+    EAD_SESSION_STATE state;
+
+    RtlZeroMemory(&state, sizeof(state));
+    GetState(&state);
+    return state.Codec;
+}
+
+ULONG CA2dpSession::ConfigSerial() const
+{
+    EAD_SESSION_STATE state;
+
+    RtlZeroMemory(&state, sizeof(state));
+    GetState(&state);
+    return state.ConfigSerial;
+}
+
+ULONG CA2dpSession::Attempts() const
+{
+    EAD_SESSION_STATE state;
+
+    RtlZeroMemory(&state, sizeof(state));
+    GetState(&state);
+    return state.Attempts;
+}
+
+ULONG CA2dpSession::StreamRate() const
+{
+    EAD_SESSION_STATE state;
+
+    RtlZeroMemory(&state, sizeof(state));
+    GetState(&state);
+    return state.StreamRate;
+}
+
+ULONG CA2dpSession::StreamChannels() const
+{
+    EAD_SESSION_STATE state;
+
+    RtlZeroMemory(&state, sizeof(state));
+    GetState(&state);
+    return state.StreamChannels;
+}
+
+ULONG CA2dpSession::StreamBits() const
+{
+    EAD_SESSION_STATE state;
+
+    RtlZeroMemory(&state, sizeof(state));
+    GetState(&state);
+    return state.StreamBits;
 }
 
 NTSTATUS CA2dpSession::Initialize(_In_ CA2dpBthTransport *Transport,
@@ -283,12 +406,25 @@ NTSTATUS CA2dpSession::Start()
 
     status = ObReferenceObjectByHandle(threadHandle, THREAD_ALL_ACCESS, NULL,
                                        KernelMode, (PVOID *)&m_Thread, NULL);
-    ZwClose(threadHandle);
-
     if (!NT_SUCCESS(status)) {
+        /* Same cleanup as the pump: the thread is already running and holds
+         * a pointer to this session.  Stop it and wait on the raw handle
+         * before returning failure, or the caller could free the session
+         * while the thread is still executing Run(). */
         m_Thread = NULL;
+        InterlockedExchange(&m_Stop, 1);
+        KeSetEvent(&m_StopEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&m_ReceiveEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&m_DisconnectEvent, IO_NO_INCREMENT, FALSE);
+        (void)ZwWaitForSingleObject(threadHandle, FALSE, NULL);
+        ZwClose(threadHandle);
+        InterlockedExchange(&m_Stop, 0);
+        KeClearEvent(&m_StopEvent);
+        KeClearEvent(&m_ReceiveEvent);
+        KeClearEvent(&m_DisconnectEvent);
         return status;
     }
+    ZwClose(threadHandle);
 
     return STATUS_SUCCESS;
 }
@@ -384,14 +520,21 @@ void CA2dpSession::Run()
             break;
         }
 
-        m_Attempt++;
-        m_Streaming = FALSE;
-        m_Configured = FALSE;
-        m_Signalling = NULL;
-        m_Media = NULL;
-        m_RemoteSeid = 0;
-        m_Codec = EAD_CODEC_NONE;
-        RtlZeroMemory(&m_LdacConfig, sizeof(m_LdacConfig));
+        {
+            KIRQL oldIrql;
+
+            KeAcquireSpinLock(&m_StateLock, &oldIrql);
+            m_Attempt++;
+            m_Streaming = FALSE;
+            m_Configured = FALSE;
+            m_Signalling = NULL;
+            m_Media = NULL;
+            m_RemoteSeid = 0;
+            m_Codec = EAD_CODEC_NONE;
+            RtlZeroMemory(&m_Config, sizeof(m_Config));
+            RtlZeroMemory(&m_LdacConfig, sizeof(m_LdacConfig));
+            KeReleaseSpinLock(&m_StateLock, oldIrql);
+        }
 
         RunOnce(&peerClosed);
 
@@ -439,6 +582,8 @@ void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut)
     int         teardownSignal = 0;
     BOOLEAN     streaming = FALSE;
     BOOLEAN     peerClosed = FALSE;
+    L2CAP_CHANNEL_HANDLE sigHandle = NULL;
+    L2CAP_CHANNEL_HANDLE mediaHandle = NULL;
 
     *PeerClosedOut = FALSE;
 
@@ -492,7 +637,13 @@ void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut)
         goto done;
     }
 
-    m_Streaming = TRUE;
+    {
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&m_StateLock, &oldIrql);
+        m_Streaming = TRUE;
+        KeReleaseSpinLock(&m_StateLock, oldIrql);
+    }
     streaming = TRUE;
     EadDiagRecord(EAD_DIAG_STREAMING, STATUS_SUCCESS, m_RemoteSeid,
                      (m_Codec == EAD_CODEC_LDAC)
@@ -522,10 +673,20 @@ void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut)
         /* The KS stream format changed under an established stream (for
          * example the user picked a new format in Sound settings): close it
          * and let the outer loop renegotiate for the new format. */
-        if (m_FormatSerial != m_ConfigFormatSerial) {
-            EAD_DPF("AVDTP: stream format changed, closing for renegotiation\n");
-            status = STATUS_SUCCESS;
-            break;
+        {
+            ULONG fmtSerial;
+            ULONG cfgSerial;
+            KIRQL oldIrql;
+
+            KeAcquireSpinLock(&m_StateLock, &oldIrql);
+            fmtSerial = m_FormatSerial;
+            cfgSerial = m_ConfigFormatSerial;
+            KeReleaseSpinLock(&m_StateLock, oldIrql);
+            if (fmtSerial != cfgSerial) {
+                EAD_DPF("AVDTP: stream format changed, closing for renegotiation\n");
+                status = STATUS_SUCCESS;
+                break;
+            }
         }
 
         /* Review R5: close the stream once the audio pump has been idle for
@@ -550,6 +711,11 @@ void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut)
         status = ReceiveMessage(payload, sizeof(payload), &payloadLength,
                                 &signal, &tl, &type, 250);
         if (status == STATUS_IO_TIMEOUT || status == STATUS_TIMEOUT) {
+            continue;
+        }
+        if (status == STATUS_BUFFER_TOO_SMALL) {
+            /* A peer command larger than the idle scratch buffer: ignore it
+             * instead of tearing down a live stream. */
             continue;
         }
         if (!NT_SUCCESS(status)) {
@@ -636,26 +802,34 @@ done:
             teardownSignal = AVDTP_SIG_ABORT;
         }
     }
-    m_Streaming = FALSE;
+    {
+        KIRQL oldIrql;
 
-    if (m_Signalling != NULL && m_RemoteSeid != 0 && teardownSignal != 0) {
+        KeAcquireSpinLock(&m_StateLock, &oldIrql);
+        m_Streaming = FALSE;
+        sigHandle = m_Signalling;
+        mediaHandle = m_Media;
+        m_Signalling = NULL;
+        m_Media = NULL;
+        KeReleaseSpinLock(&m_StateLock, oldIrql);
+    }
+
+    if (sigHandle != NULL && m_RemoteSeid != 0 && teardownSignal != 0) {
         uint8_t cmd[8];
         int     built = avdtp_build_seid_command(cmd, sizeof(cmd),
                                                  (uint8_t)((m_Tl + 1) & 0x0F),
                                                  (avdtp_signal_id_t)teardownSignal,
                                                  m_RemoteSeid);
         if (built > 0) {
-            (void)m_Transport->Send(m_Signalling, cmd, (ULONG)built);
+            (void)m_Transport->Send(sigHandle, cmd, (ULONG)built);
         }
     }
 
-    if (m_Media != NULL) {
-        (void)m_Transport->CloseChannel(m_Media);
-        m_Media = NULL;
+    if (mediaHandle != NULL) {
+        (void)m_Transport->CloseChannel(mediaHandle);
     }
-    if (m_Signalling != NULL) {
-        (void)m_Transport->CloseChannel(m_Signalling);
-        m_Signalling = NULL;
+    if (sigHandle != NULL) {
+        (void)m_Transport->CloseChannel(sigHandle);
     }
 
     /* The teardown record keeps the failure status and why the attempt ended;
@@ -673,25 +847,32 @@ done:
 NTSTATUS CA2dpSession::SendMedia(_In_reads_bytes_(Length) const void *Data,
                                  _In_ ULONG Length)
 {
-    if (m_Media == NULL || !m_Streaming || Data == NULL || Length == 0) {
+    EAD_SESSION_STATE state;
+
+    if (Data == NULL || Length == 0) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    RtlZeroMemory(&state, sizeof(state));
+    GetState(&state);
+    if (state.Media == NULL || !state.Streaming) {
         return STATUS_DEVICE_NOT_READY;
     }
     /* 200 ms is several frame periods: long enough for a normal ACL burst,
      * short enough that a stalled transport costs at most a few frames. */
-    return m_Transport->Send(m_Media, Data, Length, 200);
+    return m_Transport->Send(state.Media, Data, Length, 200, EAD_BRB_SCOPE_MEDIA);
 }
 
-void CA2dpSession::CancelPendingIo()
+void CA2dpSession::CancelPendingMediaIo()
 {
     if (m_Transport != NULL) {
-        m_Transport->CancelPending();
+        m_Transport->CancelPendingMedia();
     }
 }
 
-void CA2dpSession::ClearCancelPendingIo()
+void CA2dpSession::ClearCancelPendingMediaIo()
 {
     if (m_Transport != NULL) {
-        m_Transport->ClearCancelPending();
+        m_Transport->ClearCancelPendingMedia();
     }
 }
 
@@ -702,14 +883,17 @@ void CA2dpSession::ClearCancelPendingIo()
 void CA2dpSession::SetStreamFormat(_In_ ULONG Rate, _In_ ULONG Channels,
                                    _In_ ULONG Bits)
 {
-    if (m_FormatRate == Rate && m_FormatChannels == Channels &&
-        m_FormatBits == Bits) {
-        return;
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+    if (m_FormatRate != Rate || m_FormatChannels != Channels ||
+        m_FormatBits != Bits) {
+        m_FormatRate = Rate;
+        m_FormatChannels = Channels;
+        m_FormatBits = Bits;
+        m_FormatSerial++;
     }
-    InterlockedExchange((volatile LONG *)&m_FormatRate, (LONG)Rate);
-    InterlockedExchange((volatile LONG *)&m_FormatChannels, (LONG)Channels);
-    InterlockedExchange((volatile LONG *)&m_FormatBits, (LONG)Bits);
-    InterlockedIncrement((volatile LONG *)&m_FormatSerial);
+    KeReleaseSpinLock(&m_StateLock, oldIrql);
 }
 
 void CA2dpSession::SetAudioActive(_In_ BOOLEAN Active)
@@ -764,6 +948,8 @@ BOOLEAN CA2dpSession::WaitForAudio()
 NTSTATUS CA2dpSession::OpenSignalling()
 {
     NTSTATUS status;
+    L2CAP_CHANNEL_HANDLE handle = NULL;
+    KIRQL oldIrql;
 
     /* Variant 1: the configured channel (MTU range + indications). */
     status = m_Transport->OpenChannel(AVDTP_PSM,
@@ -774,8 +960,11 @@ NTSTATUS CA2dpSession::OpenSignalling()
                                       IndicationCallback,
                                       this,
                                       m_Fdo,
-                                      &m_Signalling);
+                                      &handle);
     if (NT_SUCCESS(status)) {
+        KeAcquireSpinLock(&m_StateLock, &oldIrql);
+        m_Signalling = handle;
+        KeReleaseSpinLock(&m_StateLock, oldIrql);
         m_OpenVariant = 1;
         m_SigVariant = 1;
         return status;
@@ -786,23 +975,32 @@ NTSTATUS CA2dpSession::OpenSignalling()
      * run (0xC000000D); reads still work on a bare channel (the session polls
      * with timeouts), so this keeps the bring-up moving and the diag records
      * which form the stack accepted. */
+    handle = NULL;
+    status = m_Transport->OpenChannel(AVDTP_PSM,
+                                      m_Peer,
+                                      48,
+                                      EAD_L2CAP_MTU_PREF,
+                                      FALSE,
+                                      NULL,
+                                      NULL,
+                                      NULL,
+                                      &handle);
+    if (NT_SUCCESS(status)) {
+        KeAcquireSpinLock(&m_StateLock, &oldIrql);
+        m_Signalling = handle;
+        KeReleaseSpinLock(&m_StateLock, oldIrql);
+    }
     m_OpenVariant = 2;
     m_SigVariant = 2;
-    return m_Transport->OpenChannel(AVDTP_PSM,
-                                    m_Peer,
-                                    48,
-                                    EAD_L2CAP_MTU_PREF,
-                                    FALSE,
-                                    NULL,
-                                    NULL,
-                                    NULL,
-                                    &m_Signalling);
+    return status;
 }
 
 NTSTATUS CA2dpSession::OpenMedia()
 {
     NTSTATUS status;
-    USHORT   mtuMax = (m_Codec == EAD_CODEC_LDAC)
+    L2CAP_CHANNEL_HANDLE handle = NULL;
+    KIRQL oldIrql;
+    USHORT   mtuMax = (Codec() == EAD_CODEC_LDAC)
                           ? EAD_L2CAP_MTU_LDAC
                           : EAD_L2CAP_MTU_PREF;
 
@@ -814,24 +1012,34 @@ NTSTATUS CA2dpSession::OpenMedia()
                                       IndicationCallback,
                                       this,
                                       m_Fdo,
-                                      &m_Media);
+                                      &handle);
     if (NT_SUCCESS(status)) {
+        KeAcquireSpinLock(&m_StateLock, &oldIrql);
+        m_Media = handle;
+        KeReleaseSpinLock(&m_StateLock, oldIrql);
         m_OpenVariant = 1;
         m_MediaVariant = 1;
         return status;
     }
 
+    handle = NULL;
+    status = m_Transport->OpenChannel(AVDTP_PSM,
+                                      m_Peer,
+                                      EAD_L2CAP_MTU_MIN,
+                                      mtuMax,
+                                      FALSE,
+                                      NULL,
+                                      NULL,
+                                      NULL,
+                                      &handle);
+    if (NT_SUCCESS(status)) {
+        KeAcquireSpinLock(&m_StateLock, &oldIrql);
+        m_Media = handle;
+        KeReleaseSpinLock(&m_StateLock, oldIrql);
+    }
     m_OpenVariant = 2;
     m_MediaVariant = 2;
-    return m_Transport->OpenChannel(AVDTP_PSM,
-                                    m_Peer,
-                                    EAD_L2CAP_MTU_MIN,
-                                    mtuMax,
-                                    FALSE,
-                                    NULL,
-                                    NULL,
-                                    NULL,
-                                    &m_Media);
+    return status;
 }
 
 /*=============================================================================
@@ -1055,7 +1263,7 @@ NTSTATUS CA2dpSession::Negotiate()
     BOOLEAN                 haveLdac = FALSE;
     unsigned                ldacScore = 0;
     uint8_t                 sbcSeid = 0;
-    avdtp_sbc_caps_t        sbcChosen;
+    avdtp_sbc_caps_t        sbcAdvertised;
     BOOLEAN                 haveSbc = FALSE;
     NTSTATUS                lastCapsStatus = STATUS_NOT_FOUND;
     BOOLEAN                 allowLdac;
@@ -1067,7 +1275,7 @@ NTSTATUS CA2dpSession::Negotiate()
     ULONG                   wantSerial;
 
     RtlZeroMemory(&ldacChosen, sizeof(ldacChosen));
-    RtlZeroMemory(&sbcChosen, sizeof(sbcChosen));
+    RtlZeroMemory(&sbcAdvertised, sizeof(sbcAdvertised));
     m_RemoteSeid = 0;
 
     /* --- DISCOVER ---------------------------------------------------------*/
@@ -1111,10 +1319,16 @@ NTSTATUS CA2dpSession::Negotiate()
     /* Match the stream format the pump will encode (set by CAudioPump::Start
      * from the KS stream).  Defaults keep the historical 44.1 kHz/16-bit
      * behaviour if nothing has been set yet. */
-    wantRate = m_FormatRate;
-    wantChannels = m_FormatChannels;
-    wantBits = m_FormatBits;
-    wantSerial = m_FormatSerial;
+    {
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&m_StateLock, &oldIrql);
+        wantRate = m_FormatRate;
+        wantChannels = m_FormatChannels;
+        wantBits = m_FormatBits;
+        wantSerial = m_FormatSerial;
+        KeReleaseSpinLock(&m_StateLock, oldIrql);
+    }
     if (wantRate == 0) {
         wantRate = 44100;
     }
@@ -1190,14 +1404,18 @@ NTSTATUS CA2dpSession::Negotiate()
             (wantBits == 16 || wantBits == 24 || wantBits == 32)) {
             sbc = avdtp_find_sbc(&capabilities);
             if (sbc != NULL) {
-                avdtp_sbc_caps_t attempt;
+                avdtp_sbc_caps_t probe[EAD_MAX_SBC_CANDIDATES];
 
-                if (NT_SUCCESS(EadChooseSbcConfiguration(sbc, wantRate,
-                                                            wantChannels,
-                                                            &attempt))) {
-                    sbcChosen = attempt;
-                    sbcSeid = candSeid;
-                    haveSbc = TRUE;
+                if (EadBuildSbcCandidates(sbc, wantRate, wantChannels,
+                                          probe, EAD_MAX_SBC_CANDIDATES) > 0) {
+                    /* Prefer the SBC SEP with the larger advertised bitpool
+                     * range when a sink exposes more than one. */
+                    if (!haveSbc ||
+                        sbc->max_bitpool > sbcAdvertised.max_bitpool) {
+                        sbcAdvertised = *sbc;
+                        sbcSeid = candSeid;
+                        haveSbc = TRUE;
+                    }
                 }
             }
         }
@@ -1243,12 +1461,16 @@ NTSTATUS CA2dpSession::Negotiate()
                          ((ULONG)AVDTP_LDAC_COMPANY_ID << 16) |
                          (ULONG)AVDTP_LDAC_CODEC_ID);
         if (NT_SUCCESS(status)) {
+            KIRQL oldIrql;
+
+            KeAcquireSpinLock(&m_StateLock, &oldIrql);
             m_Codec = EAD_CODEC_LDAC;
             m_LdacConfig = ldacChosen;
             m_RemoteSeid = ldacSeid;
-            InterlockedIncrement((volatile LONG *)&m_ConfigSerial);
+            m_ConfigSerial++;
             m_Configured = TRUE;
             m_ConfigFormatSerial = wantSerial;
+            KeReleaseSpinLock(&m_StateLock, oldIrql);
             EadDiagRecord(EAD_DIAG_GET_CAPABILITIES, STATUS_SUCCESS,
                              ((ULONG)ldacSeid << 16) |
                              ((ULONG)ldacChosen.sampling_freq << 8) |
@@ -1266,41 +1488,65 @@ NTSTATUS CA2dpSession::Negotiate()
     }
 
     if (!m_Configured && haveSbc) {
-        m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
-        built = avdtp_build_set_configuration_sbc(command + AVDTP_HDR_LEN,
-                                                  sizeof(command) - AVDTP_HDR_LEN,
-                                                  sbcSeid, m_LocalSeid, &sbcChosen);
-        if (built > 0 &&
-            avdtp_build_header(command, sizeof(command), m_Tl, AVDTP_PKT_SINGLE,
-                               AVDTP_MSG_COMMAND,
-                               AVDTP_SIG_SET_CONFIGURATION) == 0) {
-            built += AVDTP_HDR_LEN;
-            status = RequestResponse(AVDTP_SIG_SET_CONFIGURATION, m_Tl, command,
-                                     (size_t)built, payload, sizeof(payload),
-                                     &payloadLength);
-        } else {
-            status = STATUS_INTERNAL_ERROR;
-        }
-        EadDiagRecord(EAD_DIAG_SET_CONFIGURATION, status,
-                         sbcChosen.min_bitpool, sbcChosen.max_bitpool);
-        if (NT_SUCCESS(status)) {
-            m_Codec = EAD_CODEC_SBC;
-            m_Config = sbcChosen;
-            m_RemoteSeid = sbcSeid;
-            InterlockedIncrement((volatile LONG *)&m_ConfigSerial);
-            m_Configured = TRUE;
-            m_ConfigFormatSerial = wantSerial;
-            EadDiagRecord(EAD_DIAG_GET_CAPABILITIES, STATUS_SUCCESS,
-                             ((ULONG)sbcSeid << 16) |
-                             ((ULONG)sbcChosen.sampling_freq << 8) |
-                             sbcChosen.channel_mode,
-                             ((ULONG)sbcChosen.block_length << 8) |
-                             ((ULONG)sbcChosen.subbands << 4) |
-                             sbcChosen.allocation);
-            EadDiagCodec((ULONG)EAD_CODEC_SBC,
-                            avdtp_sbc_sf_hz(sbcChosen.sampling_freq),
-                            ((ULONG)sbcChosen.min_bitpool << 8) |
-                            sbcChosen.max_bitpool);
+        avdtp_sbc_caps_t candidates[EAD_MAX_SBC_CANDIDATES];
+        ULONG candidateCount;
+        ULONG candidateIndex;
+
+        candidateCount = EadBuildSbcCandidates(&sbcAdvertised, wantRate,
+                                               wantChannels, candidates,
+                                               EAD_MAX_SBC_CANDIDATES);
+        status = STATUS_NOT_SUPPORTED;
+        for (candidateIndex = 0; candidateIndex < candidateCount;
+             candidateIndex++) {
+            const avdtp_sbc_caps_t *candidate = &candidates[candidateIndex];
+
+            m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
+            built = avdtp_build_set_configuration_sbc(
+                        command + AVDTP_HDR_LEN,
+                        sizeof(command) - AVDTP_HDR_LEN,
+                        sbcSeid, m_LocalSeid, candidate);
+            if (built > 0 &&
+                avdtp_build_header(command, sizeof(command), m_Tl,
+                                   AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
+                                   AVDTP_SIG_SET_CONFIGURATION) == 0) {
+                built += AVDTP_HDR_LEN;
+                status = RequestResponse(AVDTP_SIG_SET_CONFIGURATION, m_Tl,
+                                         command, (size_t)built, payload,
+                                         sizeof(payload), &payloadLength);
+            } else {
+                status = STATUS_INTERNAL_ERROR;
+            }
+            EadDiagRecord(EAD_DIAG_SET_CONFIGURATION, status,
+                             candidate->min_bitpool, candidate->max_bitpool);
+            if (NT_SUCCESS(status)) {
+                KIRQL oldIrql;
+
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                m_Codec = EAD_CODEC_SBC;
+                m_Config = *candidate;
+                m_RemoteSeid = sbcSeid;
+                m_ConfigSerial++;
+                m_Configured = TRUE;
+                m_ConfigFormatSerial = wantSerial;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+                EadDiagRecord(EAD_DIAG_GET_CAPABILITIES, STATUS_SUCCESS,
+                                 ((ULONG)sbcSeid << 16) |
+                                 ((ULONG)candidate->sampling_freq << 8) |
+                                 candidate->channel_mode,
+                                 ((ULONG)candidate->block_length << 8) |
+                                 ((ULONG)candidate->subbands << 4) |
+                                 candidate->allocation);
+                EadDiagCodec((ULONG)EAD_CODEC_SBC,
+                                avdtp_sbc_sf_hz(candidate->sampling_freq),
+                                ((ULONG)candidate->min_bitpool << 8) |
+                                candidate->max_bitpool);
+                break;
+            }
+            if (status != STATUS_NOT_SUPPORTED) {
+                /* A transport/timeout failure is not a candidate problem;
+                 * retrying more configurations would only hammer the link. */
+                break;
+            }
         }
     }
 
