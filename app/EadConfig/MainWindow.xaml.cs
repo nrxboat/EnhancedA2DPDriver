@@ -18,12 +18,25 @@ public sealed partial class MainWindow : Window
     private readonly AppSettings _settings;
     private readonly DispatcherQueueTimer _timer;
     private readonly DispatcherQueueTimer _infoTimer;
+    private sealed class DeviceEntry
+    {
+        public string Path = "";
+        public EadDeviceInfo Info;
+        public EadStatusData Status;
+        public string Key = "";
+        public string Display = "";
+    }
+
     private bool _connected;
-    private bool _pushedInitial;
     private bool _suppressSettingEvents;
     private bool _windowSized;
     private string? _activeCtlPath;
+    private string? _activeDeviceKey;
     private int _ctlCount;
+    private List<DeviceEntry> _devices = new();
+    private readonly HashSet<string> _pushedDeviceTokens = new();
+    private string _deviceListSignature = "";
+    private DeviceSettings _currentDeviceSettings = new();
 
     public MainWindow()
     {
@@ -37,12 +50,8 @@ public sealed partial class MainWindow : Window
         RootGrid.ActualThemeChanged += (_, _) => UpdateTitleBarColors();
 
         _settings = AppSettings.Load();
-        _suppressSettingEvents = true;
-        CodecCombo.SelectedIndex = (int)_settings.PreferredCodecValue;
-        QualityCombo.SelectedIndex = (int)_settings.LdacEqmidValue;
-        LhdcQualityCombo.SelectedIndex = (int)_settings.LhdcQualityValue;
-        TestToneSwitch.IsOn = _settings.TestTone;
-        _suppressSettingEvents = false;
+        _activeDeviceKey = _settings.LastDeviceKey;
+        LoadSettingsIntoControls(_settings.GetDeviceSettings(_activeDeviceKey ?? ""));
 
         DispatcherQueue queue = DispatcherQueue.GetForCurrentThread();
         _timer = queue.CreateTimer();
@@ -191,8 +200,12 @@ public sealed partial class MainWindow : Window
         2 => "500 kbps",
         3 => "900 kbps",
         4 => "1000 kbps",
-        _ => "AUTO（自动）",
+        _ => "—",
     };
+
+    private static string LhdcQualityConfigName(uint quality) => quality == 0
+        ? "自动（AUTO）"
+        : LhdcQualityName(quality);
 
     private static string QualityName(uint eqmid) => eqmid switch
     {
@@ -208,8 +221,98 @@ public sealed partial class MainWindow : Window
         1 => "仅 SBC",
         2 => "仅 LDAC",
         3 => "仅 LHDC V5",
-        _ => "自动（LDAC → LHDC → SBC）",
+        _ => "自动（LDAC / LHDC 同级，回退 SBC）",
     };
+
+    private static string FormatAddress(uint low, uint high)
+    {
+        ulong value = ((ulong)high << 32) | low;
+        return string.Join(":", Enumerable.Range(0, 6).Select(i =>
+            ((value >> ((5 - i) * 8)) & 0xFF).ToString("X2", CultureInfo.InvariantCulture)));
+    }
+
+    private static string DeviceDisplay(EadDeviceInfo info, string path)
+    {
+        string name = string.IsNullOrWhiteSpace(info.Name) ? "蓝牙音频设备" : info.Name.Trim();
+        if (info.AddressLow != 0 || info.AddressHigh != 0)
+        {
+            return $"EAD - {name} ({FormatAddress(info.AddressLow, info.AddressHigh)})";
+        }
+        return $"EAD - {name} ({path})";
+    }
+
+    private void LoadSettingsIntoControls(DeviceSettings settings)
+    {
+        _currentDeviceSettings = settings;
+        _suppressSettingEvents = true;
+        CodecCombo.SelectedIndex = (int)settings.PreferredCodecValue;
+        QualityCombo.SelectedIndex = (int)settings.LdacEqmidValue;
+        LhdcQualityCombo.SelectedIndex = (int)settings.LhdcQualityValue;
+        TestToneSwitch.IsOn = settings.TestTone;
+        _suppressSettingEvents = false;
+    }
+
+    private void ReadControlsIntoDeviceSettings()
+    {
+        _currentDeviceSettings.PreferredCodec = CodecCombo.SelectedIndex switch
+        {
+            1 => "sbc",
+            2 => "ldac",
+            3 => "lhdc",
+            _ => "auto",
+        };
+        _currentDeviceSettings.LdacQuality = QualityCombo.SelectedIndex switch
+        {
+            1 => "sq",
+            2 => "mq",
+            3 => "abr",
+            _ => "hq",
+        };
+        _currentDeviceSettings.LhdcQuality = LhdcQualityCombo.SelectedIndex switch
+        {
+            1 => "400",
+            2 => "500",
+            3 => "900",
+            4 => "1000",
+            _ => "auto",
+        };
+        _currentDeviceSettings.TestTone = TestToneSwitch.IsOn;
+    }
+
+    private static EadConfigData BuildConfigData(DeviceSettings settings) => new()
+    {
+        PreferredCodec = settings.PreferredCodecValue,
+        LdacEqmid = settings.LdacEqmidValue,
+        LhdcQuality = settings.LhdcQualityValue,
+        TestTone = settings.TestTone ? 1u : 0u,
+    };
+
+    private static void ApplyConfigResult(DeviceSettings settings, EadConfigData result)
+    {
+        settings.PreferredCodec = result.PreferredCodec switch
+        {
+            1 => "sbc",
+            2 => "ldac",
+            3 => "lhdc",
+            _ => "auto",
+        };
+        settings.LdacQuality = result.LdacEqmid switch
+        {
+            1 => "sq",
+            2 => "mq",
+            3 => "abr",
+            _ => "hq",
+        };
+        settings.LhdcQuality = result.LhdcQuality switch
+        {
+            1 => "400",
+            2 => "500",
+            3 => "900",
+            4 => "1000",
+            _ => "auto",
+        };
+        settings.TestTone = result.TestTone != 0;
+    }
 
     private Brush ResBrush(string key, Windows.UI.Color lightFallback, Windows.UI.Color darkFallback)
     {
@@ -268,6 +371,37 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void RebuildDeviceCombo(List<DeviceEntry> entries)
+    {
+        _suppressSettingEvents = true;
+        DeviceCombo.Items.Clear();
+        ComboBoxItem? selected = null;
+        foreach (DeviceEntry entry in entries)
+        {
+            var item = new ComboBoxItem { Content = entry.Display, Tag = entry.Key };
+            DeviceCombo.Items.Add(item);
+            if (entry.Key == _activeDeviceKey)
+            {
+                selected = item;
+            }
+        }
+        DeviceCombo.SelectedItem = selected ?? (DeviceCombo.Items.Count > 0 ? DeviceCombo.Items[0] : null);
+        _suppressSettingEvents = false;
+    }
+
+    private void SelectDevice(DeviceEntry entry)
+    {
+        bool changed = entry.Key != _activeDeviceKey;
+        _activeDeviceKey = entry.Key;
+        _activeCtlPath = entry.Path;
+        _settings.LastDeviceKey = entry.Key;
+        _settings.Save();
+        if (changed)
+        {
+            LoadSettingsIntoControls(_settings.GetDeviceSettings(entry.Key));
+        }
+    }
+
     private void Poll()
     {
         try
@@ -278,12 +412,32 @@ public sealed partial class MainWindow : Window
                 throw new InvalidOperationException("未找到驱动控制设备");
             }
 
-            var entries = new List<(string Path, EadStatusData Status)>();
+            var entries = new List<DeviceEntry>();
             foreach (string path in paths)
             {
                 try
                 {
-                    entries.Add((path, EadNative.GetStatus(path)));
+                    EadDeviceInfo info;
+                    try
+                    {
+                        info = EadNative.GetDeviceInfo(path);
+                    }
+                    catch
+                    {
+                        info = new EadDeviceInfo { Name = "" };
+                    }
+                    EadStatusData status = EadNative.GetStatus(path);
+                    string key = (info.AddressLow != 0 || info.AddressHigh != 0)
+                        ? $"{info.AddressHigh:X4}{info.AddressLow:X8}"
+                        : path;
+                    entries.Add(new DeviceEntry
+                    {
+                        Path = path,
+                        Info = info,
+                        Status = status,
+                        Key = key,
+                        Display = DeviceDisplay(info, path),
+                    });
                 }
                 catch
                 {
@@ -296,54 +450,120 @@ public sealed partial class MainWindow : Window
                 throw new InvalidOperationException("未找到驱动控制设备");
             }
             _ctlCount = entries.Count;
+            _devices = entries;
 
-            // Follow the adapter that is actually streaming; otherwise keep
-            // the previously selected one; otherwise prefer the adapter with
-            // the most negotiation attempts (the most recently used headset).
-            var chosen = entries.FirstOrDefault(e => e.Status.Streaming != 0);
-            if (chosen.Path == null)
+            string signature = string.Join("|", entries.Select(e => e.Key + ":" + e.Display));
+            if (signature != _deviceListSignature)
             {
-                chosen = entries.FirstOrDefault(e => e.Path == _activeCtlPath);
+                _deviceListSignature = signature;
+                RebuildDeviceCombo(entries);
             }
-            if (chosen.Path == null)
+
+            DeviceEntry? active = entries.FirstOrDefault(e => e.Key == _activeDeviceKey);
+            if (active == null)
             {
-                chosen = entries.OrderByDescending(e => e.Status.Attempts).First();
+                DeviceEntry chosen = entries.FirstOrDefault(e => e.Status.Streaming != 0)
+                                     ?? entries.OrderByDescending(e => e.Status.Attempts).First();
+                SelectDevice(chosen);
+                active = chosen;
+                _suppressSettingEvents = true;
+                foreach (object item in DeviceCombo.Items)
+                {
+                    if (item is ComboBoxItem ci && (string?)ci.Tag == chosen.Key)
+                    {
+                        DeviceCombo.SelectedItem = ci;
+                        break;
+                    }
+                }
+                _suppressSettingEvents = false;
             }
-            _activeCtlPath = chosen.Path;
+            _activeCtlPath = active.Path;
 
             if (!_connected)
             {
                 _connected = true;
-                if (!_pushedInitial)
+                if (ApplyInfoBar.Title == "驱动未连接")
                 {
-                    _pushedInitial = true;
-                    // Push the persisted choices once the driver is reachable.
-                    TryPushSettings(out _);
-                    if (ApplyInfoBar.Title == "驱动未连接")
+                    ApplyInfoBar.IsOpen = false;
+                }
+            }
+
+            // Push each device's own saved settings once per (device, control
+            // path) pair.  A driver restart/re-enumeration creates a new path
+            // or clears the connection state, which re-pushes automatically.
+            bool activePushed = false;
+            foreach (DeviceEntry entry in entries)
+            {
+                string token = entry.Key + "@" + entry.Path;
+                if (_pushedDeviceTokens.Contains(token))
+                {
+                    continue;
+                }
+                try
+                {
+                    DeviceSettings ds = entry.Key == _activeDeviceKey
+                        ? _currentDeviceSettings
+                        : _settings.GetDeviceSettings(entry.Key);
+                    EadConfigData result = EadNative.SetConfig(BuildConfigData(ds), entry.Path);
+                    ApplyConfigResult(ds, result);
+                    if (entry.Key != _activeDeviceKey)
                     {
-                        ApplyInfoBar.IsOpen = false;
+                        _settings.SetDeviceSettings(entry.Key, ds);
                     }
-                    try
+                    _pushedDeviceTokens.Add(token);
+                    if (entry.Key == _activeDeviceKey)
                     {
-                        chosen.Status = EadNative.GetStatus(chosen.Path);
+                        activePushed = true;
                     }
-                    catch
-                    {
-                        // Keep the status we already read.
-                    }
+                }
+                catch
+                {
+                    // Try again next poll; the device may be mid-restart.
+                }
+            }
+            if (activePushed)
+            {
+                try
+                {
+                    active.Status = EadNative.GetStatus(active.Path);
+                }
+                catch
+                {
+                    // Keep the status we already read.
                 }
             }
 
             SetConnectionState(true, null);
-            UpdateStatus(chosen.Status);
+            UpdateStatus(active.Status);
         }
         catch (Exception ex)
         {
             _connected = false;
-            _pushedInitial = false;
             _ctlCount = 0;
+            _pushedDeviceTokens.Clear();
+            _deviceListSignature = "";
+            _devices.Clear();
             SetConnectionState(false, ex.Message);
             ClearDynamicValues();
+        }
+    }
+
+    private void DeviceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_suppressSettingEvents)
+        {
+            return;
+        }
+        if (DeviceCombo.SelectedItem is ComboBoxItem item &&
+            item.Tag is string key &&
+            key != _activeDeviceKey)
+        {
+            DeviceEntry? entry = _devices.FirstOrDefault(d => d.Key == key);
+            if (entry != null)
+            {
+                SelectDevice(entry);
+                Poll();
+            }
         }
     }
 
@@ -367,46 +587,38 @@ public sealed partial class MainWindow : Window
 
     private void OnSettingsChanged()
     {
-        _settings.PreferredCodec = CodecCombo.SelectedIndex switch
+        ReadControlsIntoDeviceSettings();
+        if (string.IsNullOrEmpty(_activeDeviceKey))
         {
-            1 => "sbc",
-            2 => "ldac",
-            3 => "lhdc",
-            _ => "auto",
-        };
-        _settings.LdacQuality = QualityCombo.SelectedIndex switch
-        {
-            1 => "sq",
-            2 => "mq",
-            3 => "abr",
-            _ => "hq",
-        };
-        _settings.LhdcQuality = LhdcQualityCombo.SelectedIndex switch
-        {
-            1 => "400",
-            2 => "500",
-            3 => "900",
-            4 => "1000",
-            _ => "auto",
-        };
-        _settings.TestTone = TestToneSwitch.IsOn;
-        _settings.Save();
-
-        if (!_connected)
-        {
-            _pushedInitial = false;
+            // No control device yet: keep the legacy fallback in sync so the
+            // next connection uses these choices.
+            _settings.PreferredCodec = _currentDeviceSettings.PreferredCodec;
+            _settings.LdacQuality = _currentDeviceSettings.LdacQuality;
+            _settings.LhdcQuality = _currentDeviceSettings.LhdcQuality;
+            _settings.TestTone = _currentDeviceSettings.TestTone;
+            _settings.Save();
             ShowApplyInfo(InfoBarSeverity.Warning, "驱动未连接",
                 "设置已保存到本地；驱动控制设备可用后会自动下发。", autoClose: false);
             return;
         }
 
-        if (TryPushSettings(out string message))
+        _settings.LastDeviceKey = _activeDeviceKey;
+        _settings.SetDeviceSettings(_activeDeviceKey, _currentDeviceSettings);
+
+        if (!_connected || string.IsNullOrEmpty(_activeCtlPath))
         {
-            _pushedInitial = true;
+            ShowApplyInfo(InfoBarSeverity.Warning, "驱动未连接",
+                "设置已保存到本地；驱动控制设备可用后会自动下发。", autoClose: false);
+            return;
+        }
+
+        if (TryPushDeviceSettings(_activeCtlPath, _currentDeviceSettings, out string message))
+        {
+            _settings.SetDeviceSettings(_activeDeviceKey, _currentDeviceSettings);
             if (CodecCombo.SelectedIndex == 1)
             {
                 ShowApplyInfo(InfoBarSeverity.Warning, "设置已应用（注意）",
-                    message + "；仅 SBC 只支持 44.1/48 kHz，若 Windows 格式为 96000 Hz 将无法建立流，请同时修改 Windows 声音格式。",
+                    message + "；仅 SBC 只支持 44.1/48 kHz，若 Windows 格式为 96000/192000 Hz 将无法建立流，请同时修改 Windows 声音格式。",
                     autoClose: false);
             }
             else
@@ -417,76 +629,17 @@ public sealed partial class MainWindow : Window
         }
         else
         {
-            _pushedInitial = false;
             ShowApplyInfo(InfoBarSeverity.Error, "应用失败", message, autoClose: false);
         }
     }
 
-    private bool TryPushSettings(out string message)
+    private bool TryPushDeviceSettings(string path, DeviceSettings settings, out string message)
     {
         try
         {
-            EadConfigData cfg = new()
-            {
-                PreferredCodec = (uint)Math.Clamp(CodecCombo.SelectedIndex, 0, 3),
-                LdacEqmid = (uint)Math.Clamp(QualityCombo.SelectedIndex, 0, 3),
-                LhdcQuality = (uint)Math.Clamp(LhdcQualityCombo.SelectedIndex, 0, 4),
-                TestTone = TestToneSwitch.IsOn ? 1u : 0u,
-            };
-            List<string> paths = EadNative.EnumerateDevicePaths();
-            if (paths.Count == 0)
-            {
-                throw new InvalidOperationException("未找到驱动控制设备");
-            }
-            EadConfigData? result = null;
-            int applied = 0;
-            Exception? lastError = null;
-            foreach (string path in paths)
-            {
-                try
-                {
-                    EadConfigData r = EadNative.SetConfig(cfg, path);
-                    result ??= r;
-                    applied++;
-                }
-                catch (Exception ex)
-                {
-                    lastError = ex;
-                }
-            }
-            if (result == null)
-            {
-                throw lastError ?? new InvalidOperationException("设置下发失败");
-            }
-            EadConfigData final = result.Value;
-
-            _settings.PreferredCodec = final.PreferredCodec switch
-            {
-                1 => "sbc",
-                2 => "ldac",
-                3 => "lhdc",
-                _ => "auto",
-            };
-            _settings.LdacQuality = final.LdacEqmid switch
-            {
-                1 => "sq",
-                2 => "mq",
-                3 => "abr",
-                _ => "hq",
-            };
-            _settings.LhdcQuality = final.LhdcQuality switch
-            {
-                1 => "400",
-                2 => "500",
-                3 => "900",
-                4 => "1000",
-                _ => "auto",
-            };
-            _settings.TestTone = final.TestTone != 0;
-            _settings.Save();
-
-            string scope = applied > 1 ? $"（已应用到 {applied} 个控制设备）" : "";
-            message = $"首选编码器：{PreferredName(final.PreferredCodec)}；LDAC 质量：{QualityName(final.LdacEqmid)}；LHDC 质量：{LhdcQualityName(final.LhdcQuality)}；测试音：{(final.TestTone != 0 ? "开" : "关")}{scope}";
+            EadConfigData result = EadNative.SetConfig(BuildConfigData(settings), path);
+            ApplyConfigResult(settings, result);
+            message = $"首选编码器：{PreferredName(result.PreferredCodec)}；LDAC 质量：{QualityName(result.LdacEqmid)}；LHDC 质量：{LhdcQualityConfigName(result.LhdcQuality)}；测试音：{(result.TestTone != 0 ? "开" : "关")}";
             return true;
         }
         catch (Exception ex)
@@ -562,7 +715,9 @@ public sealed partial class MainWindow : Window
                    ? $"{QualityName(st.LdacEqmidInUse)}（ABR 自动）"
                    : $"{QualityName(st.LdacEqmidInUse)}")
             : st.EncoderCodec == 3
-                ? LhdcQualityName(st.LhdcQualityInUse)
+                ? (st.LhdcQualityConfig == 0
+                       ? $"{LhdcQualityName(st.LhdcQualityInUse)}（自动）"
+                       : LhdcQualityName(st.LhdcQualityInUse))
                 : "—";
 
         if (st.ConfigStatus == 0)
@@ -577,7 +732,7 @@ public sealed partial class MainWindow : Window
         }
 
         DriverConfigValue.Text =
-            $"首选编码器：{PreferredName(st.PreferredCodec)}；LDAC 质量：{QualityName(st.LdacEqmidConfig)}；LHDC 质量：{LhdcQualityName(st.LhdcQualityConfig)}；测试音：{(st.TestTone != 0 ? "开" : "关")}";
+            $"首选编码器：{PreferredName(st.PreferredCodec)}；LDAC 质量：{QualityName(st.LdacEqmidConfig)}；LHDC 质量：{LhdcQualityConfigName(st.LhdcQualityConfig)}；测试音：{(st.TestTone != 0 ? "开" : "关")}";
 
         if (st.Streaming == 0 && st.PreferredCodec == 1 &&
             st.StreamRate != 0 && st.StreamRate != 44100 && st.StreamRate != 48000)

@@ -154,8 +154,28 @@
                                     <ColumnDefinition Width="Auto" />
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
+                                    <TextBlock Text="控制设备" Style="{ThemeResource BodyTextBlockStyle}" />
+                                    <TextBlock Text="选择要查看和配置的蓝牙耳机；每台设备单独保存并下发自己的设置。"
+                                               Style="{ThemeResource CaptionTextBlockStyle}"
+                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                               TextWrapping="Wrap" />
+                                </StackPanel>
+                                <ComboBox Grid.Column="1" x:Name="DeviceCombo" Width="280"
+                                          VerticalAlignment="Center"
+                                          AutomationProperties.Name="控制设备"
+                                          SelectionChanged="DeviceCombo_SelectionChanged" />
+                            </Grid>
+                        </Border>
+
+                        <Border Style="{StaticResource SettingCardBorderStyle}">
+                            <Grid ColumnSpacing="20">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="首选编码器" Style="{ThemeResource BodyTextBlockStyle}" />
-                                    <TextBlock Text="自动模式依次尝试 LDAC、LHDC V5，耳机都不支持时回退 SBC。更改在下次建立流时生效。"
+                                    <TextBlock Text="自动模式把 LDAC 和 LHDC V5 作为同一优先级（按当前质量档选择），都不可用时回退 SBC。更改在下次建立流时生效。"
                                                Style="{ThemeResource CaptionTextBlockStyle}"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />
@@ -164,7 +184,7 @@
                                           VerticalAlignment="Center"
                                           AutomationProperties.Name="首选编码器"
                                           SelectionChanged="Settings_SelectionChanged">
-                                    <ComboBoxItem Content="自动（LDAC → LHDC → SBC）" />
+                                    <ComboBoxItem Content="自动（LDAC / LHDC 同级，回退 SBC）" />
                                     <ComboBoxItem Content="仅 SBC" />
                                     <ComboBoxItem Content="仅 LDAC" />
                                     <ComboBoxItem Content="仅 LHDC V5" />

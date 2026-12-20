@@ -58,12 +58,25 @@ internal struct EadStatusData
     public uint Reserved;
 }
 
+[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+internal struct EadDeviceInfo
+{
+    public uint Size;
+    public uint Version;
+    public uint AddressLow;
+    public uint AddressHigh;
+    public uint NameChars;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)]
+    public string Name;
+}
+
 internal static class EadNative
 {
     public const uint IoctlVersion = 1;
     public const uint IoctlGetStatus = 0x00226000;  // CTL_CODE(0x22, 0x800, BUFFERED, READ)
     public const uint IoctlSetConfig = 0x0022E004;  // CTL_CODE(0x22, 0x801, BUFFERED, RW)
     public const uint IoctlGetConfig = 0x00226008;  // CTL_CODE(0x22, 0x802, BUFFERED, READ)
+    public const uint IoctlGetInfo = 0x0022600C;    // CTL_CODE(0x22, 0x803, BUFFERED, READ)
     public const string DevicePath = @"\\.\EadCtl";
 
     private const uint GenericRead = 0x80000000;
@@ -91,6 +104,13 @@ internal static class EadNative
         SafeFileHandle hDevice, uint dwIoControlCode,
         IntPtr lpInBuffer, uint nInBufferSize,
         out EadConfigData lpOutBuffer, uint nOutBufferSize,
+        out uint lpBytesReturned, IntPtr lpOverlapped);
+
+    [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
+    private static extern bool DeviceIoControlInfo(
+        SafeFileHandle hDevice, uint dwIoControlCode,
+        IntPtr lpInBuffer, uint nInBufferSize,
+        out EadDeviceInfo lpOutBuffer, uint nOutBufferSize,
         out uint lpBytesReturned, IntPtr lpOverlapped);
 
     [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
@@ -153,6 +173,24 @@ internal static class EadNative
                 $"驱动返回的状态结构不匹配（size={st.Size}, version={st.Version}）");
         }
         return st;
+    }
+
+    public static EadDeviceInfo GetDeviceInfo(string path)
+    {
+        using SafeFileHandle h = Open(path);
+        uint size = (uint)Marshal.SizeOf<EadDeviceInfo>();
+        if (!DeviceIoControlInfo(h, IoctlGetInfo, IntPtr.Zero, 0,
+                                 out EadDeviceInfo info, size, out _, IntPtr.Zero))
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        if (info.Size != size || info.Version != IoctlVersion)
+        {
+            throw new InvalidOperationException(
+                $"驱动返回的设备信息结构不匹配（size={info.Size}, version={info.Version}）");
+        }
+        info.Name ??= string.Empty;
+        return info;
     }
 
     public static EadConfigData GetConfig() => GetConfig(DevicePath);

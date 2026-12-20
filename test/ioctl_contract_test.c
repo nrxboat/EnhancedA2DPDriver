@@ -31,16 +31,20 @@ static void test_contract(void)
     printf("sizeof EAD_CONFIG        = %u (expected 48)\n", (unsigned)sizeof(EAD_CONFIG));
     printf("sizeof EAD_STATUS        = %u (expected 124)\n", (unsigned)sizeof(EAD_STATUS));
     printf("sizeof EAD_PUMP_SNAPSHOT = %u (expected 76)\n", (unsigned)sizeof(EAD_PUMP_SNAPSHOT));
+    printf("sizeof EAD_DEVICE_INFO   = %u (expected 148)\n", (unsigned)sizeof(EAD_DEVICE_INFO));
     printf("IOCTL_EAD_GET_STATUS     = 0x%08X\n", (unsigned)IOCTL_EAD_GET_STATUS);
     printf("IOCTL_EAD_SET_CONFIG     = 0x%08X\n", (unsigned)IOCTL_EAD_SET_CONFIG);
     printf("IOCTL_EAD_GET_CONFIG     = 0x%08X\n", (unsigned)IOCTL_EAD_GET_CONFIG);
+    printf("IOCTL_EAD_GET_INFO       = 0x%08X\n", (unsigned)IOCTL_EAD_GET_INFO);
 
     CHECK(sizeof(EAD_CONFIG) == 48, "EAD_CONFIG size drifted");
     CHECK(sizeof(EAD_STATUS) == 124, "EAD_STATUS size drifted");
     CHECK(sizeof(EAD_PUMP_SNAPSHOT) == 76, "EAD_PUMP_SNAPSHOT size drifted");
+    CHECK(sizeof(EAD_DEVICE_INFO) == 148, "EAD_DEVICE_INFO size drifted");
     CHECK(IOCTL_EAD_GET_STATUS == 0x00226000u, "GET_STATUS CTL_CODE drifted");
     CHECK(IOCTL_EAD_SET_CONFIG == 0x0022E004u, "SET_CONFIG CTL_CODE drifted");
     CHECK(IOCTL_EAD_GET_CONFIG == 0x00226008u, "GET_CONFIG CTL_CODE drifted");
+    CHECK(IOCTL_EAD_GET_INFO == 0x0022600Cu, "GET_INFO CTL_CODE drifted");
 }
 
 static const char *g_ctl_path = EAD_IOCTL_WIN32_PATH;
@@ -96,6 +100,23 @@ static int set_config(HANDLE h, unsigned pref, unsigned eqmid, unsigned lhdcq, u
     }
     printf("set ok: ret=%lu -> preferred=%u eqmid=%u lhdcq=%u testtone=%u\n",
            ret, out.PreferredCodec, out.LdacEqmid, out.LhdcQuality, out.TestTone);
+    return 1;
+}
+
+static int get_info(HANDLE h)
+{
+    EAD_DEVICE_INFO info;
+    DWORD ret = 0;
+
+    memset(&info, 0, sizeof(info));
+    if (!DeviceIoControl(h, IOCTL_EAD_GET_INFO, NULL, 0, &info, sizeof(info), &ret, NULL)) {
+        printf("GET_INFO failed: %lu\n", GetLastError());
+        return 0;
+    }
+    printf("info: name=\"%ls\" addr=%08X%08X nameChars=%u\n",
+           info.Name, info.AddressHigh, info.AddressLow, info.NameChars);
+    CHECK(info.Size == sizeof(info) && info.Version == EAD_IOCTL_VERSION,
+          "GET_INFO returned bad header");
     return 1;
 }
 
@@ -159,6 +180,7 @@ int main(int argc, char **argv)
         h = open_ctl();
         if (h != INVALID_HANDLE_VALUE) {
             get_config(h);
+            get_info(h);
             get_status(h);
             CloseHandle(h);
         } else {

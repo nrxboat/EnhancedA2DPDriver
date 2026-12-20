@@ -212,7 +212,7 @@ NTSTATUS StartDevice
      * use-after-free (0xC2/0x99 without verifier, 0x50 with it). */
     adapterCommon->AddRef();
 
-    ntStatus = adapterCommon->Init(DeviceObject);
+    ntStatus = adapterCommon->Init(DeviceObject, extension->m_DoNotUsePhysicalDeviceObject);
 
     if (NT_SUCCESS(ntStatus))
     {
@@ -599,6 +599,35 @@ static NTSTATUS EadHandleControlIoctl(_In_ CAdapterCommon *Adapter,
             return STATUS_SUCCESS;
         }
 
+    case IOCTL_EAD_GET_INFO:
+        {
+            EAD_DEVICE_INFO info;
+            const WCHAR *name;
+            ULONG chars = 0;
+
+            if (OutputLength < sizeof(EAD_DEVICE_INFO) || Buffer == NULL)
+            {
+                *InfoOut = sizeof(EAD_DEVICE_INFO);
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            RtlZeroMemory(&info, sizeof(info));
+            info.Size = sizeof(info);
+            info.Version = EAD_IOCTL_VERSION;
+            info.AddressLow = Adapter->GetDeviceAddressLow();
+            info.AddressHigh = Adapter->GetDeviceAddressHigh();
+            name = Adapter->GetDeviceName();
+            while (name != NULL && name[chars] != L'\0' &&
+                   chars + 1 < EAD_DEVICE_NAME_CHARS) {
+                info.Name[chars] = name[chars];
+                chars++;
+            }
+            info.Name[chars] = L'\0';
+            info.NameChars = chars + 1;
+            RtlCopyMemory(Buffer, &info, sizeof(info));
+            *InfoOut = sizeof(info);
+            return STATUS_SUCCESS;
+        }
+
     case IOCTL_EAD_GET_CONFIG:
         {
             EAD_CONFIG cfg;
@@ -922,7 +951,204 @@ CAdapterCommon::~CAdapterCommon()
     StopBluetooth();
 }
 
-NTSTATUS CAdapterCommon::Init(_In_ PDEVICE_OBJECT DeviceObject)
+/*-----------------------------------------------------------------------------
+ * Device identity / dynamic friendly name
+ *
+ * The A2DP service node is named from the INF model description, which is
+ * static ("Enhanced A2DP Driver Bluetooth Stereo Device").  For users with
+ * several paired headsets it is much easier to see which endpoint belongs
+ * to which device if the name is "EAD - <Bluetooth device name>".
+ *
+ * The peer's BD_ADDR is available on the FDO as DEVPKEY_Bluetooth_DeviceAddress;
+ * the user-visible Bluetooth name lives in the Enum\BTHENUM\DEV_<ADDR> sibling
+ * node's FriendlyName value.  Read it once at StartDevice, publish it through
+ * IOCTL_EAD_GET_INFO, and set the FDO's FriendlyName/DeviceDesc properties.
+ *---------------------------------------------------------------------------*/
+static const DEVPROPKEY EadPkeyDeviceFriendlyName = {
+    { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } }, 14
+};
+
+static NTSTATUS EadReadBluetoothIdentity(_In_ PDEVICE_OBJECT Pdo,
+                                            _Out_writes_(NameChars) PWSTR Name,
+                                            _In_ ULONG NameChars,
+                                            _Out_opt_ PULONGLONG AddressOut)
+{
+    NTSTATUS        status;
+    WCHAR           text[64];
+    ULONG           required = 0;
+    DEVPROPTYPE     type = 0;
+    PCWSTR          cursor;
+    WCHAR           hex[13];
+    ULONG           digits = 0;
+    ULONGLONG       value = 0;
+    WCHAR           path[160];
+    ULONG           n = 0;
+    UNICODE_STRING  keyName;
+    OBJECT_ATTRIBUTES attr;
+    HANDLE          key = NULL;
+    ULONG           index;
+
+    if (Pdo == NULL || Name == NULL || NameChars == 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Name[0] = L'\0';
+    if (AddressOut != NULL) {
+        *AddressOut = 0;
+    }
+    RtlZeroMemory(text, sizeof(text));
+    status = IoGetDevicePropertyData(Pdo, &DEVPKEY_Bluetooth_DeviceAddress,
+                                     LOCALE_NEUTRAL, 0,
+                                     sizeof(text) - sizeof(WCHAR), text,
+                                     &required, &type);
+    if (!NT_SUCCESS(status) || type != DEVPROP_TYPE_STRING) {
+        return NT_SUCCESS(status) ? STATUS_INVALID_DEVICE_REQUEST : status;
+    }
+    text[(sizeof(text) / sizeof(WCHAR)) - 1] = L'\0';
+
+    for (cursor = text; *cursor != L'\0' && digits < 12; cursor++) {
+        WCHAR c = *cursor;
+        int v;
+
+        if (c >= L'0' && c <= L'9') {
+            v = c - L'0';
+        } else if (c >= L'a' && c <= L'f') {
+            v = (c - L'a') + 10;
+        } else if (c >= L'A' && c <= L'F') {
+            v = (c - L'A') + 10;
+        } else {
+            continue;
+        }
+        hex[digits++] = (v < 10) ? (WCHAR)(L'0' + v)
+                                 : (WCHAR)(L'A' + (v - 10));
+        value = (value << 4) | (ULONGLONG)v;
+    }
+    if (digits != 12) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    hex[12] = L'\0';
+    if (AddressOut != NULL) {
+        *AddressOut = value;
+    }
+
+    {
+        static const WCHAR prefix[] =
+            L"\\Registry\\Machine\\System\\CurrentControlSet\\Enum\\BTHENUM\\DEV_";
+
+        while (prefix[n] != L'\0' && n + 13 < sizeof(path) / sizeof(WCHAR)) {
+            path[n] = prefix[n];
+            n++;
+        }
+        for (index = 0; index < 12; index++) {
+            path[n++] = hex[index];
+        }
+        path[n] = L'\0';
+    }
+
+    RtlInitUnicodeString(&keyName, path);
+    InitializeObjectAttributes(&attr, &keyName,
+                               OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                               NULL, NULL);
+    status = ZwOpenKey(&key, KEY_READ, &attr);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    for (index = 0; index < 16; index++) {
+        UCHAR enumBuf[sizeof(KEY_BASIC_INFORMATION) + 256];
+        ULONG enumLen = 0;
+        PKEY_BASIC_INFORMATION basic;
+        UNICODE_STRING subName;
+        OBJECT_ATTRIBUTES subAttr;
+        HANDLE subKey = NULL;
+
+        status = ZwEnumerateKey(key, index, KeyBasicInformation,
+                                enumBuf, sizeof(enumBuf), &enumLen);
+        if (!NT_SUCCESS(status)) {
+            break;
+        }
+        basic = (PKEY_BASIC_INFORMATION)enumBuf;
+        if (basic->NameLength == 0 ||
+            basic->NameLength > 128 * sizeof(WCHAR)) {
+            continue;
+        }
+        subName.Buffer = basic->Name;
+        subName.Length = (USHORT)basic->NameLength;
+        subName.MaximumLength = subName.Length;
+        InitializeObjectAttributes(&subAttr, &subName,
+                                   OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
+                                   key, NULL);
+        if (!NT_SUCCESS(ZwOpenKey(&subKey, KEY_READ, &subAttr))) {
+            continue;
+        }
+        {
+            UCHAR valBuf[sizeof(KEY_VALUE_PARTIAL_INFORMATION) + 512];
+            ULONG valLen = 0;
+            UNICODE_STRING valName;
+            NTSTATUS vst;
+
+            RtlInitUnicodeString(&valName, L"FriendlyName");
+            vst = ZwQueryValueKey(subKey, &valName, KeyValuePartialInformation,
+                                  valBuf, sizeof(valBuf), &valLen);
+            if (NT_SUCCESS(vst)) {
+                PKEY_VALUE_PARTIAL_INFORMATION vi =
+                    (PKEY_VALUE_PARTIAL_INFORMATION)valBuf;
+
+                if ((vi->Type == REG_SZ || vi->Type == REG_EXPAND_SZ) &&
+                    vi->DataLength >= sizeof(WCHAR)) {
+                    ULONG chars = vi->DataLength / sizeof(WCHAR);
+
+                    if (chars > NameChars - 1) {
+                        chars = NameChars - 1;
+                    }
+                    RtlCopyMemory(Name, vi->Data, chars * sizeof(WCHAR));
+                    Name[chars] = L'\0';
+                    while (chars > 0 && Name[chars - 1] == L'\0') {
+                        Name[--chars] = L'\0';
+                    }
+                    if (Name[0] != L'\0') {
+                        ZwClose(subKey);
+                        ZwClose(key);
+                        return STATUS_SUCCESS;
+                    }
+                }
+            }
+        }
+        ZwClose(subKey);
+    }
+    ZwClose(key);
+    return STATUS_NOT_FOUND;
+}
+
+static void EadApplyDynamicFriendlyName(_In_ PDEVICE_OBJECT Pdo,
+                                        _In_opt_ PCWSTR DeviceName)
+{
+    WCHAR full[EAD_DEVICE_NAME_CHARS + 16];
+    ULONG n = 0;
+    ULONG i;
+
+    if (Pdo == NULL || DeviceName == NULL || DeviceName[0] == L'\0') {
+        return;
+    }
+    {
+        static const WCHAR prefix[] = L"EAD - ";
+
+        while (prefix[n] != L'\0' && n + 1 < sizeof(full) / sizeof(WCHAR)) {
+            full[n] = prefix[n];
+            n++;
+        }
+    }
+    for (i = 0; DeviceName[i] != L'\0' && n + 1 < sizeof(full) / sizeof(WCHAR); i++) {
+        full[n++] = DeviceName[i];
+    }
+    full[n] = L'\0';
+
+    (void)IoSetDevicePropertyData(Pdo, &EadPkeyDeviceFriendlyName,
+                                  LOCALE_NEUTRAL, 0, DEVPROP_TYPE_STRING,
+                                  (ULONG)((n + 1) * sizeof(WCHAR)), full);
+}
+
+NTSTATUS CAdapterCommon::Init(_In_ PDEVICE_OBJECT DeviceObject,
+                                _In_ PDEVICE_OBJECT Pdo)
 {
     ASSERT(DeviceObject != NULL);
 
@@ -934,8 +1160,28 @@ NTSTATUS CAdapterCommon::Init(_In_ PDEVICE_OBJECT DeviceObject)
     m_ControlLinkBuf[0] = L'\0';
     RtlInitUnicodeString(&m_ControlLinkName, NULL);
     m_ControlIsFixed = FALSE;
+    m_DeviceAddressLow = 0;
+    m_DeviceAddressHigh = 0;
+    RtlZeroMemory(m_DeviceName, sizeof(m_DeviceName));
 
-    /* Defaults: automatic codec choice (LDAC -> LHDC -> SBC), LDAC HQ
+    /* Dynamic "EAD - <Bluetooth device name>" identity for Windows sound
+     * settings; also published through IOCTL_EAD_GET_INFO. */
+    {
+        WCHAR btName[EAD_DEVICE_NAME_CHARS];
+        ULONGLONG address = 0;
+
+        RtlZeroMemory(btName, sizeof(btName));
+        if (Pdo != NULL &&
+            NT_SUCCESS(EadReadBluetoothIdentity(Pdo, btName,
+                                                EAD_DEVICE_NAME_CHARS,
+                                                &address))) {
+            SetDeviceIdentity(btName, address);
+            EadApplyDynamicFriendlyName(Pdo, btName);
+        }
+    }
+
+    /* Defaults: automatic codec choice (LDAC/LHDC same level, SBC fallback),
+     * LDAC HQ
      * (909 kbps), LHDC quality AUTO, test tone off.  The app persists and
      * pushes its config; the driver only holds it in memory per PnP start. */
     m_PreferredCodec = EAD_CODEC_PREF_AUTO;
@@ -1065,6 +1311,23 @@ void CAdapterCommon::SetControlDevice(_In_opt_ PDEVICE_OBJECT Device,
     {
         m_ControlLinkBuf[0] = L'\0';
         RtlInitUnicodeString(&m_ControlLinkName, NULL);
+    }
+}
+
+void CAdapterCommon::SetDeviceIdentity(_In_opt_ PCWSTR Name,
+                                       _In_ ULONGLONG Address)
+{
+    ULONG i = 0;
+
+    m_DeviceAddressLow = (ULONG)(Address & 0xFFFFFFFFull);
+    m_DeviceAddressHigh = (ULONG)((Address >> 32) & 0xFFFFull);
+    m_DeviceName[0] = L'\0';
+    if (Name != NULL) {
+        while (Name[i] != L'\0' && i + 1 < EAD_DEVICE_NAME_CHARS) {
+            m_DeviceName[i] = Name[i];
+            i++;
+        }
+        m_DeviceName[i] = L'\0';
     }
 }
 

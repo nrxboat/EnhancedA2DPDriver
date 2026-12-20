@@ -53,7 +53,7 @@ public:
 
     IMP_IAdapterPowerManagement;
 
-    NTSTATUS Init(_In_ PDEVICE_OBJECT DeviceObject);
+    NTSTATUS Init(_In_ PDEVICE_OBJECT DeviceObject, _In_ PDEVICE_OBJECT Pdo);
 
     /* Creates the BRB transport and starts the AVDTP session thread.  Called
      * once the audio endpoint is installed; a failure here leaves the
@@ -84,6 +84,10 @@ public:
      * Multiple threads read these (session thread, pump thread, IOCTL
      * dispatch); each field is a 32-bit interlocked slot. */
     ULONG GetPreferredCodec() const { return (ULONG)m_PreferredCodec; }
+    ULONG GetDeviceAddressLow() const { return m_DeviceAddressLow; }
+    ULONG GetDeviceAddressHigh() const { return m_DeviceAddressHigh; }
+    const WCHAR *GetDeviceName() const { return m_DeviceName; }
+    void  SetDeviceIdentity(_In_opt_ PCWSTR Name, _In_ ULONGLONG Address);
     ULONG GetLdacEqmid() const { return (ULONG)m_LdacEqmid; }
     ULONG GetLhdcQuality() const { return (ULONG)m_LhdcQuality; }
     ULONG GetTestTone() const { return (ULONG)m_TestTone; }
@@ -114,6 +118,10 @@ private:
     UNICODE_STRING      m_ControlLinkName;
     WCHAR               m_ControlLinkBuf[64];
     BOOLEAN             m_ControlIsFixed;
+
+    ULONG               m_DeviceAddressLow;
+    ULONG               m_DeviceAddressHigh;
+    WCHAR               m_DeviceName[EAD_DEVICE_NAME_CHARS];
 
     volatile LONG       m_PreferredCodec;
     volatile LONG       m_LdacEqmid;

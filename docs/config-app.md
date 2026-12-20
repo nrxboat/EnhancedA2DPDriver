@@ -20,6 +20,10 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
   `\\.\EadCtl2`……（P1 3.6）。应用会枚举当前存在的全部控制设备，把配置下发到
   所有设备，并优先显示正在传输（`Streaming=1`）的设备状态；空闲时保留上次选择，
   首次则选择 `Attempts` 最大的（最近使用过的）设备。
+- 驱动在 StartDevice 读取蓝牙地址与名称，通过 `IOCTL_EAD_GET_INFO` 返回；同时把 FDO 的
+  FriendlyName 设为 `EAD - <蓝牙设备名>`，Windows 声音设置端点显示为
+  `扬声器 (EAD - OPPO Enco Free4)` 这类可识别名称。应用设备下拉框按名称+地址列出设备，
+  设置按蓝牙地址分别保存到 `config.json` 的 `Devices` 字典，只下发到当前选中的控制设备。
 - `DriverEntry` 在 `PcInitializeAdapterDriver` 之后保存 PortCls 原先的
   `IRP_MJ_CREATE` / `IRP_MJ_CLEANUP` / `IRP_MJ_CLOSE` / `IRP_MJ_DEVICE_CONTROL`
   分发函数，并用包装函数替换：只有控制设备的请求由本模块处理，其他设备对象
@@ -27,7 +31,7 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
 - 接口契约在 `include/ead_ioctl.h`（驱动与 C 测试共用；C# 应用在
   `app/EadConfig/EadNative.cs` 中镜像同样的布局和常量）。
   `test/ioctl_contract_test.c` 校验结构大小（CONFIG 48 / STATUS 124 / 内部
-  snapshot 76 字节）和三个 `CTL_CODE` 数值（0.1.0.25 起 STATUS 增加
+  snapshot 76 / DEVICE_INFO 148 字节）和四个 `CTL_CODE` 数值（0.1.0.25 起 STATUS 增加
   `BitsPerSample` 字段，占用原 Reserved 槽位，结构大小不变；LHDC V5 增加
   `EAD_CONFIG.LhdcQuality` 与 `EAD_STATUS.LhdcQualityInUse`，同样使用保留槽位，
   CONFIG/STATUS 大小仍为 48/124；内部 `EAD_PUMP_SNAPSHOT` 增加 `LhdcQuality` 到 76 字节）。
@@ -37,6 +41,7 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
 | `IOCTL_EAD_GET_STATUS` | `0x00226000` | — | `EAD_STATUS` |
 | `IOCTL_EAD_SET_CONFIG` | `0x0022E004` | `EAD_CONFIG` | 可选的当前 `EAD_CONFIG` |
 | `IOCTL_EAD_GET_CONFIG` | `0x00226008` | — | `EAD_CONFIG` |
+| `IOCTL_EAD_GET_INFO` | `0x0022600C` | — | `EAD_DEVICE_INFO`（蓝牙名 + 48-bit 地址） |
 
 所有 IOCTL 都是 `METHOD_BUFFERED`，结构全部由 `ULONG` 组成并带 `Size`/`Version`
 校验（版本 1）。`SET_CONFIG` 校验取值范围：`PreferredCodec` 0..3，`LdacEqmid`
@@ -47,7 +52,8 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
 
 `EAD_CONFIG`：
 
-- `PreferredCodec`：0 = 自动（依次尝试 LDAC → LHDC V5 → SBC）；1 = 仅 SBC；
+- `PreferredCodec`：0 = 自动（LDAC 与 LHDC V5 作为同一优先级，按当前质量档估算码率选择；
+  第一主编码器被拒绝时再尝试另一主编码器，都不行才回退 SBC）；1 = 仅 SBC；
   2 = 仅 LDAC；3 = 仅 LHDC V5。在下一次 AVDTP 协商（建立新流）时生效。R5 下停止播放
   约 2 秒后会话关闭流，重新播放即重新协商。
 - `LdacEqmid`：0 = HQ（44.1 kHz 909 kbps）、1 = SQ（606 kbps）、2 = MQ（303 kbps）、
@@ -58,8 +64,9 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
 - `LhdcQuality`：0 = AUTO（编码器从 400 kbps 起步并在协商 min/max 范围内调整）、
   1 = 400 kbps、2 = 500 kbps、3 = 900 kbps、4 = 1000 kbps；固定档位会被钳制到耳机
   在 `bitrate_and_depth` 中协商出的范围内。流运行中约 1 秒内通过
-  `lhdcv5_enc_set_bitrate_index()` 切换；`LhdcQualityInUse` 显示实际档位（钳制后的固定档
-  或 AUTO），`BitrateKbps` 显示当前目标码率。
+  `lhdcv5_enc_set_bitrate_index()` 切换；`LhdcQualityInUse` 显示实际档位（钳制后的固定档；
+  AUTO 时显示编码器当前实际档位，如 400），`BitrateKbps` 显示当前目标码率；应用在自动
+  模式下显示 `400 kbps（自动）`。
 - `TestTone`：1 = 用泵内生成的 1 kHz 方波替换 WaveRT 缓冲内容，下一帧即生效；
   用于不播放音乐时验证链路。
 

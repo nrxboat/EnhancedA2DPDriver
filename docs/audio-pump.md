@@ -760,8 +760,9 @@ the Bluetooth codec: the driver encodes that PCM into LDAC at 909 kbps.
   Fixed quality modes 400/500/900/1000 kbps (clamped to the negotiated
   min/max bitrate range) or AUTO; `RefreshLhdcQuality` applies live changes
   once per second via `lhdcv5_enc_set_bitrate_index`.  Status reports
-  `EncoderCodec = 3` (`EAD_CODEC_ID_LHDC`), `LhdcQualityInUse`, and the
-  current target bitrate in `BitrateKbps`.
+  `EncoderCodec = 3` (`EAD_CODEC_ID_LHDC`), `LhdcQualityInUse` (the actual
+  mode even when configured AUTO), and the current target bitrate in
+  `BitrateKbps`.
 - **Verification**: kernel release/-diag build and `/analyze` clean; user-mode
   `test/lhdc_test.c` (static context, 48k/16 400k, 96k/24 1000k,
   192k/24 1000k, mid-stream bitrate switch, 192 kHz cap), AVDTP LHDC
@@ -769,7 +770,6 @@ the Bluetooth codec: the driver encodes that PCM into LDAC at 909 kbps.
   LHDC media packet byte literals (`test/a2dp_media_test.c`) pass.
   **Hardware 2026-12-21 (OPPO Enco Free 4, 0.1.0.36):** 48/96/192 kHz,
   24-bit PCM input, 1000 kbps, `codec=3`, `failed=0`, steady 199 frames/s,
-  send avg ~270–280 µs after wake-up; 48 kHz sound normal, 96/192 kHz audible
-  confirmation pending.  Note: with two paired A2DP nodes the first adapter
+  send avg ~270–280 µs after wake-up; 48/96/192 kHz sound normal (user confirmed).  Note: with two paired A2DP nodes the first adapter
   owns `\.\EadCtl` and later ones `\.\EadCtl<N>`; the app enumerates all and
   prefers the streaming device.

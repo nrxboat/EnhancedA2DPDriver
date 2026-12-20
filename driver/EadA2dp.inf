@@ -8,7 +8,7 @@
 ; Microsoft A2DP source driver (BthA2dp.sys) binds.  Installing this INFs
 ; a different function driver for that node.
 ;
-; Status: functional LDAC/LHDC V5/SBC A2DP source driver (0.1.0.36).  Wave and
+; Status: functional LDAC/LHDC V5/SBC A2DP source driver (0.1.0.38).  Wave and
 ; Topology filters are registered; system effects (sysfx/APO) are still
 ; omitted because the FX CLSIDs must resolve to real APO COM objects or
 ; endpoint creation fails.  See the commented block at the end for how to
@@ -22,7 +22,7 @@ Signature       = "$Windows NT$"
 Class           = MEDIA
 ClassGUID       = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider        = %ProviderName%
-DriverVer       = 12/20/2026,0.1.0.36
+DriverVer       = 12/20/2026,0.1.0.38
 CatalogFile     = EadA2dp.cat
 PnpLockDown     = 1
 

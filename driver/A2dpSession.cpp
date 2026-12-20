@@ -1749,123 +1749,174 @@ NTSTATUS CA2dpSession::Negotiate()
                      haveLdac ? ldacSeid
                               : (haveLhdc ? lhdcSeid : sbcSeid));
 
-    /* --- SET_CONFIGURATION: LDAC, then LHDC V5, then SBC fallback --------*/
+    /* --- SET_CONFIGURATION: LDAC and LHDC are the same primary tier -------
+     * Pick whichever configured target bitrate is higher (LDAC HQ 909/990 vs
+     * LHDC 400/500/900/1000), and if the sink rejects the first primary try
+     * the other primary before falling back to SBC. */
     status = STATUS_NOT_SUPPORTED;
+    {
+        ULONG order[2];
+        ULONG orderCount = 0;
+        ULONG oi;
+        ULONG prefEq;
+        ULONG ldacKbps;
+        ULONG lhdcMode;
+        ULONG lhdcKbps;
 
-    if (haveLdac) {
-        m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
-        /* The builder produces the body only (ACP SEID, INT SEID, capabilities);
-         * the count in `built` excludes the signalling header, so the body is
-         * placed after it and the header is written in front. */
-        built = avdtp_build_set_configuration_ldac(command + AVDTP_HDR_LEN,
-                                                   sizeof(command) - AVDTP_HDR_LEN,
-                                                   ldacSeid, m_LocalSeid, &ldacChosen);
-        if (built > 0 &&
-            avdtp_build_header(command, sizeof(command), m_Tl, AVDTP_PKT_SINGLE,
-                               AVDTP_MSG_COMMAND,
-                               AVDTP_SIG_SET_CONFIGURATION) == 0) {
-            built += AVDTP_HDR_LEN;
-            status = RequestResponse(AVDTP_SIG_SET_CONFIGURATION, m_Tl, command,
-                                     (size_t)built, payload, sizeof(payload),
-                                     &payloadLength);
+        prefEq = (m_Adapter != NULL) ? m_Adapter->GetLdacEqmid()
+                                     : (ULONG)EAD_LDAC_EQ_HQ;
+        if (prefEq > EAD_LDAC_EQ_ABR || prefEq == EAD_LDAC_EQ_ABR) {
+            prefEq = EAD_LDAC_EQ_HQ;
+        }
+        if (wantRate == 44100u) {
+            ldacKbps = (prefEq == EAD_LDAC_EQ_HQ) ? 909u
+                     : (prefEq == EAD_LDAC_EQ_SQ) ? 606u : 303u;
         } else {
-            status = STATUS_INTERNAL_ERROR;
+            ldacKbps = (prefEq == EAD_LDAC_EQ_HQ) ? 990u
+                     : (prefEq == EAD_LDAC_EQ_SQ) ? 660u : 330u;
         }
-        EadDiagRecord(EAD_DIAG_SET_CONFIGURATION, status,
-                         ((ULONG)ldacChosen.sampling_freq << 8) |
-                         ldacChosen.channel_mode,
-                         ((ULONG)AVDTP_LDAC_COMPANY_ID << 16) |
-                         (ULONG)AVDTP_LDAC_CODEC_ID);
-        if (NT_SUCCESS(status)) {
-            KIRQL oldIrql;
-
-            KeAcquireSpinLock(&m_StateLock, &oldIrql);
-            m_Codec = EAD_CODEC_LDAC;
-            m_LdacConfig = ldacChosen;
-            m_RemoteSeid = ldacSeid;
-            m_ConfigSerial++;
-            m_Configured = TRUE;
-            m_ConfigFormatSerial = wantSerial;
-            KeReleaseSpinLock(&m_StateLock, oldIrql);
-            EadDiagRecord(EAD_DIAG_GET_CAPABILITIES, STATUS_SUCCESS,
-                             ((ULONG)ldacSeid << 16) |
-                             ((ULONG)ldacChosen.sampling_freq << 8) |
-                             ldacChosen.channel_mode,
-                             ((ULONG)AVDTP_LDAC_COMPANY_ID << 16) |
-                             (ULONG)AVDTP_LDAC_CODEC_ID);
-            EadDiagCodec((ULONG)EAD_CODEC_LDAC,
-                            avdtp_ldac_sf_hz(ldacChosen.sampling_freq),
-                            ((ULONG)ldacChosen.sampling_freq << 8) |
-                            ldacChosen.channel_mode);
+        lhdcMode = (m_Adapter != NULL) ? m_Adapter->GetLhdcQuality()
+                                       : (ULONG)EAD_LHDC_QUALITY_AUTO;
+        if (lhdcMode == EAD_LHDC_QUALITY_1000) {
+            lhdcKbps = 1000u;
+        } else if (lhdcMode == EAD_LHDC_QUALITY_900) {
+            lhdcKbps = 900u;
+        } else if (lhdcMode == EAD_LHDC_QUALITY_500) {
+            lhdcKbps = 500u;
         } else {
-            EAD_DPF("AVDTP: LDAC SET_CONFIGURATION failed 0x%08X, trying SBC\n",
-                       status);
+            lhdcKbps = 400u;
         }
-    }
 
-    if (!m_Configured && haveLhdc) {
-        avdtp_lhdc_caps_t tries[2];
-        ULONG tryCount = 1;
-        ULONG ti;
-
-        tries[0] = lhdcChosen;
-        if (haveLhdcAdv &&
-            (lhdcChosenAdv.sampling_freq != lhdcChosen.sampling_freq ||
-             lhdcChosenAdv.bitrate_and_depth != lhdcChosen.bitrate_and_depth ||
-             lhdcChosenAdv.features != lhdcChosen.features)) {
-            tries[1] = lhdcChosenAdv;
-            tryCount = 2;
-        }
-        status = STATUS_NOT_SUPPORTED;
-        for (ti = 0; ti < tryCount && !m_Configured; ti++) {
-            m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
-            built = avdtp_build_set_configuration_lhdc(
-                        command + AVDTP_HDR_LEN,
-                        sizeof(command) - AVDTP_HDR_LEN,
-                        lhdcSeid, m_LocalSeid, &tries[ti]);
-            if (built > 0 &&
-                avdtp_build_header(command, sizeof(command), m_Tl,
-                                   AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
-                                   AVDTP_SIG_SET_CONFIGURATION) == 0) {
-                built += AVDTP_HDR_LEN;
-                status = RequestResponse(AVDTP_SIG_SET_CONFIGURATION, m_Tl,
-                                         command, (size_t)built, payload,
-                                         sizeof(payload), &payloadLength);
+        if (haveLdac && haveLhdc) {
+            if (lhdcKbps >= ldacKbps) {
+                order[0] = (ULONG)EAD_CODEC_LHDC;
+                order[1] = (ULONG)EAD_CODEC_LDAC;
             } else {
-                status = STATUS_INTERNAL_ERROR;
+                order[0] = (ULONG)EAD_CODEC_LDAC;
+                order[1] = (ULONG)EAD_CODEC_LHDC;
             }
-            EadDiagRecord(EAD_DIAG_SET_CONFIGURATION, status,
-                             ((ULONG)tries[ti].sampling_freq << 8) |
-                             tries[ti].bitrate_and_depth,
-                             ((ULONG)AVDTP_LHDC_COMPANY_ID << 16) |
-                             (ULONG)AVDTP_LHDC_CODEC_ID);
-            if (NT_SUCCESS(status)) {
-                KIRQL oldIrql;
+            orderCount = 2;
+        } else if (haveLdac) {
+            order[0] = (ULONG)EAD_CODEC_LDAC;
+            orderCount = 1;
+        } else if (haveLhdc) {
+            order[0] = (ULONG)EAD_CODEC_LHDC;
+            orderCount = 1;
+        }
 
-                KeAcquireSpinLock(&m_StateLock, &oldIrql);
-                m_Codec = EAD_CODEC_LHDC;
-                m_LhdcConfig = tries[ti];
-                m_RemoteSeid = lhdcSeid;
-                m_ConfigSerial++;
-                m_Configured = TRUE;
-                m_ConfigFormatSerial = wantSerial;
-                KeReleaseSpinLock(&m_StateLock, oldIrql);
-                EadDiagRecord(EAD_DIAG_GET_CAPABILITIES, STATUS_SUCCESS,
-                                 ((ULONG)lhdcSeid << 16) |
-                                 ((ULONG)tries[ti].sampling_freq << 8) |
-                                 tries[ti].bitrate_and_depth,
-                                 ((ULONG)AVDTP_LHDC_COMPANY_ID << 16) |
-                                 (ULONG)AVDTP_LHDC_CODEC_ID);
-                EadDiagCodec((ULONG)EAD_CODEC_LHDC,
-                                avdtp_lhdc_sf_hz(tries[ti].sampling_freq),
-                                ((ULONG)tries[ti].bitrate_and_depth << 8) |
-                                tries[ti].sampling_freq);
-            } else if (status != STATUS_NOT_SUPPORTED) {
+        for (oi = 0; oi < orderCount && !m_Configured; oi++) {
+            if (order[oi] == (ULONG)EAD_CODEC_LDAC) {
+                m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
+                built = avdtp_build_set_configuration_ldac(
+                            command + AVDTP_HDR_LEN,
+                            sizeof(command) - AVDTP_HDR_LEN,
+                            ldacSeid, m_LocalSeid, &ldacChosen);
+                if (built > 0 &&
+                    avdtp_build_header(command, sizeof(command), m_Tl,
+                                       AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
+                                       AVDTP_SIG_SET_CONFIGURATION) == 0) {
+                    built += AVDTP_HDR_LEN;
+                    status = RequestResponse(AVDTP_SIG_SET_CONFIGURATION, m_Tl,
+                                             command, (size_t)built, payload,
+                                             sizeof(payload), &payloadLength);
+                } else {
+                    status = STATUS_INTERNAL_ERROR;
+                }
+                EadDiagRecord(EAD_DIAG_SET_CONFIGURATION, status,
+                                 ((ULONG)ldacChosen.sampling_freq << 8) |
+                                 ldacChosen.channel_mode,
+                                 ((ULONG)AVDTP_LDAC_COMPANY_ID << 16) |
+                                 (ULONG)AVDTP_LDAC_CODEC_ID);
+                if (NT_SUCCESS(status)) {
+                    KIRQL oldIrql;
+
+                    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                    m_Codec = EAD_CODEC_LDAC;
+                    m_LdacConfig = ldacChosen;
+                    m_RemoteSeid = ldacSeid;
+                    m_ConfigSerial++;
+                    m_Configured = TRUE;
+                    m_ConfigFormatSerial = wantSerial;
+                    KeReleaseSpinLock(&m_StateLock, oldIrql);
+                    EadDiagRecord(EAD_DIAG_GET_CAPABILITIES, STATUS_SUCCESS,
+                                     ((ULONG)ldacSeid << 16) |
+                                     ((ULONG)ldacChosen.sampling_freq << 8) |
+                                     ldacChosen.channel_mode,
+                                     ((ULONG)AVDTP_LDAC_COMPANY_ID << 16) |
+                                     (ULONG)AVDTP_LDAC_CODEC_ID);
+                    EadDiagCodec((ULONG)EAD_CODEC_LDAC,
+                                    avdtp_ldac_sf_hz(ldacChosen.sampling_freq),
+                                    ((ULONG)ldacChosen.sampling_freq << 8) |
+                                    ldacChosen.channel_mode);
+                }
+            } else if (order[oi] == (ULONG)EAD_CODEC_LHDC) {
+                avdtp_lhdc_caps_t tries[2];
+                ULONG tryCount = 1;
+                ULONG ti;
+
+                tries[0] = lhdcChosen;
+                if (haveLhdcAdv &&
+                    (lhdcChosenAdv.sampling_freq != lhdcChosen.sampling_freq ||
+                     lhdcChosenAdv.bitrate_and_depth != lhdcChosen.bitrate_and_depth ||
+                     lhdcChosenAdv.features != lhdcChosen.features)) {
+                    tries[1] = lhdcChosenAdv;
+                    tryCount = 2;
+                }
+                status = STATUS_NOT_SUPPORTED;
+                for (ti = 0; ti < tryCount && !m_Configured; ti++) {
+                    m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
+                    built = avdtp_build_set_configuration_lhdc(
+                                command + AVDTP_HDR_LEN,
+                                sizeof(command) - AVDTP_HDR_LEN,
+                                lhdcSeid, m_LocalSeid, &tries[ti]);
+                    if (built > 0 &&
+                        avdtp_build_header(command, sizeof(command), m_Tl,
+                                           AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
+                                           AVDTP_SIG_SET_CONFIGURATION) == 0) {
+                        built += AVDTP_HDR_LEN;
+                        status = RequestResponse(AVDTP_SIG_SET_CONFIGURATION, m_Tl,
+                                                 command, (size_t)built, payload,
+                                                 sizeof(payload), &payloadLength);
+                    } else {
+                        status = STATUS_INTERNAL_ERROR;
+                    }
+                    EadDiagRecord(EAD_DIAG_SET_CONFIGURATION, status,
+                                     ((ULONG)tries[ti].sampling_freq << 8) |
+                                     tries[ti].bitrate_and_depth,
+                                     ((ULONG)AVDTP_LHDC_COMPANY_ID << 16) |
+                                     (ULONG)AVDTP_LHDC_CODEC_ID);
+                    if (NT_SUCCESS(status)) {
+                        KIRQL oldIrql;
+
+                        KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                        m_Codec = EAD_CODEC_LHDC;
+                        m_LhdcConfig = tries[ti];
+                        m_RemoteSeid = lhdcSeid;
+                        m_ConfigSerial++;
+                        m_Configured = TRUE;
+                        m_ConfigFormatSerial = wantSerial;
+                        KeReleaseSpinLock(&m_StateLock, oldIrql);
+                        EadDiagRecord(EAD_DIAG_GET_CAPABILITIES, STATUS_SUCCESS,
+                                         ((ULONG)lhdcSeid << 16) |
+                                         ((ULONG)tries[ti].sampling_freq << 8) |
+                                         tries[ti].bitrate_and_depth,
+                                         ((ULONG)AVDTP_LHDC_COMPANY_ID << 16) |
+                                         (ULONG)AVDTP_LHDC_CODEC_ID);
+                        EadDiagCodec((ULONG)EAD_CODEC_LHDC,
+                                        avdtp_lhdc_sf_hz(tries[ti].sampling_freq),
+                                        ((ULONG)tries[ti].bitrate_and_depth << 8) |
+                                        tries[ti].sampling_freq);
+                    } else if (status != STATUS_NOT_SUPPORTED) {
+                        break;
+                    }
+                }
+            }
+            if (!m_Configured && status != STATUS_NOT_SUPPORTED) {
                 break;
             }
         }
-        if (!m_Configured) {
-            EAD_DPF("AVDTP: LHDC SET_CONFIGURATION failed 0x%08X, trying SBC\n",
+        if (!m_Configured && status != STATUS_NOT_SUPPORTED) {
+            EAD_DPF("AVDTP: primary codec SET_CONFIGURATION failed 0x%08X\n",
                        status);
         }
     }

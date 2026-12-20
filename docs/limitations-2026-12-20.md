@@ -163,7 +163,7 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 
 ### 4.1 编解码器与扩展性
 
-- 仅 SBC + LDAC + LHDC V5（LHDC 已在 OPPO Enco Free 4 上完成 48/96/192 kHz、1000 kbps 协商/传输验证：failed=0；48 kHz 听感正常，96/192 kHz 听感确认待反馈）；无 AAC-LC、aptX / aptX HD / aptX LL、LC3。
+- 仅 SBC + LDAC + LHDC V5（LHDC 已在 OPPO Enco Free 4 上完成 48/96/192 kHz、1000 kbps 协商/传输验证：failed=0；48/96/192 kHz 听感均正常（用户确认））；无 AAC-LC、aptX / aptX HD / aptX LL、LC3。
 - 编解码器未抽象：`m_Codec` 仅 0/1，`m_Encoder` 与 `m_Ldac` 并存于 `CAudioPump`，
   `A2dpSession::Negotiate()`、`AudioPump::TryConfigure()/EncodeOne()`、状态结构与
   应用 UI 均为 SBC/LDAC 硬编码分支；新增一个编解码器要同时改多处并扩展 IOCTL。
@@ -200,8 +200,8 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 ### 4.6 单流、单设备
 
 - `ValidateStreamCreate` 仅允许一个已打开流（`driver/MiniportWaveRT.cpp:797-801`）；
-  控制面已按 FDO 实例化（3.6）；应用会枚举所有 `\\.\EadCtl<N>` 并下发配置、优先显示
-  正在传输的设备，但还不支持多耳机同时播放或按耳机名称选择设备。
+  控制面已按 FDO 实例化（3.6）；应用通过 `IOCTL_EAD_GET_INFO` 按蓝牙名称+地址列出设备，
+  每台设备独立保存/下发配置，但还不支持多耳机同时播放。
 
 ### 4.7 设置持久化与配置应用
 
@@ -259,9 +259,9 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 与最高 400 kbps，但实际接受 48/96/192 kHz、1000 kbps 的 SET_CONFIGURATION。驱动 0.1.0.36
 增加扩展候选：先按请求采样率/1000 kbps 尝试，被拒绝再回退到严格宣告值；端点同时加入
 16/24-bit × 192 kHz。实测 48/96/192 kHz、24-bit PCM 输入、1000 kbps：`codec=3`、
-`failed=0`、稳态 199 帧/秒、发送平均约 270–280 µs；48 kHz 听感正常，96/192 kHz 听感待确认。
-旧 EDIFIER W820NB 节点仍占用 `\.\EadCtl`，OPPO 节点为 `\.\EadCtl<N>`（重启后序号递增），
-应用已改为枚举全部控制设备并优先显示正在传输的设备。
+`failed=0`、稳态 199 帧/秒、发送平均约 270–280 µs；48/96/192 kHz 听感均正常（用户确认）。
+旧 EDIFIER W820NB 节点仍占用 `\\.\EadCtl`，OPPO 节点为 `\\.\EadCtl<N>`（重启后序号递增），
+应用已改为枚举全部控制设备、按蓝牙地址独立保存配置并通过设备下拉框选择当前设备。
 
 **可行性**：编码器已有可移植 C99 实现 `WillyBilly06/LHDC-V5-Encoder`（commit
 `3f9d198`，Apache-2.0；`lhdcv5_fft.c` 另含 KISS FFT BSD-3-Clause），为 AOSP Rust

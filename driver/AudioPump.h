@@ -135,7 +135,8 @@ private:
     /* LHDC V5 encoder (statically allocated context in non-paged pool). */
     PVOID                  m_LhdcMem;         /* raw pool block owning context */
     lhdcv5_enc_t          *m_Lhdc;
-    ULONG                  m_LhdcQuality;     /* EAD_LHDC_QUALITY_* in use */
+    ULONG                  m_LhdcQuality;     /* EAD_LHDC_QUALITY_* actually in use */
+    BOOLEAN                m_LhdcAuto;        /* configured quality is AUTO */
     ULONG                  m_LhdcMinIndex;    /* negotiated min bitrate index */
     ULONG                  m_LhdcMaxIndex;    /* negotiated max bitrate index */
     ULONG                  m_LhdcInputBits;   /* negotiated encoder input depth */

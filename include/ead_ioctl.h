@@ -106,6 +106,21 @@ typedef struct _EAD_STATUS {
     ULONG Reserved;         /* was Reserved[2] */
 } EAD_STATUS;
 
+/* Per-device identity returned by IOCTL_EAD_GET_INFO so the configuration app
+ * can list devices by name/address and keep separate settings per headset.
+ * `Name` is a null-terminated UTF-16 string (Bluetooth device name without
+ * any driver prefix); AddressLow/High are the 48-bit BD_ADDR. */
+#define EAD_DEVICE_NAME_CHARS        64
+
+typedef struct _EAD_DEVICE_INFO {
+    ULONG Size;             /* sizeof(EAD_DEVICE_INFO) = 148 */
+    ULONG Version;          /* EAD_IOCTL_VERSION */
+    ULONG AddressLow;       /* BD_ADDR bits 0..31 */
+    ULONG AddressHigh;      /* BD_ADDR bits 32..47 */
+    ULONG NameChars;        /* WCHAR count in Name including NUL */
+    WCHAR Name[EAD_DEVICE_NAME_CHARS];
+} EAD_DEVICE_INFO;
+
 /* Internal driver-side copy of the pump figures (not an IOCTL buffer). */
 typedef struct _EAD_PUMP_SNAPSHOT {
     ULONG Active;           /* pump thread running */
@@ -134,6 +149,8 @@ typedef struct _EAD_PUMP_SNAPSHOT {
 #define IOCTL_EAD_SET_CONFIG \
     CTL_CODE(EAD_IOCTL_DEVICE_TYPE, 0x801, METHOD_BUFFERED, \
              FILE_READ_DATA | FILE_WRITE_DATA)
+#define IOCTL_EAD_GET_INFO \
+    CTL_CODE(EAD_IOCTL_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_READ_DATA)
 #define IOCTL_EAD_GET_CONFIG \
     CTL_CODE(EAD_IOCTL_DEVICE_TYPE, 0x802, METHOD_BUFFERED, FILE_READ_DATA)
 

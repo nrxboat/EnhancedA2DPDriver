@@ -107,6 +107,20 @@ static ULONG EadLhdcIndexToMode(ULONG Index)
     }
 }
 
+static ULONG EadLhdcKbpsToMode(ULONG Kbps)
+{
+    if (Kbps >= 1000u) {
+        return EAD_LHDC_QUALITY_1000;
+    }
+    if (Kbps >= 900u) {
+        return EAD_LHDC_QUALITY_900;
+    }
+    if (Kbps >= 500u) {
+        return EAD_LHDC_QUALITY_500;
+    }
+    return EAD_LHDC_QUALITY_400;
+}
+
 CAudioPump::CAudioPump()
 {
     m_Stream = NULL;
@@ -148,6 +162,7 @@ CAudioPump::CAudioPump()
     m_LhdcMem = NULL;
     m_Lhdc = NULL;
     m_LhdcQuality = 0;
+    m_LhdcAuto = FALSE;
     m_LhdcMinIndex = 0;
     m_LhdcMaxIndex = 0;
     m_LhdcInputBits = 0;
@@ -217,6 +232,7 @@ void CAudioPump::ReleaseLhdc()
         m_LhdcMem = NULL;
     }
     m_LhdcQuality = 0;
+    m_LhdcAuto = FALSE;
     m_LhdcMinIndex = 0;
     m_LhdcMaxIndex = 0;
     m_LhdcInputBits = 0;
@@ -782,7 +798,7 @@ BOOLEAN CAudioPump::TryConfigure()
         }
         if (wantMode == EAD_LHDC_QUALITY_AUTO) {
             wantIdx = LHDC_QUALITY_AUTO;
-            newMode = EAD_LHDC_QUALITY_AUTO;
+            newMode = EAD_LHDC_QUALITY_400; /* updated from encoder bitrate */
         } else {
             wantIdx = EadLhdcModeToIndex(wantMode);
             if (wantIdx < minIdx) {
@@ -865,7 +881,10 @@ BOOLEAN CAudioPump::TryConfigure()
         m_LhdcInputBits = inputBits;
         m_LhdcMinIndex = minIdx;
         m_LhdcMaxIndex = maxIdx;
-        m_LhdcQuality = newMode;
+        m_LhdcAuto = (wantMode == EAD_LHDC_QUALITY_AUTO) ? TRUE : FALSE;
+        m_LhdcQuality = (m_LhdcAuto && kbps != 0)
+                            ? EadLhdcKbpsToMode((ULONG)kbps)
+                            : newMode;
 
         a2dp_media_init(&m_Media, EAD_L2CAP_MTU_PREF, 96, 'ALT2',
                         (uint16_t)m_FrameSamples);
@@ -1825,9 +1844,20 @@ void CAudioPump::RefreshLhdcQuality()
     if (wantMode > EAD_LHDC_QUALITY_1000) {
         wantMode = EAD_LHDC_QUALITY_AUTO;
     }
+
     if (wantMode == EAD_LHDC_QUALITY_AUTO) {
+        if (m_LhdcAuto) {
+            /* Already running AUTO: keep the reported actual bitrate/mode in
+             * sync with the encoder (the encoder can adapt internally). */
+            if (lhdcv5_enc_get_last_bitrate(m_Lhdc, &kbps) ==
+                    LHDC_FRET_SUCCESS && kbps != 0) {
+                m_BitrateKbps = (ULONG)kbps;
+                m_LhdcQuality = EadLhdcKbpsToMode((ULONG)kbps);
+            }
+            return;
+        }
         wantIdx = LHDC_QUALITY_AUTO;
-        newMode = EAD_LHDC_QUALITY_AUTO;
+        newMode = EAD_LHDC_QUALITY_400;
     } else {
         wantIdx = EadLhdcModeToIndex(wantMode);
         if (wantIdx < m_LhdcMinIndex) {
@@ -1837,9 +1867,9 @@ void CAudioPump::RefreshLhdcQuality()
             wantIdx = m_LhdcMaxIndex;
         }
         newMode = EadLhdcIndexToMode(wantIdx);
-    }
-    if (newMode == m_LhdcQuality) {
-        return;
+        if (!m_LhdcAuto && newMode == m_LhdcQuality) {
+            return;
+        }
     }
 
     if (!NT_SUCCESS(KeSaveFloatingPointState(&fpu))) {
@@ -1854,12 +1884,15 @@ void CAudioPump::RefreshLhdcQuality()
         return;
     }
 
-    m_LhdcQuality = newMode;
+    m_LhdcAuto = (wantMode == EAD_LHDC_QUALITY_AUTO) ? TRUE : FALSE;
     if (kbps != 0) {
         m_BitrateKbps = (ULONG)kbps;
     }
-    EAD_DPF("AudioPump: LHDC quality -> mode %u (%u kbps)\n",
-               m_LhdcQuality, m_BitrateKbps);
+    m_LhdcQuality = m_LhdcAuto
+                        ? EadLhdcKbpsToMode(m_BitrateKbps)
+                        : newMode;
+    EAD_DPF("AudioPump: LHDC quality -> mode %u (%u kbps)%s\n",
+               m_LhdcQuality, m_BitrateKbps, m_LhdcAuto ? " (auto)" : "");
 }
 
 /* LDAC ABR: step the quality down one level when the last one-second window
