@@ -471,6 +471,7 @@ public sealed partial class MainWindow : Window
             }
 
             var entries = new List<DeviceEntry>();
+            Exception? lastPathError = null;
             foreach (string path in paths)
             {
                 try
@@ -497,15 +498,21 @@ public sealed partial class MainWindow : Window
                         Display = DeviceDisplay(info, path),
                     });
                 }
-                catch
+                catch (Exception ex)
                 {
                     // The device may have gone away between enumeration and the
-                    // query; skip it and keep the remaining adapters.
+                    // query; skip it and keep the remaining adapters.  Remember
+                    // the error so a version/ABI mismatch is visible instead of
+                    // looking like "no driver installed".
+                    lastPathError = ex;
                 }
             }
             if (entries.Count == 0)
             {
-                throw new InvalidOperationException("未找到驱动控制设备");
+                throw new InvalidOperationException(
+                    lastPathError != null
+                        ? $"控制设备无法读取：{lastPathError.Message}"
+                        : "未找到驱动控制设备");
             }
             _ctlCount = entries.Count;
             _devices = entries;
@@ -602,7 +609,7 @@ public sealed partial class MainWindow : Window
             _deviceListSignature = "";
             _devices.Clear();
             SetConnectionState(false, ex.Message);
-            ClearDynamicValues();
+            ClearDynamicValues(ex.Message);
         }
     }
 
@@ -852,7 +859,7 @@ public sealed partial class MainWindow : Window
         StreamHintBar.IsOpen = true;
     }
 
-    private void ClearDynamicValues()
+    private void ClearDynamicValues(string? error = null)
     {
         StreamValue.Text = "—";
         StreamDot.Fill = NeutralBrush();
@@ -864,8 +871,16 @@ public sealed partial class MainWindow : Window
         ConfigStatusValue.Text = "—";
         ConfigStatusValue.ClearValue(TextBlock.ForegroundProperty);
         DriverConfigValue.Text = "—";
-        SetStreamHint(InfoBarSeverity.Informational,
-            "等待驱动控制设备出现（Enhanced A2DP Driver 0.1.0.24 及以上）。");
+        if (error != null && error != "未找到驱动控制设备")
+        {
+            SetStreamHint(InfoBarSeverity.Warning,
+                $"驱动控制设备存在但无法通信：{error}。请确认应用与驱动版本匹配（驱动 0.1.0.24 及以上）；必要时重启应用。");
+        }
+        else
+        {
+            SetStreamHint(InfoBarSeverity.Informational,
+                "等待驱动控制设备出现（Enhanced A2DP Driver 0.1.0.24 及以上）。");
+        }
         FpsValue.Text = "—";
         LagValue.Text = "—";
         ResyncValue.Text = "—";

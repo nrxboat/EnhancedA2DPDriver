@@ -6,7 +6,7 @@ using Microsoft.Win32.SafeHandles;
 namespace EadConfig;
 
 // Mirrors include/ead_ioctl.h.  All fields are 32-bit; keep the layout and
-// the two sizes (48 / 124) in sync with test/ioctl_contract_test.c.
+// the sizes (48 / 196 / 148 / 12) in sync with test/ioctl_contract_test.c.
 [StructLayout(LayoutKind.Sequential)]
 internal struct EadConfigData
 {
@@ -114,7 +114,7 @@ internal static class EadNative
     private static extern bool DeviceIoControlStatus(
         SafeFileHandle hDevice, uint dwIoControlCode,
         IntPtr lpInBuffer, uint nInBufferSize,
-        out EadStatusData lpOutBuffer, uint nOutBufferSize,
+        [Out] byte[] lpOutBuffer, uint nOutBufferSize,
         out uint lpBytesReturned, IntPtr lpOverlapped);
 
     [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "DeviceIoControl")]
@@ -178,19 +178,42 @@ internal static class EadNative
 
     public static EadStatusData GetStatus(string path)
     {
+        // Ask for a generous output buffer and copy the known prefix: future
+        // drivers may append fields to the end of EAD_STATUS (the Size field
+        // identifies the struct), and an older app must keep working with
+        // them instead of failing with "device not connected".
+        const int BufferSize = 512;
+        byte[] buffer = new byte[BufferSize];
         using SafeFileHandle h = Open(path);
-        uint size = (uint)Marshal.SizeOf<EadStatusData>();
         if (!DeviceIoControlStatus(h, IoctlGetStatus, IntPtr.Zero, 0,
-                                   out EadStatusData st, size, out _, IntPtr.Zero))
+                                   buffer, (uint)buffer.Length, out uint returned,
+                                   IntPtr.Zero))
         {
             throw new Win32Exception(Marshal.GetLastWin32Error());
         }
-        if (st.Size != size || st.Version != IoctlVersion)
+        int knownSize = Marshal.SizeOf<EadStatusData>();
+        if (returned < 8 || returned > BufferSize)
         {
             throw new InvalidOperationException(
-                $"驱动返回的状态结构不匹配（size={st.Size}, version={st.Version}）");
+                $"驱动返回的状态长度异常（{returned} 字节）");
         }
-        return st;
+        uint size = BitConverter.ToUInt32(buffer, 0);
+        uint version = BitConverter.ToUInt32(buffer, 4);
+        if (version != IoctlVersion || size < 8 || returned < knownSize)
+        {
+            throw new InvalidOperationException(
+                $"驱动返回的状态结构不匹配（size={size}, version={version}, returned={returned}, app={knownSize}）");
+        }
+        IntPtr native = Marshal.AllocHGlobal(knownSize);
+        try
+        {
+            Marshal.Copy(buffer, 0, native, knownSize);
+            return Marshal.PtrToStructure<EadStatusData>(native);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(native);
+        }
     }
 
     public static EadDeviceInfo GetDeviceInfo(string path)

@@ -210,3 +210,19 @@ app\EadConfig\bin\x64\Release\net8.0-windows10.0.19041.0\win-x64\EadConfig.exe
   `app\EadConfig\bin\x64\Release\net8.0-windows10.0.19041.0\win-x64\EadConfig.exe`，
   `IconLocation` 指向同目录 `Assets\EadConfig.ico,0`
   （通过 `app\build-app.bat` 重新构建后路径不变）。
+
+## 2026-12-22：状态结构升级后的兼容修复
+
+- 现象：0.1.0.68 驱动运行时应用显示“未连接驱动控制设备”、设备下拉框为空。
+- 根因：0.1.0.62 将 `EAD_STATUS` 从 180 字节扩到 196 字节（新增 AVRCP 诊断
+  字段）并同步了 `EadNative.cs`，但应用二进制仍是 06:43 的旧构建（结构仍是
+  180 字节）；驱动对 `OutputLength < sizeof(EAD_STATUS)` 返回
+  `STATUS_BUFFER_TOO_SMALL`，`Poll()` 把所有异常统一吞成“未找到驱动控制设备”。
+- 修复：`EadNative.GetStatus` 改为申请 512 字节输出缓冲区并按已知结构前缀
+  拷贝（未来驱动在 `EAD_STATUS` 尾部追加字段时旧应用仍可工作，超出长度只
+  校验 `Size`/`Version` 与最小长度）；`Poll()` 保留每个控制设备的最后错误，
+  区分“未找到控制设备”和“控制设备存在但无法读取/结构不匹配”，后者在状态卡
+  `InfoBar` 显示具体错误与版本匹配提示。
+- 验证：重新构建 `app/build-app.bat`（0 警告/0 错误）并重启应用后，UIA 读到
+  “已连接驱动控制设备（2）”，设备下拉为 `EAD - EDIFIER W820NB 双金标版` 与
+  `EAD - OPPO Enco Free4`，播放时显示“传输中”与 LDAC 990 kbps/24-bit 状态。
