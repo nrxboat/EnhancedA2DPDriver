@@ -25,7 +25,7 @@ set "LDAC=..\third_party\libldac"
 set "LHDC=..\third_party\lhdcv5"
 set KFLAGS=/nologo /c /W4 /GR- /kernel /analyze /D_WIN64 /DAMD64 /D_AMD64_ /DWIN32=100 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DWINVER=0x0A00 /I"%INC%\km" /I"%INC%\shared" /I"..\include" /I"%LDAC%\inc" /I"%LHDC%\include" /Fo"build\analyze\\"
 
-for %%F in (Adapter.cpp MiniportWaveRT.cpp MiniportTopology.cpp guids.cpp BthTransport.cpp A2dpSession.cpp BthDiag.cpp AudioPump.cpp) do (
+for %%F in (Adapter.cpp MiniportWaveRT.cpp MiniportTopology.cpp VhfButtons.cpp guids.cpp BthTransport.cpp A2dpSession.cpp AvrcpSession.cpp BthDiag.cpp AudioPump.cpp) do (
     echo === %%F ===
     cl %KFLAGS% %%F
     if errorlevel 1 ( echo [FAIL] %%F & exit /b 1 )
@@ -38,6 +38,10 @@ if errorlevel 1 ( echo [FAIL] LdacSupport.c & exit /b 1 )
 echo === avdtp.c ===
 cl %KFLAGS% "..\src\avdtp.c"
 if errorlevel 1 ( echo [FAIL] avdtp.c & exit /b 1 )
+
+echo === avrcp.c ===
+cl %KFLAGS% "..\src\avrcp.c"
+if errorlevel 1 ( echo [FAIL] avrcp.c & exit /b 1 )
 
 echo === sbc_tables.c / sbc_encoder.c / a2dp_media.c ===
 cl %KFLAGS% "..\src\sbc_tables.c"

@@ -197,8 +197,101 @@ static PCFILTER_DESCRIPTOR g_EadWaveFilterDescriptor =
 };
 
 /*=============================================================================
- * Topology filter pins, connections, descriptor
+ * Topology filter pins, nodes, connections, descriptor
+ *
+ * One volume node (KSNODETYPE_VOLUME) and one mute node (KSNODETYPE_MUTE) sit
+ * between the two bridge pins.  They expose the headset's AVRCP absolute
+ * volume as a hardware endpoint volume control, so the Windows slider drives
+ * SET_ABSOLUTE_VOLUME instead of a software attenuation APO.
  *===========================================================================*/
+
+NTSTATUS EadTopoVolumePropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest);
+NTSTATUS EadTopoMutePropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest);
+NTSTATUS EadTopoControlChangeEventHandler(_In_ PPCEVENT_REQUEST EventRequest);
+
+static PCPROPERTY_ITEM g_EadTopoVolumeProperties[] =
+{
+    {
+        &KSPROPSETID_Audio,
+        KSPROPERTY_AUDIO_VOLUMELEVEL,
+        KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET |
+            KSPROPERTY_TYPE_BASICSUPPORT,
+        EadTopoVolumePropertyHandler
+    }
+};
+
+static PCEVENT_ITEM g_EadTopoVolumeEvents[] =
+{
+    {
+        &KSEVENTSETID_AudioControlChange,
+        KSEVENT_CONTROL_CHANGE,
+        KSEVENT_TYPE_ENABLE | KSEVENT_TYPE_BASICSUPPORT,
+        EadTopoControlChangeEventHandler
+    }
+};
+
+static const PCAUTOMATION_TABLE g_EadTopoVolumeAutomation =
+{
+    sizeof(PCPROPERTY_ITEM),
+    SIZEOF_ARRAY(g_EadTopoVolumeProperties),
+    (const PCPROPERTY_ITEM *)g_EadTopoVolumeProperties,
+    0, 0, NULL,
+    sizeof(PCEVENT_ITEM),
+    SIZEOF_ARRAY(g_EadTopoVolumeEvents),
+    (const PCEVENT_ITEM *)g_EadTopoVolumeEvents,
+    0
+};
+
+static PCPROPERTY_ITEM g_EadTopoMuteProperties[] =
+{
+    {
+        &KSPROPSETID_Audio,
+        KSPROPERTY_AUDIO_MUTE,
+        KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET |
+            KSPROPERTY_TYPE_BASICSUPPORT,
+        EadTopoMutePropertyHandler
+    }
+};
+
+static PCEVENT_ITEM g_EadTopoMuteEvents[] =
+{
+    {
+        &KSEVENTSETID_AudioControlChange,
+        KSEVENT_CONTROL_CHANGE,
+        KSEVENT_TYPE_ENABLE | KSEVENT_TYPE_BASICSUPPORT,
+        EadTopoControlChangeEventHandler
+    }
+};
+
+static const PCAUTOMATION_TABLE g_EadTopoMuteAutomation =
+{
+    sizeof(PCPROPERTY_ITEM),
+    SIZEOF_ARRAY(g_EadTopoMuteProperties),
+    (const PCPROPERTY_ITEM *)g_EadTopoMuteProperties,
+    0, 0, NULL,
+    sizeof(PCEVENT_ITEM),
+    SIZEOF_ARRAY(g_EadTopoMuteEvents),
+    (const PCEVENT_ITEM *)g_EadTopoMuteEvents,
+    0
+};
+
+static PCNODE_DESCRIPTOR g_EadTopoNodes[] =
+{
+    /* EAD_NODE_TOPO_VOLUME */
+    {
+        0,
+        &g_EadTopoVolumeAutomation,
+        &KSNODETYPE_VOLUME,
+        NULL
+    },
+    /* EAD_NODE_TOPO_MUTE */
+    {
+        0,
+        &g_EadTopoMuteAutomation,
+        &KSNODETYPE_MUTE,
+        NULL
+    }
+};
 
 static PCPIN_DESCRIPTOR g_EadTopoPins[] =
 {
@@ -232,9 +325,13 @@ static PCPIN_DESCRIPTOR g_EadTopoPins[] =
     }
 };
 
+/* Node logical pins follow the IRP-flow convention: a 1-in/1-out node uses
+ * input pin 1 and output pin 0 (Microsoft "Exposing Filter Topology"). */
 static PCCONNECTION_DESCRIPTOR g_EadTopoConnections[] =
 {
-    { PCFILTER_NODE, EAD_PIN_TOPO_WAVEOUT, PCFILTER_NODE, EAD_PIN_TOPO_LINEOUT }
+    { PCFILTER_NODE, EAD_PIN_TOPO_WAVEOUT, EAD_NODE_TOPO_VOLUME, 1 },
+    { EAD_NODE_TOPO_VOLUME, 0, EAD_NODE_TOPO_MUTE, 1 },
+    { EAD_NODE_TOPO_MUTE, 0, PCFILTER_NODE, EAD_PIN_TOPO_LINEOUT }
 };
 
 static PCFILTER_DESCRIPTOR g_EadTopoFilterDescriptor =
@@ -245,8 +342,8 @@ static PCFILTER_DESCRIPTOR g_EadTopoFilterDescriptor =
     SIZEOF_ARRAY(g_EadTopoPins),
     g_EadTopoPins,
     sizeof(PCNODE_DESCRIPTOR),
-    0,
-    NULL,
+    SIZEOF_ARRAY(g_EadTopoNodes),
+    g_EadTopoNodes,
     SIZEOF_ARRAY(g_EadTopoConnections),
     g_EadTopoConnections,
     0,

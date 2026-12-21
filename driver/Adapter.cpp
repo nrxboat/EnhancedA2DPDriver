@@ -17,7 +17,10 @@
 #include "Adapter.h"
 #include "BthTransport.h"
 #include "A2dpSession.h"
+#include "AvrcpSession.h"
+#include "VhfButtons.h"
 #include "BthDiag.h"
+#include "volume_taper.h"
 #include <wdmsec.h>
 
 /*-----------------------------------------------------------------------------
@@ -88,6 +91,9 @@ static PDRIVER_DISPATCH g_EadOrigCreate = NULL;
 static PDRIVER_DISPATCH g_EadOrigCleanup = NULL;
 static PDRIVER_DISPATCH g_EadOrigClose = NULL;
 static PDRIVER_DISPATCH g_EadOrigDeviceControl = NULL;
+static PDRIVER_DISPATCH g_EadOrigPower = NULL;
+static PDRIVER_DISPATCH g_EadOrigSystemControl = NULL;
+static BOOLEAN EadIsStubDevice(_In_ PDEVICE_OBJECT DeviceObject);
 
 /*=============================================================================
  * InstallSubdevice
@@ -305,6 +311,101 @@ NTSTATUS StartDevice
     return ntStatus;
 }
 
+static BOOLEAN EadWideContainsNoCase(_In_reads_(HayChars) const WCHAR *Hay,
+                                     _In_ ULONG HayChars,
+                                     _In_ PCWSTR Needle)
+{
+    ULONG nlen = 0;
+    ULONG i;
+
+    while (Needle[nlen] != L'\0') {
+        nlen++;
+    }
+    if (nlen == 0 || HayChars < nlen) {
+        return FALSE;
+    }
+    for (i = 0; i + nlen <= HayChars; i++) {
+        ULONG j;
+        for (j = 0; j < nlen; j++) {
+            WCHAR a = Hay[i + j];
+            WCHAR b = Needle[j];
+            if (a >= L'A' && a <= L'Z') {
+                a = (WCHAR)(a - L'A' + L'a');
+            }
+            if (b >= L'A' && b <= L'Z') {
+                b = (WCHAR)(b - L'A' + L'a');
+            }
+            if (a != b) {
+                break;
+            }
+        }
+        if (j == nlen) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+/* Returns TRUE when Pdo is an AVRCP service node (0000110e / 0000110c). */
+static BOOLEAN EadPdoIsAvrcpNode(_In_ PDEVICE_OBJECT Pdo,
+                                 _Out_ BOOLEAN *AvrcpRole)
+{
+    WCHAR ids[512];
+    ULONG len = 0;
+    NTSTATUS status;
+    ULONG chars;
+
+    *AvrcpRole = FALSE;
+    if (Pdo == NULL) {
+        return FALSE;
+    }
+    RtlZeroMemory(ids, sizeof(ids));
+    status = IoGetDeviceProperty(Pdo, DevicePropertyHardwareID, sizeof(ids),
+                                 ids, &len);
+    if (!NT_SUCCESS(status) || len < sizeof(WCHAR)) {
+        return FALSE;
+    }
+    chars = len / sizeof(WCHAR);
+    if (EadWideContainsNoCase(ids, chars, L"0000110e")) {
+        *AvrcpRole = TRUE;
+        return TRUE;
+    }
+    if (EadWideContainsNoCase(ids, chars, L"0000110c")) {
+        *AvrcpRole = FALSE;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static NTSTATUS EadCreateStubDevice(_In_ PDRIVER_OBJECT DriverObject,
+                                    _In_ PDEVICE_OBJECT Pdo,
+                                    _In_ BOOLEAN AvrcpRole)
+{
+    PDEVICE_OBJECT dev = NULL;
+    PEAD_STUB_DEVICE_EXTENSION ext;
+    NTSTATUS status;
+
+    status = IoCreateDevice(DriverObject, sizeof(EAD_STUB_DEVICE_EXTENSION),
+                            NULL, FILE_DEVICE_UNKNOWN, 0, FALSE, &dev);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    ext = (PEAD_STUB_DEVICE_EXTENSION)dev->DeviceExtension;
+    RtlZeroMemory(ext, sizeof(*ext));
+    ext->Magic = EAD_STUB_MAGIC;
+    ext->Magic2 = EAD_STUB_MAGIC2;
+    ext->Pdo = Pdo;
+    ext->AvrcpRole = AvrcpRole;
+    dev->Flags |= DO_POWER_PAGABLE;
+    ext->LowerDevice = IoAttachDeviceToDeviceStack(dev, Pdo);
+    if (ext->LowerDevice == NULL) {
+        IoDeleteDevice(dev);
+        return STATUS_NO_SUCH_DEVICE;
+    }
+    dev->Flags &= ~DO_DEVICE_INITIALIZING;
+    return STATUS_SUCCESS;
+}
+
 /*=============================================================================
  * AddDevice
  *===========================================================================*/
@@ -316,7 +417,14 @@ NTSTATUS AddDevice
     _In_ PDEVICE_OBJECT  PhysicalDeviceObject
 )
 {
+    BOOLEAN avrcpRole = FALSE;
+
     PAGED_CODE();
+
+    if (EadPdoIsAvrcpNode(PhysicalDeviceObject, &avrcpRole)) {
+        return EadCreateStubDevice(DriverObject, PhysicalDeviceObject,
+                                   avrcpRole);
+    }
 
     /* Room for the wave and topology subdevices.  The extension size is 0:
      * PortCls allocates its own device context (see Adapter.h). */
@@ -325,6 +433,30 @@ NTSTATUS AddDevice
                               PCPFNSTARTDEVICE(StartDevice),
                               4,
                               0);
+}
+
+static NTSTATUS EadStubPnp(_In_ PDEVICE_OBJECT DeviceObject,
+                           _Inout_ PIRP Irp)
+{
+    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+    PEAD_STUB_DEVICE_EXTENSION ext =
+        (PEAD_STUB_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    PDEVICE_OBJECT lower = ext->LowerDevice;
+
+    if (stack->MinorFunction == IRP_MN_REMOVE_DEVICE) {
+        NTSTATUS status;
+
+        ext->Magic = 0;
+        Irp->IoStatus.Status = STATUS_SUCCESS;
+        Irp->IoStatus.Information = 0;
+        IoSkipCurrentIrpStackLocation(Irp);
+        status = IoCallDriver(lower, Irp);
+        IoDetachDevice(lower);
+        IoDeleteDevice(DeviceObject);
+        return status;
+    }
+    IoSkipCurrentIrpStackLocation(Irp);
+    return IoCallDriver(lower, Irp);
 }
 
 /*=============================================================================
@@ -344,6 +476,10 @@ NTSTATUS PnpHandler
 {
     PAGED_CODE();
 
+    if (EadIsStubDevice(DeviceObject)) {
+        return EadStubPnp(DeviceObject, Irp);
+    }
+
     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
 
     if (stack->MinorFunction == IRP_MN_REMOVE_DEVICE)
@@ -359,6 +495,10 @@ NTSTATUS PnpHandler
             if (adapter != NULL)
             {
                 EadDestroyControlDevice(adapter);
+                /* Stop the session/AVRCP threads before PortCls tears down
+                 * the topology subdevice (which owns the volume event
+                 * notification target). */
+                adapter->StopBluetooth();
             }
             if (extension->m_pCommon != NULL)
             {
@@ -463,6 +603,13 @@ static NTSTATUS EadCtlCreateDispatch(_In_ PDEVICE_OBJECT DeviceObject,
 
     if (!EadIsControlDevice(DeviceObject))
     {
+        if (EadIsStubDevice(DeviceObject))
+        {
+            Irp->IoStatus.Status = STATUS_SUCCESS;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_SUCCESS;
+        }
         return EadChainDispatch(g_EadOrigCreate, DeviceObject, Irp);
     }
 
@@ -486,6 +633,13 @@ static NTSTATUS EadCtlCleanupDispatch(_In_ PDEVICE_OBJECT DeviceObject,
 
     if (!EadIsControlDevice(DeviceObject))
     {
+        if (EadIsStubDevice(DeviceObject))
+        {
+            Irp->IoStatus.Status = STATUS_SUCCESS;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_SUCCESS;
+        }
         return EadChainDispatch(g_EadOrigCleanup, DeviceObject, Irp);
     }
 
@@ -503,6 +657,13 @@ static NTSTATUS EadCtlCloseDispatch(_In_ PDEVICE_OBJECT DeviceObject,
 
     if (!EadIsControlDevice(DeviceObject))
     {
+        if (EadIsStubDevice(DeviceObject))
+        {
+            Irp->IoStatus.Status = STATUS_SUCCESS;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_SUCCESS;
+        }
         return EadChainDispatch(g_EadOrigClose, DeviceObject, Irp);
     }
 
@@ -594,6 +755,51 @@ static NTSTATUS EadHandleControlIoctl(_In_ CAdapterCommon *Adapter,
             st.SendAvgUs = pump.SendAvgUs;
             st.WakesPerSec = pump.WakesPerSec;
             st.ConfigStatus = pump.ConfigStatus;
+            st.AvrcpVolume = 0xFF;
+            {
+                CAvrcpSession *avrcp = Adapter->AcquireAvrcpSession();
+
+                if (avrcp != NULL)
+                {
+                    EAD_AVRCP_STATE avrcpState;
+
+                    avrcp->GetStatus(&avrcpState);
+                    st.AvrcpConnected = avrcpState.Connected;
+                    st.AvrcpVolume = avrcpState.Volume;
+                    st.AvrcpLastError = avrcpState.LastError;
+                    st.AvrcpRxCount = avrcpState.RxCount;
+                    st.AvrcpTxCount = avrcpState.TxCount;
+                    st.AvrcpStage = avrcpState.Stage;
+                    st.AvrcpLastRx = avrcpState.LastRx;
+                    st.AvrcpLastTx = avrcpState.LastTx;
+                    st.AvrcpIncoming = avrcpState.IncomingCount;
+                    st.AvrcpIncomingAttempts = avrcpState.IncomingAttempts;
+                    st.AvrcpServerRegistered = avrcpState.ServerRegistered;
+                    st.AvrcpLastKey = avrcpState.LastKey;
+                    Adapter->ReleaseAvrcpSession();
+                }
+            }
+            {
+                LONG level = 0;
+                BOOLEAN muted = FALSE;
+
+                Adapter->GetEndpointVolume(&level, &muted);
+                st.EndpointVolumeLevel = (ULONG)level;
+                st.EndpointMuted = muted ? 1u : 0u;
+            }
+            {
+                ULONG notifyCount = 0;
+                ULONG topoPortEvents = 0;
+                ULONG vhfSubmits = 0;
+                ULONG vhfDrops = 0;
+
+                Adapter->GetVolumeDiagnostics(&notifyCount, &topoPortEvents,
+                                             &vhfSubmits, &vhfDrops);
+                st.AvrcpNotifyCount = notifyCount;
+                st.TopoPortEvents = topoPortEvents;
+                st.VhfSubmits = vhfSubmits;
+                st.VhfDrops = vhfDrops;
+            }
 
             RtlCopyMemory(Buffer, &st, sizeof(st));
             *InfoOut = sizeof(st);
@@ -678,6 +884,35 @@ static NTSTATUS EadHandleControlIoctl(_In_ CAdapterCommon *Adapter,
             return STATUS_SUCCESS;
         }
 
+    case IOCTL_EAD_SET_AVRCP_VOLUME:
+        {
+            EAD_AVRCP_VOLUME v;
+            NTSTATUS setStatus;
+
+            if (InputLength < sizeof(EAD_AVRCP_VOLUME) || Buffer == NULL)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            RtlCopyMemory(&v, Buffer, sizeof(v));
+            if (v.Size != sizeof(EAD_AVRCP_VOLUME) ||
+                v.Version != EAD_IOCTL_VERSION)
+            {
+                return STATUS_REVISION_MISMATCH;
+            }
+            if (v.Volume > 127u)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            setStatus = Adapter->SetEndpointVolumeFromAvrcp(v.Volume);
+            if (NT_SUCCESS(setStatus) &&
+                OutputLength >= sizeof(EAD_AVRCP_VOLUME) && Buffer != NULL)
+            {
+                RtlCopyMemory(Buffer, &v, sizeof(v));
+                *InfoOut = sizeof(v);
+            }
+            return setStatus;
+        }
+
     default:
         return STATUS_INVALID_DEVICE_REQUEST;
     }
@@ -691,6 +926,13 @@ static NTSTATUS EadCtlDeviceControlDispatch(_In_ PDEVICE_OBJECT DeviceObject,
 
     if (!EadIsControlDevice(DeviceObject))
     {
+        if (EadIsStubDevice(DeviceObject))
+        {
+            Irp->IoStatus.Status = STATUS_INVALID_DEVICE_REQUEST;
+            Irp->IoStatus.Information = 0;
+            IoCompleteRequest(Irp, IO_NO_INCREMENT);
+            return STATUS_INVALID_DEVICE_REQUEST;
+        }
         return EadChainDispatch(g_EadOrigDeviceControl, DeviceObject, Irp);
     }
 
@@ -889,6 +1131,62 @@ void EadDestroyControlDevice(_In_ CAdapterCommon *Adapter)
 }
 
 /*=============================================================================
+ * Resident power / system-control dispatch hooks
+ *
+ * These are installed in DriverEntry (INIT) and must stay in the resident
+ * segment: PortCls can deliver power transitions long after INIT is discarded.
+ * They currently forward straight to the handlers PortCls installed; keeping
+ * them as the driver's dispatch entry points preserves a stable place for
+ * device-specific routing without touching the PortCls FDO path.
+ *===========================================================================*/
+#pragma code_seg()
+
+static BOOLEAN EadIsStubDevice(_In_ PDEVICE_OBJECT DeviceObject)
+{
+    PEAD_STUB_DEVICE_EXTENSION ext;
+
+    if (DeviceObject == NULL || DeviceObject->DeviceExtension == NULL) {
+        return FALSE;
+    }
+    ext = (PEAD_STUB_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+    return (ext->Magic == EAD_STUB_MAGIC &&
+            ext->Magic2 == EAD_STUB_MAGIC2) ? TRUE : FALSE;
+}
+
+_Function_class_(DRIVER_DISPATCH)
+static NTSTATUS EadPowerDispatch(_In_ PDEVICE_OBJECT DeviceObject,
+                                 _Inout_ PIRP Irp)
+{
+    if (EadIsStubDevice(DeviceObject))
+    {
+        PEAD_STUB_DEVICE_EXTENSION ext =
+            (PEAD_STUB_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+
+        PoStartNextPowerIrp(Irp);
+        IoSkipCurrentIrpStackLocation(Irp);
+        return PoCallDriver(ext->LowerDevice, Irp);
+    }
+    return EadChainDispatch(g_EadOrigPower, DeviceObject, Irp);
+}
+
+_Function_class_(DRIVER_DISPATCH)
+static NTSTATUS EadSystemControlDispatch(_In_ PDEVICE_OBJECT DeviceObject,
+                                         _Inout_ PIRP Irp)
+{
+    if (EadIsStubDevice(DeviceObject))
+    {
+        /* WMI irps belong to the PDO below; answering them with a fake
+         * success would confuse WMI queries.  Pass them down untouched. */
+        PEAD_STUB_DEVICE_EXTENSION ext =
+            (PEAD_STUB_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+
+        IoSkipCurrentIrpStackLocation(Irp);
+        return IoCallDriver(ext->LowerDevice, Irp);
+    }
+    return EadChainDispatch(g_EadOrigSystemControl, DeviceObject, Irp);
+}
+
+/*=============================================================================
  * DriverEntry
  *===========================================================================*/
 #pragma code_seg("INIT")
@@ -931,6 +1229,14 @@ extern "C" NTSTATUS DriverEntry
             PDRIVER_DISPATCH(EadCtlCloseDispatch);
         DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] =
             PDRIVER_DISPATCH(EadCtlDeviceControlDispatch);
+
+        g_EadOrigPower = DriverObject->MajorFunction[IRP_MJ_POWER];
+        DriverObject->MajorFunction[IRP_MJ_POWER] =
+            PDRIVER_DISPATCH(EadPowerDispatch);
+        g_EadOrigSystemControl =
+            DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL];
+        DriverObject->MajorFunction[IRP_MJ_SYSTEM_CONTROL] =
+            PDRIVER_DISPATCH(EadSystemControlDispatch);
     }
 
     return ntStatus;
@@ -1294,6 +1600,7 @@ NTSTATUS CAdapterCommon::Init(_In_ PDEVICE_OBJECT DeviceObject,
     m_PowerState.DeviceState = PowerDeviceD0;
     m_pTransport = NULL;
     m_pSession = NULL;
+    m_pAvrcp = NULL;
     m_ControlDevice = NULL;
     m_ControlLinkBuf[0] = L'\0';
     RtlInitUnicodeString(&m_ControlLinkName, NULL);
@@ -1339,10 +1646,38 @@ NTSTATUS CAdapterCommon::Init(_In_ PDEVICE_OBJECT DeviceObject,
         m_LhdcQuality = (LONG)lhdc;
         m_TestTone = (LONG)tone;
     }
+    m_AvrcpMode = 2;
+    RtlZeroMemory(&m_Vhf, sizeof(m_Vhf));
+    {
+        HANDLE key = NULL;
+
+        if (NT_SUCCESS(EadOpenConfigKey(m_DeviceAddressLow,
+                                        m_DeviceAddressHigh, FALSE, &key))) {
+            ULONG mode = EadReadConfigDword(key, L"AvrcpMode", 2);
+            if (mode <= 2) {
+                m_AvrcpMode = mode;
+            }
+            ZwClose(key);
+        }
+    }
 
     KeInitializeSpinLock(&m_PumpLock);
     RtlZeroMemory(&m_PumpSnapshot, sizeof(m_PumpSnapshot));
     m_PumpSnapshot.ConfigStatus = (ULONG)STATUS_DEVICE_NOT_READY;
+
+    KeInitializeSpinLock(&m_VolumeLock);
+    m_EndpointLevel = EAD_VOLUME_MAX_LEVEL;
+    m_EndpointMuted = FALSE;
+    m_AvrcpVolume = EAD_AVRCP_VOLUME_UNKNOWN;
+    m_TargetAvrcp = EAD_AVRCP_VOLUME_UNKNOWN;
+    m_VolumeNotifyContext = NULL;
+    m_VolumeNotify = NULL;
+    m_VolumeNotifyCount = 0;
+    m_TopoPortEventsOk = 0;
+    m_AvrcpRefs = 0;
+    KeInitializeEvent(&m_AvrcpIdle, NotificationEvent, TRUE);
+    m_NotifyRefs = 0;
+    KeInitializeEvent(&m_NotifyIdle, NotificationEvent, TRUE);
 
     return STATUS_SUCCESS;
 }
@@ -1413,6 +1748,45 @@ NTSTATUS CAdapterCommon::StartBluetooth(_In_ PDEVICE_OBJECT Pdo)
 
     /* The session thread is alive even if the initial transport QI failed; it
      * retries when the pump asks for a stream. */
+
+    /* AVRCP is an optional companion: if it cannot start, A2DP still works.
+     * AvrcpMode=0 disables it, 1 keeps the outbound client only, 2 (the
+     * default) also registers the PSM 0x17 server so the headset can open
+     * its own AVCTP channel; the 110e/110c stub nodes keep in-box AVRCP off
+     * the same PSM. */
+    if (m_AvrcpMode != 0) {
+        CAvrcpSession *session =
+            new (POOL_FLAG_NON_PAGED, EAD_POOLTAG) CAvrcpSession();
+        if (session != NULL) {
+            KIRQL publishIrql;
+
+            status = session->Initialize(m_pTransport, m_pDeviceObject, this,
+                                         (BOOLEAN)(m_AvrcpMode >= 2));
+            if (NT_SUCCESS(status)) {
+                status = session->Start();
+            }
+            if (NT_SUCCESS(status)) {
+                /* Publish only after Start succeeded, so an Acquire can
+                 * never hand out a half-initialised or doomed object. */
+                KeAcquireSpinLock(&m_VolumeLock, &publishIrql);
+                m_pAvrcp = session;
+                KeReleaseSpinLock(&m_VolumeLock, publishIrql);
+            } else {
+                EAD_DPF("StartBluetooth: AVRCP session not started 0x%08X\n",
+                           status);
+                delete session;
+            }
+        }
+    }
+
+    /* Virtual HID consumer-control device for AVRCP PASSTHROUGH media keys.
+     * Optional: if VHF is unavailable the audio path still works. */
+    if (m_Vhf.Handle == NULL) {
+        NTSTATUS vhfStatus = EadVhfStart(m_pDeviceObject, &m_Vhf);
+        if (!NT_SUCCESS(vhfStatus)) {
+            EAD_DPF("StartBluetooth: VHF start failed 0x%08X\n", vhfStatus);
+        }
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1420,11 +1794,37 @@ void CAdapterCommon::StopBluetooth()
 {
     PAGED_CODE();
 
+    /* Stop the A2DP session first: its Stop cancels every pending BRB, which
+     * also unblocks an AVRCP OpenChannel/Receive stuck on a dead link. */
     if (m_pSession != NULL)
     {
         m_pSession->Stop();
         delete m_pSession;
         m_pSession = NULL;
+    }
+
+    if (m_pAvrcp != NULL)
+    {
+        CAvrcpSession *session;
+        KIRQL oldIrql;
+
+        /* Withdraw the pointer first so no new Acquire can succeed, then
+         * wait for in-flight holders (SetVolume/QueueCtVolumeChanged calls
+         * from IOCTL and property threads) to release before deleting. */
+        KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+        session = m_pAvrcp;
+        m_pAvrcp = NULL;
+        KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+
+        KeWaitForSingleObject(&m_AvrcpIdle, Executive, KernelMode, FALSE,
+                              NULL);
+        session->Stop();
+        delete session;
+    }
+
+    if (m_Vhf.Handle != NULL)
+    {
+        EadVhfStop(&m_Vhf);
     }
 
     if (m_pTransport != NULL)
@@ -1479,6 +1879,301 @@ void CAdapterCommon::SetDeviceIdentity(_In_opt_ PCWSTR Name,
             i++;
         }
         m_DeviceName[i] = L'\0';
+    }
+}
+
+/*=============================================================================
+ * Endpoint volume / AVRCP absolute-volume bridge
+ *===========================================================================*/
+
+CAvrcpSession *CAdapterCommon::AcquireAvrcpSession()
+{
+    KIRQL oldIrql;
+    CAvrcpSession *session;
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    session = m_pAvrcp;
+    if (session != NULL) {
+        m_AvrcpRefs++;
+        KeClearEvent(&m_AvrcpIdle);
+    }
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+    return session;
+}
+
+void CAdapterCommon::ReleaseAvrcpSession()
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    if (m_AvrcpRefs > 0 && --m_AvrcpRefs == 0) {
+        KeSetEvent(&m_AvrcpIdle, IO_NO_INCREMENT, FALSE);
+    }
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+}
+
+void CAdapterCommon::OnAvrcpVolumeButton(_In_ UCHAR Opcode, _In_ BOOLEAN Release)
+{
+    LONG level = 0;
+    BOOLEAN muted = FALSE;
+    long percent;
+
+    if (Release) {
+        return;     /* volume buttons act on press only */
+    }
+    GetEndpointVolume(&level, &muted);
+    if (Opcode == AVC_OP_MUTE) {
+        /* With no local gain stage, mute can only be audible by dropping the
+         * headset's AVRCP volume to 0 (see SetEndpointVolumeFromHost). */
+        SetEndpointVolumeFromHost(level, !muted);
+        return;
+    }
+    percent = ead_volume_level_to_percent(level);
+    if (Opcode == AVC_OP_VOLUME_UP) {
+        percent += EAD_VOLUME_BUTTON_STEP_PERCENT;
+    } else if (Opcode == AVC_OP_VOLUME_DOWN) {
+        percent -= EAD_VOLUME_BUTTON_STEP_PERCENT;
+    } else {
+        return;
+    }
+    if (percent < 0) {
+        percent = 0;
+    }
+    if (percent > EAD_VOLUME_PERCENT_MAX) {
+        percent = EAD_VOLUME_PERCENT_MAX;
+    }
+    SetEndpointVolumeFromHost(ead_volume_percent_to_level(percent), muted);
+}
+
+void CAdapterCommon::GetEndpointVolume(_Out_ LONG *Level, _Out_ BOOLEAN *Muted)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    if (Level != NULL) {
+        *Level = m_EndpointLevel;
+    }
+    if (Muted != NULL) {
+        *Muted = m_EndpointMuted;
+    }
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+}
+
+void CAdapterCommon::SetEndpointVolumeFromHost(_In_ LONG Level,
+                                               _In_ BOOLEAN Muted)
+{
+    KIRQL oldIrql;
+    ULONG target;
+    BOOLEAN send = FALSE;
+    CAvrcpSession *session;
+
+    Level = ead_volume_snap_level(ead_volume_clamp_level(Level));
+    /* Muted maps to AVRCP volume 0: the driver has no local gain stage, so
+     * the only audible mute for a digital A2DP stream is dropping the
+     * headset's own volume.  Unmute restores the level-driven value. */
+    target = (ULONG)ead_volume_level_to_avrcp(Level, Muted ? 1 : 0);
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    m_EndpointLevel = Level;
+    m_EndpointMuted = Muted ? TRUE : FALSE;
+    if (target != m_AvrcpVolume) {
+        m_TargetAvrcp = target;
+        send = TRUE;
+    } else {
+        m_TargetAvrcp = EAD_AVRCP_VOLUME_UNKNOWN;
+    }
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+
+    if (send) {
+        session = AcquireAvrcpSession();
+        if (session != NULL) {
+            (void)session->SetVolume(target);
+            session->QueueCtVolumeChanged(target);
+            ReleaseAvrcpSession();
+        }
+    }
+}
+
+NTSTATUS CAdapterCommon::SetEndpointVolumeFromAvrcp(_In_ ULONG Volume)
+{
+    KIRQL oldIrql;
+    LONG level;
+    BOOLEAN send = FALSE;
+    CAvrcpSession *session;
+    NTSTATUS status;
+
+    if (Volume > 127u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    level = ead_volume_snap_level(ead_volume_avrcp_to_level((UCHAR)Volume));
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    m_EndpointLevel = level;
+    m_EndpointMuted = FALSE;
+    if (Volume != m_AvrcpVolume) {
+        m_TargetAvrcp = Volume;
+        send = TRUE;
+    } else {
+        m_TargetAvrcp = EAD_AVRCP_VOLUME_UNKNOWN;
+    }
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+
+    if (!send) {
+        NotifyVolumeChanged();
+        return STATUS_SUCCESS;
+    }
+    session = AcquireAvrcpSession();
+    if (session == NULL) {
+        status = STATUS_DEVICE_NOT_READY;
+    } else {
+        status = session->SetVolume(Volume);
+        session->QueueCtVolumeChanged(Volume);
+        ReleaseAvrcpSession();
+    }
+    NotifyVolumeChanged();
+    return status;
+}
+
+void CAdapterCommon::OnAvrcpVolumeFromRemote(_In_ ULONG Volume)
+{
+    KIRQL oldIrql;
+    BOOLEAN notify = FALSE;
+
+    Volume &= 0x7Fu;
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    if (m_TargetAvrcp != EAD_AVRCP_VOLUME_UNKNOWN) {
+        /* A host SET is in flight: absorb this report as its outcome.  The
+         * slider stays where the user dragged it; the headset's own
+         * (quantised) position becomes the accepted truth for the next
+         * comparison, so no echo ever bounces the UI. */
+        m_AvrcpVolume = Volume;
+        m_TargetAvrcp = EAD_AVRCP_VOLUME_UNKNOWN;
+    } else {
+        notify = (Volume != m_AvrcpVolume);
+        m_AvrcpVolume = Volume;
+        m_EndpointLevel = ead_volume_snap_level(
+            ead_volume_avrcp_to_level((UCHAR)Volume));
+    }
+    if (Volume > 0) {
+        m_EndpointMuted = FALSE;
+    }
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+
+    if (notify) {
+        NotifyVolumeChanged();
+    }
+}
+
+void CAdapterCommon::RegisterVolumeNotify(_In_opt_ PVOID Context,
+                                          _In_opt_ PFN_EAD_VOLUME_NOTIFY Notify)
+{
+    KIRQL oldIrql;
+
+    /* Withdraw any previous registration and wait out its in-flight
+     * callback, then publish the new one — two thunks never interleave. */
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    m_VolumeNotifyContext = NULL;
+    m_VolumeNotify = NULL;
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+    KeWaitForSingleObject(&m_NotifyIdle, Executive, KernelMode, FALSE, NULL);
+
+    if (Notify != NULL) {
+        KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+        m_VolumeNotifyContext = Context;
+        m_VolumeNotify = Notify;
+        KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+    }
+}
+
+void CAdapterCommon::UnregisterVolumeNotify(_In_opt_ PVOID Context)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    if (m_VolumeNotifyContext == Context) {
+        m_VolumeNotifyContext = NULL;
+        m_VolumeNotify = NULL;
+    }
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+
+    /* The miniport releases its PortEvents list right after unregistering;
+     * wait for an in-flight thunk (which dereferences that list) to return
+     * first. */
+    KeWaitForSingleObject(&m_NotifyIdle, Executive, KernelMode, FALSE, NULL);
+}
+
+void CAdapterCommon::NotifyVolumeChanged()
+{
+    KIRQL oldIrql;
+    PVOID context;
+    PFN_EAD_VOLUME_NOTIFY notify;
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    context = m_VolumeNotifyContext;
+    notify = m_VolumeNotify;
+    if (notify != NULL) {
+        m_NotifyRefs++;
+        KeClearEvent(&m_NotifyIdle);
+    }
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+
+    if (notify != NULL) {
+        notify(context);
+
+        KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+        m_VolumeNotifyCount++;
+        if (m_NotifyRefs > 0 && --m_NotifyRefs == 0) {
+            KeSetEvent(&m_NotifyIdle, IO_NO_INCREMENT, FALSE);
+        }
+        KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+    }
+}
+
+ULONG CAdapterCommon::GetEndpointAvrcpVolume()
+{
+    KIRQL oldIrql;
+    LONG level;
+    BOOLEAN muted;
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    level = m_EndpointLevel;
+    muted = m_EndpointMuted;
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+    return (ULONG)ead_volume_level_to_avrcp(level, muted ? 1 : 0);
+}
+
+void CAdapterCommon::SendMediaKey(_In_ UCHAR Opcode, _In_ BOOLEAN Release)
+{
+    if (m_Vhf.Handle != NULL) {
+        EadVhfSendKey(&m_Vhf, Opcode, Release);
+    }
+}
+
+void CAdapterCommon::NoteTopoPortEvents(_In_ BOOLEAN Ok)
+{
+    m_TopoPortEventsOk = Ok ? 1u : 0u;
+}
+
+void CAdapterCommon::GetVolumeDiagnostics(_Out_ ULONG *NotifyCount,
+                                          _Out_ ULONG *TopoPortEvents,
+                                          _Out_ ULONG *VhfSubmits,
+                                          _Out_ ULONG *VhfDrops)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    if (NotifyCount != NULL) {
+        *NotifyCount = m_VolumeNotifyCount;
+    }
+    if (TopoPortEvents != NULL) {
+        *TopoPortEvents = m_TopoPortEventsOk;
+    }
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+    if (VhfSubmits != NULL) {
+        *VhfSubmits = m_Vhf.Submits;
+    }
+    if (VhfDrops != NULL) {
+        *VhfDrops = m_Vhf.Drops;
     }
 }
 

@@ -6,10 +6,33 @@
 #define _EAD_A2DP_ADAPTER_H_
 
 #include "EadA2dp.h"
+#include "VhfButtons.h"
 #include <ead_ioctl.h>
 
 class CA2dpBthTransport;
 class CA2dpSession;
+class CAvrcpSession;
+
+/* Stub FDO for the AVRCP service nodes ({0000110e} and {0000110c}).  Binding
+ * them to this driver keeps Microsoft_Bluetooth_AvrcpTransport away from the
+ * headset's AVCTP channel; the real AVRCP TG/CT session runs in the A2DP FDO. */
+#define EAD_STUB_MAGIC   0x45414453u   /* 'EADS' */
+#define EAD_STUB_MAGIC2  0x53545542u   /* 'STUB' */
+typedef struct _EAD_STUB_DEVICE_EXTENSION
+{
+    ULONG           Magic;
+    ULONG           Magic2;
+    PDEVICE_OBJECT  Pdo;
+    PDEVICE_OBJECT  LowerDevice;
+    BOOLEAN         AvrcpRole;         /* 1 = {0000110e}, 0 = {0000110c} */
+} EAD_STUB_DEVICE_EXTENSION, *PEAD_STUB_DEVICE_EXTENSION;
+
+/* Endpoint volume-change notification from the AVRCP thread to the topology
+ * miniport (which owns the PortCls event list).  Called at PASSIVE_LEVEL. */
+typedef VOID (*PFN_EAD_VOLUME_NOTIFY)(_In_opt_ PVOID Context);
+
+/* AVRCP absolute volume sentinel: not known yet / no pending target. */
+#define EAD_AVRCP_VOLUME_UNKNOWN 0xFFu
 
 /*-----------------------------------------------------------------------------
  * PortClassDeviceContext
@@ -80,6 +103,36 @@ public:
         return m_pSession;
     }
 
+    /* Acquire/Release guard the AVRCP session lifetime: after Acquire the
+     * caller may safely call session methods until the matching Release;
+     * StopBluetooth() waits for all references to drop before deleting. */
+    CAvrcpSession *AcquireAvrcpSession();
+    void ReleaseAvrcpSession();
+    /* AVRCP volume keys (0x41/0x42/0x43) consumed on this endpoint instead of
+     * becoming global HID volume keys; Release events are ignored. */
+    void OnAvrcpVolumeButton(_In_ UCHAR Opcode, _In_ BOOLEAN Release);
+    /* Topology miniport reports whether its IPortEvents QI succeeded so the
+     * volume-notify chain is observable through GET_STATUS. */
+    void NoteTopoPortEvents(_In_ BOOLEAN Ok);
+
+    /* Endpoint volume / mute state (KSNODETYPE_VOLUME / KSNODETYPE_MUTE in
+     * the topology filter).  Level is in 1/65536 dB, range -96..0 dB. */
+    void  GetEndpointVolume(_Out_ LONG *Level, _Out_ BOOLEAN *Muted);
+    void  SetEndpointVolumeFromHost(_In_ LONG Level, _In_ BOOLEAN Muted);
+    NTSTATUS SetEndpointVolumeFromAvrcp(_In_ ULONG Volume);
+    void  OnAvrcpVolumeFromRemote(_In_ ULONG Volume);
+    void  RegisterVolumeNotify(_In_opt_ PVOID Context,
+                               _In_opt_ PFN_EAD_VOLUME_NOTIFY Notify);
+    void  UnregisterVolumeNotify(_In_opt_ PVOID Context);
+    void  NotifyVolumeChanged();
+    ULONG GetEndpointAvrcpVolume();
+    void  SendMediaKey(_In_ UCHAR Opcode, _In_ BOOLEAN Release);
+    /* Diagnostic counters for EAD_STATUS (loose reads are fine). */
+    void  GetVolumeDiagnostics(_Out_ ULONG *NotifyCount,
+                               _Out_ ULONG *TopoPortEvents,
+                               _Out_ ULONG *VhfSubmits,
+                               _Out_ ULONG *VhfDrops);
+
     /* Configuration exposed through the control device (ead_ioctl.h).
      * Multiple threads read these (session thread, pump thread, IOCTL
      * dispatch); each field is a 32-bit interlocked slot. */
@@ -113,6 +166,7 @@ private:
     POWER_STATE         m_PowerState;
     CA2dpBthTransport  *m_pTransport;
     CA2dpSession       *m_pSession;
+    CAvrcpSession      *m_pAvrcp;
 
     PDEVICE_OBJECT      m_ControlDevice;
     UNICODE_STRING      m_ControlLinkName;
@@ -122,6 +176,8 @@ private:
     ULONG               m_DeviceAddressLow;
     ULONG               m_DeviceAddressHigh;
     WCHAR               m_DeviceName[EAD_DEVICE_NAME_CHARS];
+    ULONG               m_AvrcpMode;       /* 0 off, 1 client only, 2 client+server */
+    EAD_VHF_KEY_STATE   m_Vhf;            /* media-key HID (ready-callback model) */
 
     volatile LONG       m_PreferredCodec;
     volatile LONG       m_LdacEqmid;
@@ -129,6 +185,34 @@ private:
     volatile LONG       m_TestTone;
     KSPIN_LOCK          m_PumpLock;
     EAD_PUMP_SNAPSHOT m_PumpSnapshot;
+
+    /* Endpoint volume / AVRCP volume bridge.
+     *
+     * Single source of truth: the headset's own AVRCP volume
+     * (m_AvrcpVolume, 0..127).  m_EndpointLevel is its projection through
+     * the taper, except while a host SET is in flight (m_TargetAvrcp
+     * pending): then GET keeps returning the host-side level so the slider
+     * stays where the user dragged it, and the first remote report after
+     * the SET is absorbed as its confirmation instead of yanking the UI. */
+    KSPIN_LOCK          m_VolumeLock;
+    LONG                m_EndpointLevel;   /* 1/65536 dB, -96..0 dB */
+    BOOLEAN             m_EndpointMuted;
+    ULONG               m_AvrcpVolume;     /* 0..127, 0xFF unknown */
+    ULONG               m_TargetAvrcp;     /* pending host SET, 0xFF = none */
+    PVOID               m_VolumeNotifyContext;
+    PFN_EAD_VOLUME_NOTIFY m_VolumeNotify;
+    ULONG               m_VolumeNotifyCount; /* diagnostic */
+    ULONG               m_TopoPortEventsOk;  /* diagnostic, see NoteTopoPortEvents */
+    /* In-flight references: an Acquire bumps m_AvrcpRefs (the idle event
+     * stays clear); the last Release sets m_AvrcpIdle.  StopBluetooth waits
+     * on it before deleting the session, so an acquired pointer can never
+     * be freed underneath its holder.  Same pattern for the volume-notify
+     * callback (m_NotifyRefs / m_NotifyIdle) so the miniport can unregister
+     * and release its port-event list without racing an in-flight thunk. */
+    volatile LONG       m_AvrcpRefs;
+    KEVENT              m_AvrcpIdle;
+    volatile LONG       m_NotifyRefs;
+    KEVENT              m_NotifyIdle;
 };
 
 /* Control device lifecycle (Adapter.cpp).  Each adapter instance creates its

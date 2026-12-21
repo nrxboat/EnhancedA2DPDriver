@@ -47,6 +47,10 @@ echo === MiniportTopology.cpp ===
 cl %KFLAGS% "..\MiniportTopology.cpp"
 if errorlevel 1 ( popd & echo [FAIL] MiniportTopology.cpp & exit /b 1 )
 
+echo === VhfButtons.cpp ===
+cl %KFLAGS% "..\VhfButtons.cpp"
+if errorlevel 1 ( popd & echo [FAIL] VhfButtons.cpp & exit /b 1 )
+
 echo === guids.cpp ===
 cl %KFLAGS% "..\guids.cpp"
 if errorlevel 1 ( popd & echo [FAIL] guids.cpp & exit /b 1 )
@@ -58,6 +62,10 @@ if errorlevel 1 ( popd & echo [FAIL] BthTransport.cpp & exit /b 1 )
 echo === A2dpSession.cpp ===
 cl %KFLAGS% "..\A2dpSession.cpp"
 if errorlevel 1 ( popd & echo [FAIL] A2dpSession.cpp & exit /b 1 )
+
+echo === AvrcpSession.cpp ===
+cl %KFLAGS% "..\AvrcpSession.cpp"
+if errorlevel 1 ( popd & echo [FAIL] AvrcpSession.cpp & exit /b 1 )
 
 echo === BthDiag.cpp ===
 cl %KFLAGS% "..\BthDiag.cpp"
@@ -82,6 +90,10 @@ if errorlevel 1 ( popd & echo [FAIL] a2dp_media.c & exit /b 1 )
 echo === avdtp.c (kernel-mode compile check of the signalling layer) ===
 cl /nologo /c /W4 /kernel /D_WIN64 /DAMD64 /D_AMD64_ /DWIN32=100 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DWINVER=0x0A00 /I"%INC%\km" /I"%INC%\shared" /I"..\..\include" "..\..\src\avdtp.c"
 if errorlevel 1 ( popd & echo [FAIL] avdtp.c & exit /b 1 )
+
+echo === avrcp.c (kernel-mode compile check of AVCTP/AVRCP framing) ===
+cl /nologo /c /W4 /kernel /D_WIN64 /DAMD64 /D_AMD64_ /DWIN32=100 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DWINVER=0x0A00 /I"%INC%\km" /I"%INC%\shared" /I"..\..\include" "..\..\src\avrcp.c"
+if errorlevel 1 ( popd & echo [FAIL] avrcp.c & exit /b 1 )
 
 echo === LdacSupport.c (malloc/calloc/free + CRT stubs for libldac) ===
 cl %KFLAGS% "..\LdacSupport.c"
@@ -124,14 +136,14 @@ link /nologo /DRIVER /SUBSYSTEM:NATIVE /ENTRY:DriverEntry /OUT:EadA2dp.sys ^
     /NODEFAULTLIB:libcmt.lib /NODEFAULTLIB:libcpmt.lib /NODEFAULTLIB:msvcrt.lib ^
     /NODEFAULTLIB:oldnames.lib /NODEFAULTLIB:libucrt.lib /NODEFAULTLIB:libvcruntime.lib ^
     /LIBPATH:"%KMLIB%" ^
-    Adapter.obj MiniportWaveRT.obj MiniportTopology.obj guids.obj avdtp.obj ^
-    BthTransport.obj A2dpSession.obj BthDiag.obj AudioPump.obj ^
+    Adapter.obj MiniportWaveRT.obj MiniportTopology.obj VhfButtons.obj guids.obj avdtp.obj avrcp.obj ^
+    BthTransport.obj A2dpSession.obj AvrcpSession.obj BthDiag.obj AudioPump.obj ^
     sbc_encoder.obj sbc_tables.obj a2dp_media.obj LdacSupport.obj ^
     ldaclib.obj ldacBT.obj ^
     lhdcv5_api.obj lhdcv5_arith.obj lhdcv5_bitout.obj lhdcv5_cirbuf.obj ^
     lhdcv5_fft.obj lhdcv5_freq.obj lhdcv5_header.obj lhdcv5_level.obj ^
     lhdcv5_math.obj lhdcv5_process.obj lhdcv5_tables.obj lhdcv5_workspace.obj ^
-    ntoskrnl.lib wdm.lib portcls.lib ks.lib ksguid.lib wdmguid.lib stdunk.lib bufferoverflowk.lib libcntpr.lib wdmsec.lib
+    ntoskrnl.lib wdm.lib portcls.lib ks.lib ksguid.lib wdmguid.lib stdunk.lib bufferoverflowk.lib libcntpr.lib wdmsec.lib vhfkm.lib
 if errorlevel 1 ( popd & echo [FAIL] link & exit /b 1 )
 
 popd

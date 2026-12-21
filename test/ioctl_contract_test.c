@@ -29,22 +29,26 @@ static int failures;
 static void test_contract(void)
 {
     printf("sizeof EAD_CONFIG        = %u (expected 48)\n", (unsigned)sizeof(EAD_CONFIG));
-    printf("sizeof EAD_STATUS        = %u (expected 124)\n", (unsigned)sizeof(EAD_STATUS));
+    printf("sizeof EAD_STATUS        = %u (expected 196)\n", (unsigned)sizeof(EAD_STATUS));
     printf("sizeof EAD_PUMP_SNAPSHOT = %u (expected 76)\n", (unsigned)sizeof(EAD_PUMP_SNAPSHOT));
     printf("sizeof EAD_DEVICE_INFO   = %u (expected 148)\n", (unsigned)sizeof(EAD_DEVICE_INFO));
+    printf("sizeof EAD_AVRCP_VOLUME  = %u (expected 12)\n", (unsigned)sizeof(EAD_AVRCP_VOLUME));
     printf("IOCTL_EAD_GET_STATUS     = 0x%08X\n", (unsigned)IOCTL_EAD_GET_STATUS);
     printf("IOCTL_EAD_SET_CONFIG     = 0x%08X\n", (unsigned)IOCTL_EAD_SET_CONFIG);
     printf("IOCTL_EAD_GET_CONFIG     = 0x%08X\n", (unsigned)IOCTL_EAD_GET_CONFIG);
     printf("IOCTL_EAD_GET_INFO       = 0x%08X\n", (unsigned)IOCTL_EAD_GET_INFO);
+    printf("IOCTL_EAD_SET_AVRCP_VOLUME = 0x%08X\n", (unsigned)IOCTL_EAD_SET_AVRCP_VOLUME);
 
     CHECK(sizeof(EAD_CONFIG) == 48, "EAD_CONFIG size drifted");
-    CHECK(sizeof(EAD_STATUS) == 124, "EAD_STATUS size drifted");
+    CHECK(sizeof(EAD_STATUS) == 196, "EAD_STATUS size drifted");
     CHECK(sizeof(EAD_PUMP_SNAPSHOT) == 76, "EAD_PUMP_SNAPSHOT size drifted");
     CHECK(sizeof(EAD_DEVICE_INFO) == 148, "EAD_DEVICE_INFO size drifted");
+    CHECK(sizeof(EAD_AVRCP_VOLUME) == 12, "EAD_AVRCP_VOLUME size drifted");
     CHECK(IOCTL_EAD_GET_STATUS == 0x00226000u, "GET_STATUS CTL_CODE drifted");
     CHECK(IOCTL_EAD_SET_CONFIG == 0x0022E004u, "SET_CONFIG CTL_CODE drifted");
     CHECK(IOCTL_EAD_GET_CONFIG == 0x00226008u, "GET_CONFIG CTL_CODE drifted");
     CHECK(IOCTL_EAD_GET_INFO == 0x0022600Cu, "GET_INFO CTL_CODE drifted");
+    CHECK(IOCTL_EAD_SET_AVRCP_VOLUME == 0x0022E010u, "SET_AVRCP_VOLUME CTL_CODE drifted");
 }
 
 static const char *g_ctl_path = EAD_IOCTL_WIN32_PATH;
@@ -143,6 +147,14 @@ static int get_status(HANDLE h)
            st.Frames, st.PacketsSent, st.PacketsFailed, st.FramesPerSec,
            st.MaxLagMs, st.Resyncs, st.SendMaxUs, st.SendAvgUs, st.WakesPerSec,
            st.SinkDelayTenthMs, st.ConfigStatus);
+    printf("        avrcpConnected=%u avrcpVolume=%u avrcpLastError=0x%08X avrcpRx=%u avrcpTx=%u avrcpStage=%u lastRx=0x%04X lastTx=0x%04X incoming=%u inTry=%u server=%u lastKey=0x%02X\n",
+           st.AvrcpConnected, st.AvrcpVolume, st.AvrcpLastError, st.AvrcpRxCount,
+           st.AvrcpTxCount, st.AvrcpStage, st.AvrcpLastRx, st.AvrcpLastTx,
+           st.AvrcpIncoming, st.AvrcpIncomingAttempts,
+           st.AvrcpServerRegistered, st.AvrcpLastKey);
+    printf("        endpointLevel=%d (1/65536 dB, %.2f dB) endpointMuted=%u\n",
+           (int)st.EndpointVolumeLevel,
+           (double)(int)st.EndpointVolumeLevel / 65536.0, st.EndpointMuted);
     CHECK(st.Size == sizeof(st) && st.Version == EAD_IOCTL_VERSION,
           "GET_STATUS returned bad header");
     return 1;
@@ -199,6 +211,32 @@ int main(int argc, char **argv)
                        (argc >= 6) ? (unsigned)atoi(argv[5]) : 0u,
                        (unsigned)atoi(argv[4]));
             get_config(h);
+            CloseHandle(h);
+        } else {
+            failures++;
+        }
+    } else if (argc > 1 && strcmp(argv[1], "--avrcp") == 0 && argc >= 3) {
+        static char vbuf[64];
+        HANDLE h;
+        EAD_AVRCP_VOLUME v;
+        DWORD ret = 0;
+        if (argc >= 4) {
+            snprintf(vbuf, sizeof(vbuf), "\\\\.\\EadCtl%d", atoi(argv[3]));
+            g_ctl_path = vbuf;
+        }
+        h = open_ctl();
+        if (h != INVALID_HANDLE_VALUE) {
+            memset(&v, 0, sizeof(v));
+            v.Size = sizeof(v);
+            v.Version = EAD_IOCTL_VERSION;
+            v.Volume = (unsigned)atoi(argv[2]);
+            if (!DeviceIoControl(h, IOCTL_EAD_SET_AVRCP_VOLUME, &v, sizeof(v),
+                                 &v, sizeof(v), &ret, NULL)) {
+                printf("SET_AVRCP_VOLUME failed: %lu\n", GetLastError());
+                failures++;
+            } else {
+                printf("SET_AVRCP_VOLUME ok: volume=%u\n", v.Volume);
+            }
             CloseHandle(h);
         } else {
             failures++;

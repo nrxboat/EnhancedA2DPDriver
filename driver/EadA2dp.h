@@ -85,6 +85,13 @@ typedef enum {
     EAD_PIN_TOPO_COUNT
 } EAD_TOPO_PIN;
 
+/* Topology node IDs (ordinal in g_EadTopoNodes). */
+typedef enum {
+    EAD_NODE_TOPO_VOLUME = 0,    /* KSNODETYPE_VOLUME (AVRCP absolute volume) */
+    EAD_NODE_TOPO_MUTE,          /* KSNODETYPE_MUTE                          */
+    EAD_NODE_TOPO_COUNT
+} EAD_TOPO_NODE;
+
 /*-----------------------------------------------------------------------------
  * Subdevice reference strings.
  *

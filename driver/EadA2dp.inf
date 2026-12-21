@@ -8,7 +8,7 @@
 ; Microsoft A2DP source driver (BthA2dp.sys) binds.  Installing this INFs
 ; a different function driver for that node.
 ;
-; Status: functional LDAC/LHDC V5/SBC A2DP source driver (0.1.0.42).  Wave and
+; Status: functional LDAC/LHDC V5/SBC A2DP source driver (0.1.0.62).  Wave and
 ; Topology filters are registered; system effects (sysfx/APO) are still
 ; omitted because the FX CLSIDs must resolve to real APO COM objects or
 ; endpoint creation fails.  See the commented block at the end for how to
@@ -22,7 +22,7 @@ Signature       = "$Windows NT$"
 Class           = MEDIA
 ClassGUID       = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider        = %ProviderName%
-DriverVer       = 12/20/2026,0.1.0.42
+DriverVer       = 12/20/2026,0.1.0.62
 CatalogFile     = EadA2dp.cat
 PnpLockDown     = 1
 
@@ -82,15 +82,41 @@ EadA2dp_CopyFiles = 13          ; 13 = "run from driver store"
 
 [EadA2dp.NTamd64.10.0...16299]
 %DeviceDescription% = EadA2dp10,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+%EadAvrcpDescription% = EadA2dpAvrcp,BTHENUM\{0000110e-0000-1000-8000-00805f9b34fb}
+%EadAvrcpIdleDescription% = EadA2dpIdle,BTHENUM\{0000110c-0000-1000-8000-00805f9b34fb}
 
 [EadA2dp.NTamd64.10.0...22000]
 %DeviceDescription% = EadA2dp11,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+%EadAvrcpDescription% = EadA2dpAvrcp,BTHENUM\{0000110e-0000-1000-8000-00805f9b34fb}
+%EadAvrcpIdleDescription% = EadA2dpIdle,BTHENUM\{0000110c-0000-1000-8000-00805f9b34fb}
 
 [EadA2dp.NTarm64.10.0...16299]
 %DeviceDescription% = EadA2dp10,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+%EadAvrcpDescription% = EadA2dpAvrcp,BTHENUM\{0000110e-0000-1000-8000-00805f9b34fb}
+%EadAvrcpIdleDescription% = EadA2dpIdle,BTHENUM\{0000110c-0000-1000-8000-00805f9b34fb}
 
 [EadA2dp.NTarm64.10.0...22000]
 %DeviceDescription% = EadA2dp11,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
+%EadAvrcpDescription% = EadA2dpAvrcp,BTHENUM\{0000110e-0000-1000-8000-00805f9b34fb}
+%EadAvrcpIdleDescription% = EadA2dpIdle,BTHENUM\{0000110c-0000-1000-8000-00805f9b34fb}
+
+; AVRCP service nodes (0000110e/0000110c) are bound to stub FDOs in this
+; driver so Microsoft_Bluetooth_AvrcpTransport cannot claim the headset's
+; AVCTP channel.  The real AVRCP TG/CT session and VHF media-key HID live in
+; the A2DP FDO (0000110b).
+[EadA2dpAvrcp]
+CopyFiles   = EadA2dp_CopyFiles
+AddReg      = EadA2dp_AddReg
+
+[EadA2dpAvrcp.Services]
+AddService = EadA2dp,0x00000002,EadA2dp_ServiceInstall
+
+[EadA2dpIdle]
+CopyFiles   = EadA2dp_CopyFiles
+AddReg      = EadA2dp_AddReg
+
+[EadA2dpIdle.Services]
+AddService = EadA2dp,0x00000002,EadA2dp_ServiceInstall
 
 ;-----------------------------------------------------------------------------
 ; Windows 10 install section
@@ -102,6 +128,9 @@ CopyFiles   = EadA2dp_CopyFiles
 AddReg      = EadA2dp_AddReg
 AddProperty = EadA2dp_AddProperty
 
+[EadA2dp10.HW]
+AddReg = EadA2dpVhf_HW_AddReg
+
 ;-----------------------------------------------------------------------------
 ; Windows 11 install section
 ;-----------------------------------------------------------------------------
@@ -111,6 +140,14 @@ Needs       = KS.Registration,WDMAUDIO.Registration
 CopyFiles   = EadA2dp_CopyFiles
 AddReg      = EadA2dp_AddReg
 AddProperty = EadA2dp_AddProperty
+
+[EadA2dp11.HW]
+AddReg = EadA2dpVhf_HW_AddReg
+
+; Virtual HID Framework lower filter: VhfCreate enumerates the media-key
+; consumer-control HID device under this FDO.
+[EadA2dpVhf_HW_AddReg]
+HKR,,"LowerFilters",0x00010000,"vhf"
 
 [EadA2dp_CopyFiles]
 EadA2dp.sys,,,0x100               ; 0x100 = COPYFLG_IN_USE_TRY_RENAME
@@ -207,6 +244,8 @@ ProviderName        = "Enhanced A2DP Driver Project"        ; DO NOT CHANGE
 DiskName            = "Enhanced A2DP Driver Installation Disk" ; DO NOT CHANGE
 
 DeviceDescription   = "Enhanced A2DP Driver Bluetooth Stereo Device"
+EadAvrcpDescription = "Enhanced A2DP Driver AVRCP Transport"
+EadAvrcpIdleDescription = "Enhanced A2DP Driver AVRCP Idle"
 ServiceDescription  = "Enhanced A2DP Driver Bluetooth Stereo Service"
 TopologyName        = "Enhanced A2DP Driver Topology"
 WaveName            = "Enhanced A2DP Driver Wave"

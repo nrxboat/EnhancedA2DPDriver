@@ -18,6 +18,13 @@ $ErrorActionPreference = 'Stop'
 
 $here   = Split-Path -Parent $MyInvocation.MyCommand.Path          # EadA2dp\driver
 $root   = Split-Path -Parent $here                                 # EadA2dp
+# Inf2Cat runs expand.exe on a temp copy of the .sys under %TEMP%; keep that
+# copy inside the project tree so antivirus exclusions on the project folder
+# also cover it.
+$tmpDir = Join-Path $root 'build\tmp'
+New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+$env:TEMP = $tmpDir
+$env:TMP  = $tmpDir
 $stage  = Join-Path $here 'build\stage'
 $sys    = Join-Path $here 'build\EadA2dp.sys'
 $inf    = Join-Path $here 'EadA2dp.inf'

@@ -43,6 +43,11 @@ extern "C" const GUID IID_IMiniportWaveRTStream =
 extern "C" const GUID IID_IMiniportWaveRTStreamNotification =
     { 0x23759128, 0x96f1, 0x423b, { 0xab, 0x4d, 0x81, 0x63, 0x5b, 0xcf, 0x8c, 0xa1 } };
 
+/* PortCls port event-list interface, used by the topology volume/mute nodes
+ * to notify Windows when the headset changes absolute volume. */
+extern "C" const GUID IID_IPortEvents =
+    { 0xA80F29C4, 0x5498, 0x11D2, { 0x95, 0xD9, 0x00, 0xC0, 0x4F, 0xB9, 0x25, 0xD3 } };
+
 /* Classes */
 
 extern "C" const GUID CLSID_PortTopology =

@@ -117,9 +117,27 @@ public:
                          _In_opt_ PFNBTHPORT_INDICATION_CALLBACK Callback,
                          _In_opt_ PVOID CallbackContext,
                          _In_opt_ PVOID ReferenceObject,
-                         _Out_ L2CAP_CHANNEL_HANDLE *Handle);
+                         _Out_ L2CAP_CHANNEL_HANDLE *Handle,
+                         _In_ ULONG TimeoutMs = EAD_BRB_OPEN_TIMEOUT_MS);
 
     NTSTATUS CloseChannel(_In_ L2CAP_CHANNEL_HANDLE Handle);
+
+    /* L2CAP server for headset-initiated profile channels (AVCTP). */
+    NTSTATUS RegisterServer(_In_ USHORT Psm, _In_ BTH_ADDR Peer,
+                            _In_ PFNBTHPORT_INDICATION_CALLBACK Callback,
+                            _In_opt_ PVOID CallbackContext,
+                            _In_opt_ PVOID ReferenceObject,
+                            _Out_ PVOID *ServerHandle);
+    NTSTATUS UnregisterServer(_In_ USHORT Psm, _In_ BTH_ADDR Peer,
+                              _In_opt_ PVOID ServerHandle);
+    NTSTATUS AcceptChannel(_In_ BTH_ADDR Peer,
+                           _In_ L2CAP_CHANNEL_HANDLE ConnectionHandle,
+                           _In_ USHORT MtuMin, _In_ USHORT MtuMax,
+                           _In_ BOOLEAN WithIndications,
+                           _In_opt_ PFNBTHPORT_INDICATION_CALLBACK Callback,
+                           _In_opt_ PVOID CallbackContext,
+                           _In_opt_ PVOID ReferenceObject,
+                           _Out_ L2CAP_CHANNEL_HANDLE *Handle);
 
     /* BRB_L2CA_ACL_TRANSFER, direction out.  Synchronous: returns after the
      * port has accepted the whole buffer for transmission.  The media path

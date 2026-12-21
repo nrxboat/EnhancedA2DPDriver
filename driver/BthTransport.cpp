@@ -496,7 +496,8 @@ NTSTATUS CA2dpBthTransport::OpenChannel(_In_ USHORT Psm,
                                         _In_opt_ PFNBTHPORT_INDICATION_CALLBACK Callback,
                                         _In_opt_ PVOID CallbackContext,
                                         _In_opt_ PVOID ReferenceObject,
-                                        _Out_ L2CAP_CHANNEL_HANDLE *Handle)
+                                        _Out_ L2CAP_CHANNEL_HANDLE *Handle,
+                                        _In_ ULONG TimeoutMs)
 {
     PAGED_CODE();
 
@@ -572,7 +573,7 @@ NTSTATUS CA2dpBthTransport::OpenChannel(_In_ USHORT Psm,
      * returns a zeroed BRB): no MTU request, no callbacks, no reference
      * object.  Reads still work; the session polls with timeouts. */
 
-    status = SubmitBrb(brb, EAD_BRB_OPEN_TIMEOUT_MS);
+    status = SubmitBrb(brb, TimeoutMs);
 
     if (NT_SUCCESS(status)) {
         *Handle = brb->BrbL2caOpenChannel.ChannelHandle;
@@ -581,6 +582,121 @@ NTSTATUS CA2dpBthTransport::OpenChannel(_In_ USHORT Psm,
         }
     }
 
+    m_Interface.BthFreeBrb(brb);
+    return status;
+}
+
+NTSTATUS CA2dpBthTransport::RegisterServer(
+    _In_ USHORT Psm, _In_ BTH_ADDR Peer,
+    _In_ PFNBTHPORT_INDICATION_CALLBACK Callback,
+    _In_opt_ PVOID CallbackContext, _In_opt_ PVOID ReferenceObject,
+    _Out_ PVOID *ServerHandle)
+{
+    PBRB brb;
+    NTSTATUS status;
+    struct _BRB_PSM *psm;
+
+    if (!m_InterfaceReady || ServerHandle == NULL || Callback == NULL ||
+        ReferenceObject == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *ServerHandle = NULL;
+
+    /* Fixed profile PSMs are usually already registered by the stack; a
+     * failure here is harmless because the address-filtered server below is
+     * what routes incoming AVCTP connections to this device. */
+    brb = m_Interface.BthAllocateBrb(BRB_REGISTER_PSM, EAD_POOLTAG);
+    if (brb != NULL) {
+        psm = &brb->BrbPsm;
+        psm->Psm = Psm;
+        (void)SubmitBrb(brb, EAD_BRB_CONTROL_TIMEOUT_MS);
+        m_Interface.BthFreeBrb(brb);
+    }
+
+    brb = m_Interface.BthAllocateBrb(BRB_L2CA_REGISTER_SERVER, EAD_POOLTAG);
+    if (brb == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    brb->BrbL2caRegisterServer.BtAddress = Peer;
+    brb->BrbL2caRegisterServer.PSM = Psm;
+    brb->BrbL2caRegisterServer.IndicationFlags = 0;
+    brb->BrbL2caRegisterServer.IndicationCallback = Callback;
+    brb->BrbL2caRegisterServer.IndicationCallbackContext = CallbackContext;
+    brb->BrbL2caRegisterServer.ReferenceObject = ReferenceObject;
+    status = SubmitBrb(brb, EAD_BRB_CONTROL_TIMEOUT_MS);
+    if (NT_SUCCESS(status)) {
+        *ServerHandle = brb->BrbL2caRegisterServer.ServerHandle;
+    }
+    m_Interface.BthFreeBrb(brb);
+    return status;
+}
+
+NTSTATUS CA2dpBthTransport::UnregisterServer(_In_ USHORT Psm,
+                                             _In_ BTH_ADDR Peer,
+                                             _In_opt_ PVOID ServerHandle)
+{
+    PBRB brb;
+    NTSTATUS status;
+
+    if (!m_InterfaceReady || ServerHandle == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    brb = m_Interface.BthAllocateBrb(BRB_L2CA_UNREGISTER_SERVER, EAD_POOLTAG);
+    if (brb == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    brb->BrbL2caUnregisterServer.BtAddress = Peer;
+    brb->BrbL2caUnregisterServer.Psm = Psm;
+    brb->BrbL2caUnregisterServer.ServerHandle = ServerHandle;
+    status = SubmitBrb(brb, EAD_BRB_CONTROL_TIMEOUT_MS);
+    m_Interface.BthFreeBrb(brb);
+    return status;
+}
+
+NTSTATUS CA2dpBthTransport::AcceptChannel(
+    _In_ BTH_ADDR Peer, _In_ L2CAP_CHANNEL_HANDLE ConnectionHandle,
+    _In_ USHORT MtuMin, _In_ USHORT MtuMax, _In_ BOOLEAN WithIndications,
+    _In_opt_ PFNBTHPORT_INDICATION_CALLBACK Callback,
+    _In_opt_ PVOID CallbackContext, _In_opt_ PVOID ReferenceObject,
+    _Out_ L2CAP_CHANNEL_HANDLE *Handle)
+{
+    PBRB brb;
+    NTSTATUS status;
+    struct _BRB_L2CA_OPEN_CHANNEL *open;
+
+    if (!m_InterfaceReady || Handle == NULL || ConnectionHandle == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    *Handle = NULL;
+    brb = m_Interface.BthAllocateBrb(BRB_L2CA_OPEN_CHANNEL_RESPONSE,
+                                     EAD_POOLTAG);
+    if (brb == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    open = &brb->BrbL2caOpenChannel;
+    open->ChannelHandle = ConnectionHandle;
+    open->BtAddress = Peer;
+    open->Response = CONNECT_RSP_RESULT_SUCCESS;
+    open->ChannelFlags = CF_ROLE_EITHER;
+    open->ConfigOut.Flags = CFG_MTU;
+    open->ConfigOut.Mtu.Min = MtuMin;
+    open->ConfigOut.Mtu.Preferred = MtuMax;
+    open->ConfigOut.Mtu.Max = MtuMax;
+    open->ConfigIn.Flags = CFG_MTU;
+    open->ConfigIn.Mtu.Min = MtuMin;
+    open->ConfigIn.Mtu.Preferred = MtuMax;
+    open->ConfigIn.Mtu.Max = MtuMax;
+    if (WithIndications) {
+        open->CallbackFlags = CALLBACK_DISCONNECT | CALLBACK_RECV_PACKET;
+        open->Callback = Callback;
+        open->CallbackContext = CallbackContext;
+        open->ReferenceObject = ReferenceObject;
+        open->IncomingQueueDepth = 1;
+    }
+    status = SubmitBrb(brb, EAD_BRB_OPEN_TIMEOUT_MS);
+    if (NT_SUCCESS(status)) {
+        *Handle = ConnectionHandle;
+    }
     m_Interface.BthFreeBrb(brb);
     return status;
 }

@@ -56,6 +56,24 @@ internal struct EadStatusData
     public uint LhdcQualityInUse; // 0 auto, 1 400k, 2 500k, 3 900k, 4 1000k
     public uint LhdcQualityConfig; // configured value
     public uint SinkDelayTenthMs; // last AVDTP DELAY_REPORT, 0.1 ms units
+    public uint AvrcpConnected;
+    public uint AvrcpVolume;      // 0..127, 0xFF unknown
+    public uint AvrcpLastError;
+    public uint AvrcpRxCount;
+    public uint AvrcpTxCount;
+    public uint AvrcpStage;
+    public uint AvrcpLastRx;
+    public uint AvrcpLastTx;
+    public uint AvrcpIncoming;
+    public uint AvrcpIncomingAttempts;
+    public uint AvrcpServerRegistered;
+    public uint AvrcpLastKey;      // last passthrough op, 0 = none
+    public uint EndpointVolumeLevel; // signed 1/65536 dB
+    public uint EndpointMuted;
+    public uint AvrcpNotifyCount; // volume-notify callbacks fired (diagnostic)
+    public uint TopoPortEvents;   // 1 = topology miniport holds IPortEvents
+    public uint VhfSubmits;       // HID reports submitted to VHF
+    public uint VhfDrops;         // reports overwritten before submit
 }
 
 [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
