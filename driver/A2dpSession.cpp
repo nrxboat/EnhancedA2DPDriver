@@ -737,6 +737,7 @@ void CA2dpSession::Run()
      * audio is still playing (link drop) is retried after a back-off. */
     for (;;) {
         BOOLEAN peerClosed = FALSE;
+        BOOLEAN formatChanged = FALSE;
 
         if (!WaitForAudio()) {
             break;
@@ -766,7 +767,7 @@ void CA2dpSession::Run()
             KeReleaseSpinLock(&m_StateLock, oldIrql);
         }
 
-        RunOnce(&peerClosed);
+        RunOnce(&peerClosed, &formatChanged);
 
         if (Stopping()) {
             break;
@@ -774,8 +775,10 @@ void CA2dpSession::Run()
 
         /* Back-off before retrying while audio is still requested.  It ends
          * early when the audio stream stops, so a quick pause/resume is not
-         * delayed by a full back-off. */
-        if (m_AudioActive > 0) {
+         * delayed by a full back-off.  A deliberate close for a KS stream
+         * format change renegotiates immediately instead of sitting silent
+         * for two seconds. */
+        if (!formatChanged && m_AudioActive > 0) {
             LARGE_INTEGER start;
             LARGE_INTEGER now;
 
@@ -834,22 +837,18 @@ static BOOLEAN EadLhdcCfgEqual(const avdtp_lhdc_caps_t *A,
             A->reserved == B->reserved) ? TRUE : FALSE;
 }
 
-/* Switch an already-open stream to a new KS stream format without closing
- * it: AVDTP RECONFIGURE on the same codec (§8.9).  If the new stream format
- * needs the same codec configuration (for example only the PCM bit depth
- * changed, or a 192 kHz stream becomes 96 kHz while the codec stays at
+/* Handle a KS stream format change while a stream is up.  If the new stream
+ * format needs the same codec configuration (for example only the PCM bit
+ * depth changed, or a 192 kHz stream becomes 96 kHz while the codec stays at
  * 96 kHz), no signalling is needed at all; only the encoder is reinitialised
- * through a bumped ConfigSerial.  Returns FALSE when the stream should be
- * closed and renegotiated (codec cannot carry the new format, or the sink
- * rejected every candidate). */
+ * through a bumped ConfigSerial.  Any actual codec configuration change
+ * returns FALSE so the caller closes the stream and renegotiates with
+ * SET_CONFIGURATION (in-place RECONFIGURE left OPPO Enco Free 4 decoding the
+ * old LHDC configuration because it ACKs the command without switching its
+ * decoder; see TryReconfigure body). */
 BOOLEAN CA2dpSession::TryReconfigure(_In_ ULONG Rate, _In_ ULONG Channels,
                                      _In_ ULONG Bits, _In_ ULONG FormatSerial)
 {
-    uint8_t command[64];
-    uint8_t payload[64];
-    size_t payloadLength = 0;
-    int built;
-    NTSTATUS status = STATUS_NOT_SUPPORTED;
     EAD_CODEC codec;
     avdtp_sbc_caps_t sbcCfg;
     avdtp_ldac_caps_t ldacCfg;
@@ -868,6 +867,15 @@ BOOLEAN CA2dpSession::TryReconfigure(_In_ ULONG Rate, _In_ ULONG Channels,
     lhdcCfg = m_LhdcConfig;
     KeReleaseSpinLock(&m_StateLock, oldIrql);
 
+    /* In-place AVDTP RECONFIGURE is deliberately not used for an actual
+     * configuration change: OPPO Enco Free 4 acknowledges RECONFIGURE but
+     * keeps decoding LHDC with the previous format, so the stream turns to
+     * noise until it is closed and reopened.  A format change that leaves the
+     * codec configuration identical (e.g. 192 kHz stream -> 96 kHz when the
+     * codec already runs at 96 kHz) still only needs a new ConfigSerial;
+     * anything else returns FALSE so the idle loop tears the stream down and
+     * RunOnce renegotiates it with SET_CONFIGURATION. */
+
     if (codec == EAD_CODEC_SBC) {
         avdtp_sbc_caps_t candidates[EAD_MAX_SBC_CANDIDATES];
         ULONG count;
@@ -878,9 +886,6 @@ BOOLEAN CA2dpSession::TryReconfigure(_In_ ULONG Rate, _In_ ULONG Channels,
         }
         count = EadBuildSbcCandidates(&m_SbcAdvertised, Rate, Channels,
                                       candidates, EAD_MAX_SBC_CANDIDATES);
-        if (count == 0) {
-            return FALSE;
-        }
         for (ci = 0; ci < count; ci++) {
             if (EadSbcCfgEqual(&candidates[ci], &sbcCfg)) {
                 KeAcquireSpinLock(&m_StateLock, &oldIrql);
@@ -888,32 +893,6 @@ BOOLEAN CA2dpSession::TryReconfigure(_In_ ULONG Rate, _In_ ULONG Channels,
                 m_ConfigSerial++;
                 KeReleaseSpinLock(&m_StateLock, oldIrql);
                 return TRUE;
-            }
-            m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
-            built = avdtp_build_reconfigure_sbc(
-                        command + AVDTP_HDR_LEN,
-                        sizeof(command) - AVDTP_HDR_LEN,
-                        m_RemoteSeid, &candidates[ci]);
-            if (built <= 0 ||
-                avdtp_build_header(command, sizeof(command), m_Tl,
-                                   AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
-                                   AVDTP_SIG_RECONFIGURE) != 0) {
-                return FALSE;
-            }
-            built += AVDTP_HDR_LEN;
-            status = RequestResponse(AVDTP_SIG_RECONFIGURE, m_Tl, command,
-                                     (size_t)built, payload, sizeof(payload),
-                                     &payloadLength);
-            if (NT_SUCCESS(status)) {
-                KeAcquireSpinLock(&m_StateLock, &oldIrql);
-                m_Config = candidates[ci];
-                m_ConfigSerial++;
-                m_ConfigFormatSerial = FormatSerial;
-                KeReleaseSpinLock(&m_StateLock, oldIrql);
-                return TRUE;
-            }
-            if (status != STATUS_NOT_SUPPORTED) {
-                return FALSE;
             }
         }
         return FALSE;
@@ -932,93 +911,31 @@ BOOLEAN CA2dpSession::TryReconfigure(_In_ ULONG Rate, _In_ ULONG Channels,
         }
         next = ldacCfg;
         next.sampling_freq = sf;
-        if (EadLdacCfgEqual(&next, &ldacCfg)) {
-            KeAcquireSpinLock(&m_StateLock, &oldIrql);
-            m_ConfigFormatSerial = FormatSerial;
-            m_ConfigSerial++;
-            KeReleaseSpinLock(&m_StateLock, oldIrql);
-            return TRUE;
-        }
-        m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
-        built = avdtp_build_reconfigure_ldac(
-                    command + AVDTP_HDR_LEN,
-                    sizeof(command) - AVDTP_HDR_LEN,
-                    m_RemoteSeid, &next);
-        if (built <= 0 ||
-            avdtp_build_header(command, sizeof(command), m_Tl,
-                               AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
-                               AVDTP_SIG_RECONFIGURE) != 0) {
-            return FALSE;
-        }
-        built += AVDTP_HDR_LEN;
-        status = RequestResponse(AVDTP_SIG_RECONFIGURE, m_Tl, command,
-                                 (size_t)built, payload, sizeof(payload),
-                                 &payloadLength);
-        if (!NT_SUCCESS(status)) {
+        if (!EadLdacCfgEqual(&next, &ldacCfg)) {
             return FALSE;
         }
         KeAcquireSpinLock(&m_StateLock, &oldIrql);
-        m_LdacConfig = next;
-        m_ConfigSerial++;
         m_ConfigFormatSerial = FormatSerial;
+        m_ConfigSerial++;
         KeReleaseSpinLock(&m_StateLock, oldIrql);
         return TRUE;
     }
 
     if (codec == EAD_CODEC_LHDC) {
-        avdtp_lhdc_caps_t tries[2];
-        ULONG tryCount = 0;
-        ULONG ti;
         avdtp_lhdc_caps_t cand;
 
         if (!m_HaveLhdcAdvertised) {
             return FALSE;
         }
-        if (EadBuildLhdcCandidate(&m_LhdcAdvertised, Rate, Bits, TRUE, &cand)) {
-            tries[tryCount++] = cand;
-        }
-        if (EadBuildLhdcCandidate(&m_LhdcAdvertised, Rate, Bits, FALSE, &cand)) {
-            if (tryCount == 0 || !EadLhdcCfgEqual(&cand, &tries[0])) {
-                tries[tryCount++] = cand;
-            }
-        }
-        if (tryCount == 0) {
-            return FALSE;
-        }
-        for (ti = 0; ti < tryCount; ti++) {
-            if (EadLhdcCfgEqual(&tries[ti], &lhdcCfg)) {
-                KeAcquireSpinLock(&m_StateLock, &oldIrql);
-                m_ConfigFormatSerial = FormatSerial;
-                m_ConfigSerial++;
-                KeReleaseSpinLock(&m_StateLock, oldIrql);
-                return TRUE;
-            }
-            m_Tl = (uint8_t)((m_Tl + 1) & 0x0F);
-            built = avdtp_build_reconfigure_lhdc(
-                        command + AVDTP_HDR_LEN,
-                        sizeof(command) - AVDTP_HDR_LEN,
-                        m_RemoteSeid, &tries[ti]);
-            if (built <= 0 ||
-                avdtp_build_header(command, sizeof(command), m_Tl,
-                                   AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
-                                   AVDTP_SIG_RECONFIGURE) != 0) {
-                return FALSE;
-            }
-            built += AVDTP_HDR_LEN;
-            status = RequestResponse(AVDTP_SIG_RECONFIGURE, m_Tl, command,
-                                     (size_t)built, payload, sizeof(payload),
-                                     &payloadLength);
-            if (NT_SUCCESS(status)) {
-                KeAcquireSpinLock(&m_StateLock, &oldIrql);
-                m_LhdcConfig = tries[ti];
-                m_ConfigSerial++;
-                m_ConfigFormatSerial = FormatSerial;
-                KeReleaseSpinLock(&m_StateLock, oldIrql);
-                return TRUE;
-            }
-            if (status != STATUS_NOT_SUPPORTED) {
-                return FALSE;
-            }
+        if ((EadBuildLhdcCandidate(&m_LhdcAdvertised, Rate, Bits, TRUE, &cand) &&
+             EadLhdcCfgEqual(&cand, &lhdcCfg)) ||
+            (EadBuildLhdcCandidate(&m_LhdcAdvertised, Rate, Bits, FALSE, &cand) &&
+             EadLhdcCfgEqual(&cand, &lhdcCfg))) {
+            KeAcquireSpinLock(&m_StateLock, &oldIrql);
+            m_ConfigFormatSerial = FormatSerial;
+            m_ConfigSerial++;
+            KeReleaseSpinLock(&m_StateLock, oldIrql);
+            return TRUE;
         }
         return FALSE;
     }
@@ -1026,7 +943,8 @@ BOOLEAN CA2dpSession::TryReconfigure(_In_ ULONG Rate, _In_ ULONG Channels,
     return FALSE;
 }
 
-void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut)
+void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut,
+                           _Out_ BOOLEAN *FormatChangedOut)
 {
     NTSTATUS    status;
     int         attempt;
@@ -1037,6 +955,7 @@ void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut)
     L2CAP_CHANNEL_HANDLE mediaHandle = NULL;
 
     *PeerClosedOut = FALSE;
+    *FormatChangedOut = FALSE;
 
     /* Stage 1 (session start) is recorded by the adapter before it creates
      * this thread, so a thread-creation failure is visible too. */
@@ -1154,6 +1073,7 @@ void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut)
                 }
                 EAD_DPF("AVDTP: stream format changed, closing for renegotiation\n");
                 status = STATUS_SUCCESS;
+                *FormatChangedOut = TRUE;
                 break;
             }
         }

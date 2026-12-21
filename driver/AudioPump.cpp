@@ -1606,8 +1606,17 @@ void CAudioPump::PumpOnce()
      * Half a notification block ahead is the middle of the safe window: the
      * engine has written at least one block (10 ms) ahead of the play cursor,
      * so half a block leaves 5 ms of margin against the write frontier, and
-     * the block being read is another 5-15 ms from being recycled. */
-    lead = (blockBytes != 0) ? (blockBytes / 2) : ((ULONGLONG)m_BufferSize / 2);
+     * the block being read is another 5-15 ms from being recycled.
+     *
+     * The frame is read from `frontier - m_FrameBytes`, so the frame size has
+     * to be part of the lead: with `lead = blockBytes/2` the actual read
+     * position is `blockBytes/2 - m_FrameBytes`.  An LHDC 5 ms frame equals
+     * half of a 10 ms notification block (and at 44.1 kHz its 240 samples are
+     * 5.44 ms), which left no read-ahead and triggered a resync on nearly
+     * every block boundary (constant audio skips / crackle). */
+    lead = (blockBytes != 0)
+               ? (blockBytes / 2 + (ULONGLONG)m_FrameBytes)
+               : ((ULONGLONG)m_BufferSize / 2);
     lead -= lead % blockAlign;
     if (lead >= (ULONGLONG)m_BufferSize / 2) {
         lead = ((ULONGLONG)m_BufferSize / 2) - (((ULONGLONG)m_BufferSize / 2) % blockAlign);

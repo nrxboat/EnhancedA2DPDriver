@@ -143,8 +143,9 @@ public:
     /* The KS stream format the pump is about to encode (called from pump
      * Start before SetAudioActive).  Negotiation matches this rate/channels/
      * bit depth instead of assuming one fixed format; if it changes while a
-     * stream is already up, RunOnce tries RECONFIGURE on the current codec
-     * and falls back to CLOSE/renegotiate if the sink rejects it. */
+     * stream is already up, RunOnce keeps the stream only when the negotiated
+     * codec configuration stays identical, otherwise closes it and
+     * renegotiates with SET_CONFIGURATION. */
     void SetStreamFormat(_In_ ULONG Rate, _In_ ULONG Channels, _In_ ULONG Bits);
 
 private:
@@ -157,7 +158,8 @@ private:
                       _In_ PINDICATION_PARAMETERS Parameters);
 
     void     Run();
-    void     RunOnce(_Out_ BOOLEAN *PeerClosedOut);
+    void     RunOnce(_Out_ BOOLEAN *PeerClosedOut,
+                     _Out_ BOOLEAN *FormatChangedOut);
     NTSTATUS OpenSignalling();
     NTSTATUS OpenMedia();
     NTSTATUS Negotiate();

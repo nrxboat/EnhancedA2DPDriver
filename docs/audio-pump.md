@@ -793,3 +793,38 @@ the Bluetooth codec: the driver encodes that PCM into LDAC at 909 kbps.
   send avg ~270–280 µs after wake-up; 48/96/192 kHz sound normal (user confirmed).  Note: with two paired A2DP nodes the first adapter
   owns `\.\EadCtl` and later ones `\.\EadCtl<N>`; the app enumerates all and
   prefers the streaming device.
+
+### 0.1.0.69 / 0.1.0.70: Windows format switching on OPPO LHDC + 44.1 kHz pump fix
+
+**Symptoms (2026-12-22):** changing the Windows output format of OPPO Enco
+Free 4 away from 24-bit/96 kHz produced noise unrelated to the audio
+(44.1 kHz eventually returned but with periodic noise; 48 kHz initially wrong
+pitch then recovered; 192 kHz stayed noisy).  Fixed LHDC qualities
+400/500/900/1000 at 192 kHz all sounded normal, so bitrate/ABR was not the
+cause.
+
+- **In-place AVDTP RECONFIGURE is not trustworthy on OPPO.**  When the KS
+  format changes, the session now only keeps the active stream if the
+  negotiated codec configuration is identical; any real configuration change
+  returns FALSE and `RunOnce` closes the stream and renegotiates from scratch
+  with `GET_CAPABILITIES` + `SET_CONFIGURATION` + `OPEN` + `START`.  OPPO ACKs
+  RECONFIGURE but appears to keep decoding LHDC with the old format, which
+  explains the noise after switching 192→96/48/44.1 kHz.  The
+  `avdtp_build_reconfigure_*` helpers/tests remain, but `TryReconfigure` no
+  longer sends RECONFIGURE for a changed config.
+- **Deliberate format-change closes skip the 2 s retry back-off**
+  (0.1.0.70): `RunOnce` reports `FormatChangedOut`, and `Run()` immediately
+  retries instead of sleeping 2 s while audio is still requested.
+- **Pump read-ahead (`lead`) fix for 44.1 kHz (0.1.0.69):** the pivot reads
+  at `frontier - m_FrameBytes`, so the old `lead = blockBytes/2` actually read
+  at `blockBytes/2 - frameBytes`; for an LHDC 5 ms frame this was zero
+  margin at 48/96/192 kHz and *negative* at 44.1 kHz (240 samples = 5.44 ms >
+  half of the 10 ms notification block), causing a resync on almost every
+  block boundary.  `lead` is now `blockBytes/2 + m_FrameBytes` (still clamped
+  to half the buffer), giving a half-block (5 ms) forward read margin.
+- **Hardware verification (OPPO Enco Free 4, 0.1.0.69/0.1.0.70):** switching
+  96 → 48 → 192 → 44.1 → 96 kHz all sound normal after the stream rebuild;
+  44.1 kHz runs `fps=183` (expected 44100/240), `resync=1`, `fail=0`,
+  `sendAvg≈305 µs`.  192 kHz/24-bit at fixed 400 kbps also sounds normal.
+  The build is release `0.1.0.70` (unit tests and `/analyze` clean modulo WDK
+  header warnings).
