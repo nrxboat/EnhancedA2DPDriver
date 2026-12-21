@@ -1669,7 +1669,8 @@ NTSTATUS CAdapterCommon::Init(_In_ PDEVICE_OBJECT DeviceObject,
     m_EndpointLevel = EAD_VOLUME_MAX_LEVEL;
     m_EndpointMuted = FALSE;
     m_AvrcpVolume = EAD_AVRCP_VOLUME_UNKNOWN;
-    m_TargetAvrcp = EAD_AVRCP_VOLUME_UNKNOWN;
+    m_LastHostAvrcp = EAD_AVRCP_VOLUME_UNKNOWN;
+    m_LastHostTick = 0;
     m_VolumeNotifyContext = NULL;
     m_VolumeNotify = NULL;
     m_VolumeNotifyCount = 0;
@@ -1809,7 +1810,7 @@ void CAdapterCommon::StopBluetooth()
         KIRQL oldIrql;
 
         /* Withdraw the pointer first so no new Acquire can succeed, then
-         * wait for in-flight holders (SetVolume/QueueCtVolumeChanged calls
+         * wait for in-flight holders (SetVolume calls
          * from IOCTL and property threads) to release before deleting. */
         KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
         session = m_pAvrcp;
@@ -1959,6 +1960,9 @@ void CAdapterCommon::GetEndpointVolume(_Out_ LONG *Level, _Out_ BOOLEAN *Muted)
     KeReleaseSpinLock(&m_VolumeLock, oldIrql);
 }
 
+#define EAD_AVRCP_ECHO_TOLERANCE     4u
+#define EAD_AVRCP_ECHO_WINDOW_100NS  10000000ULL  /* 1 s */
+
 void CAdapterCommon::SetEndpointVolumeFromHost(_In_ LONG Level,
                                                _In_ BOOLEAN Muted)
 {
@@ -1967,7 +1971,7 @@ void CAdapterCommon::SetEndpointVolumeFromHost(_In_ LONG Level,
     BOOLEAN send = FALSE;
     CAvrcpSession *session;
 
-    Level = ead_volume_snap_level(ead_volume_clamp_level(Level));
+    Level = ead_volume_clamp_level(Level);
     /* Muted maps to AVRCP volume 0: the driver has no local gain stage, so
      * the only audible mute for a digital A2DP stream is dropping the
      * headset's own volume.  Unmute restores the level-driven value. */
@@ -1977,18 +1981,20 @@ void CAdapterCommon::SetEndpointVolumeFromHost(_In_ LONG Level,
     m_EndpointLevel = Level;
     m_EndpointMuted = Muted ? TRUE : FALSE;
     if (target != m_AvrcpVolume) {
-        m_TargetAvrcp = target;
         send = TRUE;
-    } else {
-        m_TargetAvrcp = EAD_AVRCP_VOLUME_UNKNOWN;
     }
     KeReleaseSpinLock(&m_VolumeLock, oldIrql);
 
     if (send) {
         session = AcquireAvrcpSession();
         if (session != NULL) {
-            (void)session->SetVolume(target);
-            session->QueueCtVolumeChanged(target);
+            if (NT_SUCCESS(session->SetVolume(target))) {
+                KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+                m_AvrcpVolume = target;
+                m_LastHostAvrcp = target;
+                m_LastHostTick = KeQueryInterruptTime();
+                KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+            }
             ReleaseAvrcpSession();
         }
     }
@@ -2005,16 +2011,13 @@ NTSTATUS CAdapterCommon::SetEndpointVolumeFromAvrcp(_In_ ULONG Volume)
     if (Volume > 127u) {
         return STATUS_INVALID_PARAMETER;
     }
-    level = ead_volume_snap_level(ead_volume_avrcp_to_level((UCHAR)Volume));
+    level = ead_volume_clamp_level(ead_volume_avrcp_to_level((UCHAR)Volume));
 
     KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
     m_EndpointLevel = level;
     m_EndpointMuted = FALSE;
     if (Volume != m_AvrcpVolume) {
-        m_TargetAvrcp = Volume;
         send = TRUE;
-    } else {
-        m_TargetAvrcp = EAD_AVRCP_VOLUME_UNKNOWN;
     }
     KeReleaseSpinLock(&m_VolumeLock, oldIrql);
 
@@ -2027,7 +2030,13 @@ NTSTATUS CAdapterCommon::SetEndpointVolumeFromAvrcp(_In_ ULONG Volume)
         status = STATUS_DEVICE_NOT_READY;
     } else {
         status = session->SetVolume(Volume);
-        session->QueueCtVolumeChanged(Volume);
+        if (NT_SUCCESS(status)) {
+            KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+            m_AvrcpVolume = Volume;
+            m_LastHostAvrcp = Volume;
+            m_LastHostTick = KeQueryInterruptTime();
+            KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+        }
         ReleaseAvrcpSession();
     }
     NotifyVolumeChanged();
@@ -2038,21 +2047,30 @@ void CAdapterCommon::OnAvrcpVolumeFromRemote(_In_ ULONG Volume)
 {
     KIRQL oldIrql;
     BOOLEAN notify = FALSE;
+    ULONGLONG now;
+    LONG level;
 
     Volume &= 0x7Fu;
+    now = KeQueryInterruptTime();
     KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
-    if (m_TargetAvrcp != EAD_AVRCP_VOLUME_UNKNOWN) {
-        /* A host SET is in flight: absorb this report as its outcome.  The
-         * slider stays where the user dragged it; the headset's own
-         * (quantised) position becomes the accepted truth for the next
-         * comparison, so no echo ever bounces the UI. */
+    if (m_LastHostAvrcp != EAD_AVRCP_VOLUME_UNKNOWN &&
+        now >= m_LastHostTick &&
+        (now - m_LastHostTick) < EAD_AVRCP_ECHO_WINDOW_100NS &&
+        (Volume >= m_LastHostAvrcp
+             ? Volume - m_LastHostAvrcp
+             : m_LastHostAvrcp - Volume) <= EAD_AVRCP_ECHO_TOLERANCE) {
+        /* Quantised echo of a host SET: adopt the headset's value but keep
+         * the host-side endpoint level so the slider does not bounce. */
         m_AvrcpVolume = Volume;
-        m_TargetAvrcp = EAD_AVRCP_VOLUME_UNKNOWN;
     } else {
-        notify = (Volume != m_AvrcpVolume);
-        m_AvrcpVolume = Volume;
-        m_EndpointLevel = ead_volume_snap_level(
+        level = ead_volume_clamp_level(
             ead_volume_avrcp_to_level((UCHAR)Volume));
+        if (Volume != m_AvrcpVolume || level != m_EndpointLevel) {
+            notify = TRUE;
+        }
+        m_AvrcpVolume = Volume;
+        m_EndpointLevel = level;
+        m_LastHostAvrcp = EAD_AVRCP_VOLUME_UNKNOWN;
     }
     if (Volume > 0) {
         m_EndpointMuted = FALSE;

@@ -188,6 +188,14 @@ BOOLEAN EadDiagPumpOffRequested(void);
 BOOLEAN EadDiagZeroAudioRequested(void);
 BOOLEAN EadDiagBadCrcRequested(void);
 
+/* AVRCP framing trace, last 24 frames in chronological order:
+ *   M2AvrcpTrace  REG_BINARY: 24 records x 36 bytes:
+ *     [0] direction (0 = RX, 1 = TX), [1] captured length,
+ *     [2..3] total length little-endian, [4..35] first 32 frame bytes. */
+void EadDiagAvrcpTrace(_In_ BOOLEAN Tx,
+                          _In_opt_ const void *Data,
+                          _In_ ULONG Length);
+
 #else
 
 #define EadDiagRecord(Stage, Status, Info0, Info1) \
@@ -239,6 +247,9 @@ BOOLEAN EadDiagBadCrcRequested(void);
 #define EadDiagLdac(S, B, E) \
     do { UNREFERENCED_PARAMETER(S); UNREFERENCED_PARAMETER(B); \
          UNREFERENCED_PARAMETER(E); } while (0)
+#define EadDiagAvrcpTrace(Tx, Data, Length) \
+    do { UNREFERENCED_PARAMETER(Tx); UNREFERENCED_PARAMETER(Data); \
+         UNREFERENCED_PARAMETER(Length); } while (0)
 
 #endif
 

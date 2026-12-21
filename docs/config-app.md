@@ -54,8 +54,9 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
 
 - `PreferredCodec`：0 = 自动（LDAC 与 LHDC V5 作为同一优先级，按当前质量档估算码率选择；
   第一主编码器被拒绝时再尝试另一主编码器，都不行才回退 SBC）；1 = 仅 SBC；
-  2 = 仅 LDAC；3 = 仅 LHDC V5。在下一次 AVDTP 协商（建立新流）时生效。R5 下停止播放
-  约 2 秒后会话关闭流，重新播放即重新协商。
+  2 = 仅 LDAC；3 = 仅 LHDC V5。在下一次 AVDTP 协商（建立新流）时生效。0.1.0.68
+  起 R5 空闲关闭时间提高到 5 分钟（保持 W820NB 的 AVRCP 按键在停止播放后可用），
+  空闲超时后关闭流，重新播放即重新协商。
 - `LdacEqmid`：0 = HQ（44.1 kHz 909 kbps）、1 = SQ（606 kbps）、2 = MQ（303 kbps）、
   3 = 自动 ABR（从 HQ 开始，按链路健康度每秒评估并在 HQ/SQ/MQ 间升降，
   见 `docs/audio-pump.md` 0.1.0.27）。手动档位在流运行中约 1 秒内通过

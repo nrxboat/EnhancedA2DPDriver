@@ -434,11 +434,16 @@ With audio proven, the two remaining review items are addressed:
   `CA2dpSession::SetAudioActive`).  `CA2dpSession::Run` blocks in
   `WaitForAudio()` (50 ms poll, stop-interruptible) until a stream is wanted;
   `RunOnce`'s idle loop closes the stream (CLOSE) after
-  `EAD_STREAM_IDLE_CLOSE_MS` = 2 s of silence, so a short pause keeps the
+  `EAD_STREAM_IDLE_CLOSE_MS` of silence, so a short pause keeps the
   stream and resume is immediate, while a stopped player releases the sink
   instead of leaving an idle stream open (and a sink that closes an idle
   stream is not immediately re-opened).  A link drop mid-play is still retried
   after the 2 s back-off for as long as audio is wanted.
+  **0.1.0.68:** `EAD_STREAM_IDLE_CLOSE_MS` was raised from 2000 to 300000 ms
+  (5 min) because closing the A2DP stream makes W820NB tear down AVCTP and stop
+  sending headset button/volume events to Windows until audio starts again;
+  keeping the stream open lets playback/volume keys work after stopping the
+  player.  The sink may still close an idle stream itself at any time.
 - **JOINT_STEREO is the default channel mode again** (the bring-up bisect
   that preferred plain STEREO is over; `M2PlainStereo = 1` is the diag A/B
   switch the other way).  At 44.1 kHz / 16 blocks / 8 subbands / bitpool 52

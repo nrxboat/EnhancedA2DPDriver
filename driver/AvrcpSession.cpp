@@ -4,6 +4,7 @@
 
 #include "AvrcpSession.h"
 #include "Adapter.h"
+#include "BthDiag.h"
 
 /* Declared in ntifs.h (which cannot be mixed with ntddk.h here); the kernel
  * exports it for waiting on a raw thread handle. */
@@ -14,6 +15,9 @@ extern "C" NTSYSAPI NTSTATUS NTAPI ZwWaitForSingleObject(
 #define EAD_AVRCP_PSM            0x0017u
 #define EAD_AVRCP_MTU_MIN        48u
 #define EAD_AVRCP_MTU_MAX        672u
+#define EAD_AVRCP_WAKE_DATA      0x01u
+#define EAD_AVRCP_WAKE_WORK      0x02u
+#define EAD_AVRCP_WAKE_DISCONNECT 0x04u
 
 CAvrcpSession::CAvrcpSession()
 {
@@ -23,14 +27,11 @@ CAvrcpSession::CAvrcpSession()
     m_ServerEnabled = TRUE;
     m_Thread = NULL;
     KeInitializeEvent(&m_StopEvent, NotificationEvent, FALSE);
-    KeInitializeEvent(&m_ReceiveEvent, NotificationEvent, FALSE);
-    KeInitializeEvent(&m_DisconnectEvent, NotificationEvent, FALSE);
-    KeInitializeEvent(&m_ConnectEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&m_WorkEvent, NotificationEvent, FALSE);
     m_Stop = 0;
     KeInitializeSpinLock(&m_Lock);
+    m_WakeFlags = 0;
     m_Channel = NULL;
-    m_ReplyChannel = NULL;
     m_ServerHandle = NULL;
     m_ServerPeer = 0;
     m_PendingConnect = FALSE;
@@ -49,18 +50,12 @@ CAvrcpSession::CAvrcpSession()
     m_LastTx = 0;
     m_ReqVolPending = FALSE;
     m_ReqVolume = 0;
-    m_CtVolRegister = FALSE;
-    m_CtVolTl = 0;
-    m_CtVolChannel = NULL;
-    m_CtVolChangedPending = FALSE;
-    m_CtVolChangedValue = 0;
     m_LastKey = 0;
-    /* AVCTP 1.3+ 4-octet header is the norm for every AVRCP 1.4+ (absolute
-     * volume) headset; the 3-octet legacy layout is only kept as a fallback
-     * learned from the peer's own frames.  Starting at 3 octets would make
-     * our first CT commands (capabilities / register-notification) look like
-     * garbage to strict 1.4+ firmware before it ever talks to us. */
-    m_AvctpHeaderLen = AVCTP_HEADER_LEN;
+    /* Standard 3-octet AVCTP header first; the peer's own framing is learned
+     * from incoming frames (4-octet AVCTP 1.3+ peers send 4 and switch TX).
+     * W820NB only answers 3-octet frames and silently ignores 4-octet ones,
+     * including the first CT capabilities/register-notification commands. */
+    m_AvctpHeaderLen = AVCTP_HEADER_LEN_LEGACY;
     m_Tl = 0;
     m_EventMask = 0;
     m_NeedVolRegister = FALSE;
@@ -90,6 +85,7 @@ NTSTATUS CAvrcpSession::Start()
 {
     NTSTATUS status;
     HANDLE threadHandle = NULL;
+    KIRQL oldIrql;
 
     if (m_Transport == NULL || m_Fdo == NULL) {
         return STATUS_INVALID_DEVICE_STATE;
@@ -100,9 +96,10 @@ NTSTATUS CAvrcpSession::Start()
 
     InterlockedExchange(&m_Stop, 0);
     KeClearEvent(&m_StopEvent);
-    KeClearEvent(&m_ReceiveEvent);
-    KeClearEvent(&m_DisconnectEvent);
-    KeClearEvent(&m_ConnectEvent);
+    KeClearEvent(&m_WorkEvent);
+    KeAcquireSpinLock(&m_Lock, &oldIrql);
+    m_WakeFlags = 0;
+    KeReleaseSpinLock(&m_Lock, oldIrql);
 
     status = PsCreateSystemThread(&threadHandle, THREAD_ALL_ACCESS, NULL,
                                   NULL, NULL, ThreadEntry, this);
@@ -215,28 +212,21 @@ NTSTATUS CAvrcpSession::SetVolume(_In_ ULONG Volume)
     KeReleaseSpinLock(&m_Lock, oldIrql);
     if (connected) {
         /* Wake the session thread now instead of waiting for its poll tick. */
-        KeSetEvent(&m_WorkEvent, IO_NO_INCREMENT, FALSE);
+        SignalWake(EAD_AVRCP_WAKE_WORK);
     }
     /* m_Volume is only updated from the peer's replies/notifications so the
      * status reflects what the headset actually accepted. */
     return connected ? STATUS_SUCCESS : STATUS_DEVICE_NOT_CONNECTED;
 }
 
-void CAvrcpSession::QueueCtVolumeChanged(_In_ ULONG Volume)
+void CAvrcpSession::SignalWake(_In_ ULONG Flags)
 {
     KIRQL oldIrql;
-    BOOLEAN queued = FALSE;
 
     KeAcquireSpinLock(&m_Lock, &oldIrql);
-    if (m_CtVolRegister) {
-        m_CtVolChangedValue = Volume & 0x7Fu;
-        m_CtVolChangedPending = TRUE;
-        queued = TRUE;
-    }
+    m_WakeFlags |= Flags;
     KeReleaseSpinLock(&m_Lock, oldIrql);
-    if (queued) {
-        KeSetEvent(&m_WorkEvent, IO_NO_INCREMENT, FALSE);
-    }
+    KeSetEvent(&m_WorkEvent, IO_NO_INCREMENT, FALSE);
 }
 
 void CAvrcpSession::IndicationCallback(_In_opt_ PVOID Context,
@@ -257,10 +247,10 @@ void CAvrcpSession::OnIndication(_In_ INDICATION_CODE Indication,
 
     switch (Indication) {
     case IndicationRecvPacket:
-        KeSetEvent(&m_ReceiveEvent, IO_NO_INCREMENT, FALSE);
+        SignalWake(EAD_AVRCP_WAKE_DATA);
         break;
     case IndicationRemoteDisconnect:
-        KeSetEvent(&m_DisconnectEvent, IO_NO_INCREMENT, FALSE);
+        SignalWake(EAD_AVRCP_WAKE_DISCONNECT);
         break;
     default:
         break;
@@ -283,12 +273,10 @@ void CAvrcpSession::ServerIndication(_In_opt_ PVOID Context,
         session->m_PendingConnAddr = Parameters->BtAddress;
         session->m_PendingConnect = TRUE;
         session->m_IncomingAttempts++;
+        session->m_WakeFlags |= EAD_AVRCP_WAKE_WORK;
         KeReleaseSpinLock(&session->m_Lock, oldIrql);
-        KeSetEvent(&session->m_ReceiveEvent, IO_NO_INCREMENT, FALSE);
-        KeSetEvent(&session->m_ConnectEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&session->m_WorkEvent, IO_NO_INCREMENT, FALSE);
     }
-    /* IndicationRemoteDisconnect belongs to the incoming channel; do not
-     * signal m_DisconnectEvent, which tears down the outbound AVRCP session. */
 }
 
 _Function_class_(KSTART_ROUTINE)
@@ -327,14 +315,16 @@ NTSTATUS CAvrcpSession::SendFrame(_In_reads_bytes_(Length) const uint8_t *Data,
         return STATUS_INVALID_PARAMETER;
     }
     KeAcquireSpinLock(&m_Lock, &oldIrql);
-    handle = (m_ReplyChannel != NULL) ? m_ReplyChannel : m_Channel;
+    handle = m_Channel;
     KeReleaseSpinLock(&m_Lock, oldIrql);
     if (handle == NULL || m_Transport == NULL) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
     {
         NTSTATUS status;
+        BOOLEAN disconnected = FALSE;
 
+        EadDiagAvrcpTrace(TRUE, Data, Length);
         SetStage(7);
         status = m_Transport->Send(handle, Data, Length, 1000,
                                    EAD_BRB_SCOPE_CONTROL);
@@ -343,33 +333,18 @@ NTSTATUS CAvrcpSession::SendFrame(_In_reads_bytes_(Length) const uint8_t *Data,
         if (!NT_SUCCESS(status)) {
             m_LastError = (ULONG)status;
         }
-        KeReleaseSpinLock(&m_Lock, oldIrql);
         if (status == STATUS_DEVICE_NOT_CONNECTED ||
             status == STATUS_CONNECTION_DISCONNECTED) {
-            KeSetEvent(&m_DisconnectEvent, IO_NO_INCREMENT, FALSE);
+            m_WakeFlags |= EAD_AVRCP_WAKE_DISCONNECT;
+            disconnected = TRUE;
+        }
+        KeReleaseSpinLock(&m_Lock, oldIrql);
+        if (disconnected) {
+            KeSetEvent(&m_WorkEvent, IO_NO_INCREMENT, FALSE);
         }
         SetStage(5);
         return status;
     }
-}
-
-NTSTATUS CAvrcpSession::RecvFrameOn(_In_ L2CAP_CHANNEL_HANDLE Handle,
-                                    _Out_writes_bytes_(Capacity) uint8_t *Buffer,
-                                    _In_ ULONG Capacity, _In_ ULONG TimeoutMs,
-                                    _Out_ ULONG *BytesReceived)
-{
-    NTSTATUS status;
-
-    if (Handle == NULL || Buffer == NULL || BytesReceived == NULL ||
-        m_Transport == NULL) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    *BytesReceived = 0;
-    SetStage(6);
-    status = m_Transport->Receive(Handle, Buffer, Capacity, TimeoutMs,
-                                  BytesReceived);
-    SetStage(5);
-    return status;
 }
 
 NTSTATUS CAvrcpSession::RecvFrame(_Out_writes_bytes_(Capacity) uint8_t *Buffer,
@@ -378,6 +353,7 @@ NTSTATUS CAvrcpSession::RecvFrame(_Out_writes_bytes_(Capacity) uint8_t *Buffer,
 {
     L2CAP_CHANNEL_HANDLE handle;
     KIRQL oldIrql;
+    NTSTATUS status;
 
     if (Buffer == NULL || BytesReceived == NULL) {
         return STATUS_INVALID_PARAMETER;
@@ -389,16 +365,11 @@ NTSTATUS CAvrcpSession::RecvFrame(_Out_writes_bytes_(Capacity) uint8_t *Buffer,
     if (handle == NULL || m_Transport == NULL) {
         return STATUS_DEVICE_NOT_CONNECTED;
     }
-    return RecvFrameOn(handle, Buffer, Capacity, TimeoutMs, BytesReceived);
-}
-
-void CAvrcpSession::HandleFrameOn(_In_reads_bytes_(Length) const uint8_t *Buffer,
-                                  _In_ ULONG Length,
-                                  _In_ L2CAP_CHANNEL_HANDLE Source)
-{
-    m_ReplyChannel = Source;
-    HandleFrame(Buffer, Length);
-    m_ReplyChannel = NULL;
+    SetStage(6);
+    status = m_Transport->Receive(handle, Buffer, Capacity, TimeoutMs,
+                                  BytesReceived);
+    SetStage(5);
+    return status;
 }
 
 uint8_t CAvrcpSession::NextTl()
@@ -492,9 +463,9 @@ void CAvrcpSession::Run()
             }
         }
 
-        /* Prefer the headset-initiated AVCTP channel (the headset acts as CT
-         * and opens PSM 0x17 itself); give it a short window before falling
-         * back to an outbound open.  Only one channel is kept active. */
+        /* Prefer the headset-initiated AVCTP channel; give it a short window
+         * before falling back to an outbound open.  Only one channel is kept
+         * active. */
         for (waitIter = 0; waitIter < 60 && !Stopping(); waitIter++) {
             BOOLEAN pendingConnect;
             L2CAP_CHANNEL_HANDLE pendingHandle;
@@ -530,9 +501,6 @@ void CAvrcpSession::Run()
         }
 
         if (handle == NULL) {
-            /* Both variants request indications so receives are event
-             * driven; the retry exists for ports that dislike the MTU range
-             * BRB shape, not for callback-less operation. */
             status = m_Transport->OpenChannel(EAD_AVRCP_PSM, peer,
                                               EAD_AVRCP_MTU_MIN,
                                               EAD_AVRCP_MTU_MAX,
@@ -561,21 +529,16 @@ void CAvrcpSession::Run()
             m_LastTx = 0;
             m_LastError = 0;
             m_ReqVolPending = FALSE;
-            m_CtVolRegister = FALSE;
-            m_CtVolChannel = NULL;
-            m_CtVolChangedPending = FALSE;
             m_PendingConnect = FALSE;
             m_PendingConnHandle = NULL;
+            m_WakeFlags = 0;
             KeReleaseSpinLock(&m_Lock, setupIrql);
         }
-        /* A disconnect from the previous connection stays signaled across
-         * reconnects; clear it before waiting on the new channel. */
-        KeClearEvent(&m_DisconnectEvent);
-        KeClearEvent(&m_ReceiveEvent);
+        KeClearEvent(&m_WorkEvent);
         m_Tl = 0;
         m_EventMask = 0;
         m_NeedVolRegister = FALSE;
-        m_AvctpHeaderLen = AVCTP_HEADER_LEN;
+        m_AvctpHeaderLen = AVCTP_HEADER_LEN_LEGACY;
         SetStage(4);
 
         {
@@ -586,35 +549,44 @@ void CAvrcpSession::Run()
         }
         /* Register unconditionally: some headsets omit/garble the
          * capabilities response, and a rejected registration is harmless. */
+        BOOLEAN pollRecv = TRUE;
         m_NeedVolRegister = TRUE;
 
         for (;;) {
             KIRQL oldIrql;
             BOOLEAN doVol = FALSE;
+            BOOLEAN doRecv;
             ULONG vol = 0;
             uint8_t buf[512];
             ULONG got = 0;
-            PVOID waitObjects[3];
+            PVOID waitObjects[2];
             LARGE_INTEGER waitTimeout;
             NTSTATUS waitStatus;
+            ULONG flags;
 
             if (Stopping()) {
                 break;
             }
             SetStage(5);
 
+            KeClearEvent(&m_WorkEvent);
             KeAcquireSpinLock(&m_Lock, &oldIrql);
             if (m_ReqVolPending) {
                 m_ReqVolPending = FALSE;
                 doVol = TRUE;
                 vol = m_ReqVolume;
             }
+            flags = m_WakeFlags;
+            m_WakeFlags = 0;
             KeReleaseSpinLock(&m_Lock, oldIrql);
 
-            /* The headset may open its own AVCTP channel after A2DP starts
-             * (media keys/volume buttons are sent as CT there).  When that
-             * happens, accept it and switch the session to it; close the
-             * outbound fallback channel. */
+            if (flags & EAD_AVRCP_WAKE_DISCONNECT) {
+                break;
+            }
+
+            /* The headset may open its own AVCTP channel after A2DP starts.
+             * Accept it and switch the session to it; close the outbound
+             * fallback channel. */
             if (!channelIncoming && m_ServerEnabled && m_Transport != NULL) {
                 BOOLEAN pendingConnect;
                 L2CAP_CHANNEL_HANDLE pendingHandle;
@@ -635,8 +607,7 @@ void CAvrcpSession::Run()
                     if (NT_SUCCESS(m_Transport->AcceptChannel(
                             pendingAddr, pendingHandle, EAD_AVRCP_MTU_MIN,
                             EAD_AVRCP_MTU_MAX, TRUE, IndicationCallback, this,
-                            m_Fdo,
-                            &accepted)) && accepted != NULL) {
+                            m_Fdo, &accepted)) && accepted != NULL) {
                         L2CAP_CHANNEL_HANDLE old;
                         KeAcquireSpinLock(&m_Lock, &oldIrql);
                         old = m_Channel;
@@ -648,19 +619,17 @@ void CAvrcpSession::Run()
                         m_LastTx = 0;
                         m_LastError = 0;
                         m_ReqVolPending = FALSE;
-                        m_CtVolRegister = FALSE;
-                        m_CtVolChannel = NULL;
-                        m_CtVolChangedPending = FALSE;
+                        m_WakeFlags = 0;
                         m_IncomingCount++;
                         KeReleaseSpinLock(&m_Lock, oldIrql);
                         if (old != NULL) {
                             (void)m_Transport->CloseChannel(old);
                         }
-                        KeClearEvent(&m_DisconnectEvent);
-                        KeClearEvent(&m_ReceiveEvent);
+                        KeClearEvent(&m_WorkEvent);
                         m_Tl = 0;
-                        m_AvctpHeaderLen = AVCTP_HEADER_LEN;
+                        m_AvctpHeaderLen = AVCTP_HEADER_LEN_LEGACY;
                         m_NeedVolRegister = TRUE;
+                        pollRecv = TRUE;
                         channelIncoming = TRUE;
                         {
                             uint8_t cap[1] = { AVRCP_CAP_EVENTS_SUPPORTED };
@@ -690,67 +659,56 @@ void CAvrcpSession::Run()
                 m_NeedVolRegister = FALSE;
             }
 
-            /* Headset-initiated (CT) VOLUME_CHANGED notification: the CT
-             * registered on us as TG; tell it when the Windows endpoint
-             * volume changes. */
-            {
-                BOOLEAN sendCtVol = FALSE;
-                ULONG ctVol = 0;
-                uint8_t ctTl = 0;
-                L2CAP_CHANNEL_HANDLE ctChannel = NULL;
+            if (flags & EAD_AVRCP_WAKE_DATA) {
+                pollRecv = TRUE;
+            }
+            doRecv = pollRecv;
+            pollRecv = FALSE;
+            if (doRecv) {
+                BOOLEAN rxFailed = FALSE;
+                ULONG timeout = 20;
 
-                KeAcquireSpinLock(&m_Lock, &oldIrql);
-                if (m_CtVolChangedPending && m_CtVolRegister) {
-                    sendCtVol = TRUE;
-                    ctVol = m_CtVolChangedValue;
-                    ctTl = m_CtVolTl;
-                    ctChannel = m_CtVolChannel;
-                    m_CtVolChangedPending = FALSE;
-                    m_CtVolRegister = FALSE;
+                /* Drain every queued frame: several L2CAP indications can
+                 * coalesce into one wake, so reading a single packet per
+                 * wake leaves responses/notifications stuck in the queue. */
+                for (;;) {
+                    status = RecvFrame(buf, sizeof(buf), timeout, &got);
+                    if (status == STATUS_IO_TIMEOUT ||
+                        status == STATUS_TIMEOUT ||
+                        status == STATUS_TOO_LATE) {
+                        break;
+                    }
+                    if (!NT_SUCCESS(status)) {
+                        RecordError(status);
+                        rxFailed = TRUE;
+                        break;
+                    }
+                    if (got == 0) {
+                        break;
+                    }
+                    HandleFrame(buf, got);
+                    timeout = 1;
                 }
-                KeReleaseSpinLock(&m_Lock, oldIrql);
-                if (sendCtVol) {
-                    uint8_t param[2];
-                    param[0] = AVRCP_EVENT_VOLUME_CHANGED;
-                    param[1] = (uint8_t)(ctVol & 0x7Fu);
-                    m_ReplyChannel = ctChannel;
-                    SendVendorTl(ctTl, AVCTP_CR_RESPONSE, AVC_CTYPE_CHANGED,
-                                 AVRCP_PDU_REGISTER_NOTIFICATION,
-                                 AVRCP_PACKET_SINGLE, param, 2);
-                    m_ReplyChannel = NULL;
+                if (rxFailed) {
+                    break;
                 }
             }
 
-            waitObjects[0] = &m_ReceiveEvent;
+            waitObjects[0] = &m_WorkEvent;
             waitObjects[1] = &m_StopEvent;
-            waitObjects[2] = &m_DisconnectEvent;
-            waitObjects[3] = &m_WorkEvent;
-            /* Command slots wake m_WorkEvent, data wakes m_ReceiveEvent;
-             * the timeout is only a keepalive, not the response latency. */
             waitTimeout.QuadPart = -1000LL * 10000LL;
-            waitStatus = KeWaitForMultipleObjects(4, waitObjects, WaitAny,
+            waitStatus = KeWaitForMultipleObjects(2, waitObjects, WaitAny,
                                                   Executive, KernelMode, FALSE,
                                                   &waitTimeout, NULL);
-            if (waitStatus == STATUS_WAIT_1 || waitStatus == STATUS_WAIT_2) {
+            if (waitStatus == STATUS_WAIT_1) {
                 break;
             }
             if (waitStatus == STATUS_WAIT_0) {
-                KeClearEvent(&m_ReceiveEvent);
-            }
-            if (waitStatus == STATUS_WAIT_3) {
                 KeClearEvent(&m_WorkEvent);
-            }
-            KeClearEvent(&m_ConnectEvent);
-
-            status = RecvFrame(buf, sizeof(buf), 20, &got);
-            if (status == STATUS_IO_TIMEOUT || status == STATUS_TIMEOUT ||
-                status == STATUS_TOO_LATE) {
-                /* no frame this tick */
-            } else if (!NT_SUCCESS(status)) {
-                RecordError(status);
-                break;
-            } else if (got > 0) {
-                HandleFrameOn(buf, got, m_Channel);
+            } else {
+                /* Keepalive tick: sweep the receive queue even if a
+                 * coalesced indication did not set the wake flag. */
+                pollRecv = TRUE;
             }
         }
 
@@ -766,6 +724,7 @@ void CAvrcpSession::HandleFrame(const uint8_t *Buffer, ULONG Length)
     uint8_t ctype = 0, stype = 0, sid = 0, opcode = 0;
     KIRQL oldIrql;
 
+    EadDiagAvrcpTrace(FALSE, Buffer, Length);
     if (avctp_parse_header(Buffer, Length, &msg) != 0 ||
         msg.pid != AVCTP_PID_AVRCP ||
         msg.packet_type != AVCTP_PKT_SINGLE) {
@@ -935,12 +894,6 @@ void CAvrcpSession::HandleVendorCommand(uint8_t Tl, uint8_t Ctype,
                             ? m_Adapter->GetEndpointAvrcpVolume() : 0;
             resp[1] = (uint8_t)(vol & 0x7Fu);
             respLen = 2;
-            KeAcquireSpinLock(&m_Lock, &oldIrql);
-            m_CtVolRegister = TRUE;
-            m_CtVolTl = Tl;
-            m_CtVolChannel = m_ReplyChannel;
-            m_CtVolChangedPending = FALSE;
-            KeReleaseSpinLock(&m_Lock, oldIrql);
         } else {
             resp[0] = AVRCP_STATUS_INVALID_PARAM;
             respLen = 1;

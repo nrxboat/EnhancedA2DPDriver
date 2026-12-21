@@ -21,12 +21,15 @@ net session >nul 2>&1
 if %errorlevel%==0 goto :run
 
 echo Requesting elevation for phase "%PHASE%"...
-powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '%PHASE%' -Verb RunAs"
+pwsh -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '%PHASE%' -Verb RunAs"
 exit /b 0
 
 :run
 echo === running phase "%PHASE%" (elevated) ===
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run-m1-test.ps1" -Phase "%PHASE%"
+rem pwsh (PowerShell 7) is this machine's standard.  The cert step in
+rem run-m1-test.ps1 uses certutil, so nothing here depends on the
+rem PowerShell-5.1-only Cert: drive anymore.
+pwsh -NoProfile -ExecutionPolicy Bypass -File "%~dp0run-m1-test.ps1" -Phase "%PHASE%"
 echo.
 echo Transcript: %~dp0build\m1-%PHASE%.log
 pause

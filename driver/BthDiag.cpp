@@ -439,4 +439,32 @@ BOOLEAN EadDiagBadCrcRequested(void)
     return (EadDiagReadDword(L"M2BadCrc", 0) == 1) ? TRUE : FALSE;
 }
 
+#define EAD_AVRCP_TRACE_SLOTS  24u
+#define EAD_AVRCP_TRACE_RECORD 36u
+#define EAD_AVRCP_TRACE_DATA   32u
+static UCHAR g_EadAvrcpTrace[EAD_AVRCP_TRACE_SLOTS][EAD_AVRCP_TRACE_RECORD];
+
+void EadDiagAvrcpTrace(_In_ BOOLEAN Tx,
+                       _In_opt_ const void *Data,
+                       _In_ ULONG Length)
+{
+    UCHAR *record;
+    ULONG cap;
+
+    RtlMoveMemory(&g_EadAvrcpTrace[0][0], &g_EadAvrcpTrace[1][0],
+                  (EAD_AVRCP_TRACE_SLOTS - 1u) * EAD_AVRCP_TRACE_RECORD);
+    record = &g_EadAvrcpTrace[EAD_AVRCP_TRACE_SLOTS - 1u][0];
+    RtlZeroMemory(record, EAD_AVRCP_TRACE_RECORD);
+    cap = (Length > EAD_AVRCP_TRACE_DATA) ? EAD_AVRCP_TRACE_DATA : Length;
+    record[0] = Tx ? 1u : 0u;
+    record[1] = (UCHAR)cap;
+    record[2] = (UCHAR)(Length & 0xFFu);
+    record[3] = (UCHAR)((Length >> 8) & 0xFFu);
+    if (Data != NULL && cap > 0) {
+        RtlCopyMemory(&record[4], Data, cap);
+    }
+    EadDiagWriteBinary(L"M2AvrcpTrace", &g_EadAvrcpTrace[0][0],
+                       sizeof(g_EadAvrcpTrace));
+}
+
 #endif /* EAD_BRINGUP_DIAG */

@@ -1,12 +1,14 @@
 /*=============================================================================
- * AvrcpSession.h — minimal AVRCP (AVCTP PSM 0x17) client for volume sync and
- * media-key commands.  Clean-room from public AVCTP 1.4 / AVRCP 1.4/1.6 specs.
+ * AvrcpSession.h — AVRCP (AVCTP PSM 0x17) control session.
  *
- * Stage 1 (0.1.0.43): connect the AVRCP control channel, perform CT
- * GetCapabilities + RegisterNotification(EVENT_VOLUME_CHANGED), expose the
- * headset volume and let the control interface send SetAbsoluteVolume; answer
- * basic TG commands (capabilities/notifications/play status) and accept
- * passthrough buttons.
+ * Single AVCTP channel owned by the session (prefer headset-initiated, fall
+ * back to outbound).  It plays both roles on that channel:
+ *   - CT: GetCapabilities + RegisterNotification(VOLUME_CHANGED) and
+ *         SetAbsoluteVolume on host volume changes;
+ *   - TG: answers capabilities/notifications/play status, consumes
+ *         SetAbsoluteVolume from the headset and forwards PASSTHROUGH
+ *         transport keys to the VHF HID device (volume keys step the
+ *         endpoint locally).
  *===========================================================================*/
 
 #ifndef _EAD_AVRCPSESSION_H_
@@ -23,8 +25,8 @@ typedef struct _EAD_AVRCP_STATE {
     ULONG Connected;         /* 1 = AVCTP control channel is up */
     ULONG Volume;            /* 0..127, 0xFF unknown */
     ULONG LastError;         /* last NTSTATUS from the AVRCP thread */
-    ULONG RxCount;            /* AVCTP frames received */
-    ULONG TxCount;            /* AVCTP frames sent */
+    ULONG RxCount;           /* AVCTP frames received */
+    ULONG TxCount;           /* AVCTP frames sent */
     ULONG Stage;             /* thread stage (diagnostic) */
     ULONG LastRx;            /* (pdu/opcode << 8) | ctype of last RX frame */
     ULONG LastTx;            /* (pdu << 8) | ctype of last TX frame */
@@ -49,7 +51,6 @@ public:
 
     void     GetStatus(_Out_ EAD_AVRCP_STATE *Out);
     NTSTATUS SetVolume(_In_ ULONG Volume);
-    void     QueueCtVolumeChanged(_In_ ULONG Volume);
 
 private:
     _Function_class_(KSTART_ROUTINE)
@@ -64,17 +65,12 @@ private:
                       _In_ PINDICATION_PARAMETERS Parameters);
     void Run();
     void CloseControl();
+    void SignalWake(_In_ ULONG Flags);
     NTSTATUS SendFrame(_In_reads_bytes_(Length) const uint8_t *Data,
                        _In_ ULONG Length);
     NTSTATUS RecvFrame(_Out_writes_bytes_(Capacity) uint8_t *Buffer,
                        _In_ ULONG Capacity, _In_ ULONG TimeoutMs,
                        _Out_ ULONG *BytesReceived);
-    NTSTATUS RecvFrameOn(_In_ L2CAP_CHANNEL_HANDLE Handle,
-                         _Out_writes_bytes_(Capacity) uint8_t *Buffer,
-                         _In_ ULONG Capacity, _In_ ULONG TimeoutMs,
-                         _Out_ ULONG *BytesReceived);
-    void HandleFrameOn(_In_reads_bytes_(Length) const uint8_t *Buffer,
-                       _In_ ULONG Length, _In_ L2CAP_CHANNEL_HANDLE Source);
     void HandleFrame(const uint8_t *Buffer, ULONG Length);
     uint8_t NextTl();
     void SendVendor(uint8_t Cr, uint8_t Ctype, uint8_t PduId,
@@ -100,14 +96,12 @@ private:
     BOOLEAN             m_ServerEnabled;
     PETHREAD            m_Thread;
     KEVENT              m_StopEvent;
-    KEVENT              m_ReceiveEvent;
-    KEVENT              m_DisconnectEvent;
-    KEVENT              m_ConnectEvent;
-    KEVENT              m_WorkEvent;     /* a command slot was filled */
+    KEVENT              m_WorkEvent;   /* data / command / disconnect / stop */
     volatile LONG       m_Stop;
 
-    /* --- Shared with the IOCTL/property threads: guarded by m_Lock. --- */
+    /* --- Shared with IOCTL/property threads: guarded by m_Lock. --- */
     KSPIN_LOCK          m_Lock;
+    ULONG               m_WakeFlags;   /* EAD_AVRCP_WAKE_* bits */
     L2CAP_CHANNEL_HANDLE m_Channel;
     PVOID               m_ServerHandle;
     BTH_ADDR            m_ServerPeer;
@@ -127,17 +121,11 @@ private:
     BOOLEAN             m_ServerRegistered;
     BOOLEAN             m_ReqVolPending;
     ULONG               m_ReqVolume;
-    BOOLEAN             m_CtVolRegister;       /* CT registered for VOLUME_CHANGED */
-    uint8_t             m_CtVolTl;             /* TL of the CT's RegisterNotification */
-    L2CAP_CHANNEL_HANDLE m_CtVolChannel;       /* channel the CT registered on */
-    BOOLEAN             m_CtVolChangedPending;
-    ULONG               m_CtVolChangedValue;
     uint8_t             m_LastKey;     /* last passthrough op (diagnostic) */
 
-    /* --- AVRCP-thread private: only touched from Run()/HandleFrame*(). --- */
-    L2CAP_CHANNEL_HANDLE m_ReplyChannel;   /* channel the current frame came from */
-    uint8_t             m_AvctpHeaderLen;/* 4 (AVCTP 1.3+, default) or 3 (legacy),
-                                             * learned from the peer's frames */
+    /* --- AVRCP-thread private: only touched from Run()/HandleFrame(). --- */
+    uint8_t             m_AvctpHeaderLen;/* 3 (default) or 4, learned from the
+                                             * peer's frames */
     uint8_t             m_Tl;
     ULONG               m_EventMask;
     BOOLEAN             m_NeedVolRegister;

@@ -48,9 +48,11 @@
 
 /* How long the session keeps a started stream alive after the audio pump
  * stops asking for it (pause, track change) before sending CLOSE (review R5,
- * 2026-12-20).  A short pause resumes without renegotiating; a stopped
- * player releases the sink instead of leaving a stream open forever. */
-#define EAD_STREAM_IDLE_CLOSE_MS     2000
+ * 2026-12-20).  Closing the A2DP stream makes W820NB tear down AVCTP too and
+ * its buttons stop reaching Windows until audio resumes, so keep it open
+ * much longer (5 min) to leave a comfortable pause/play window.  The sink
+ * can still close an idle stream itself at any time. */
+#define EAD_STREAM_IDLE_CLOSE_MS     300000
 
 /* The codec the session negotiated for the current stream.  Automatic order
  * is LDAC -> LHDC V5 -> SBC; each codec is only tried when the sink advertises

@@ -31,7 +31,7 @@ typedef struct _EAD_STUB_DEVICE_EXTENSION
  * miniport (which owns the PortCls event list).  Called at PASSIVE_LEVEL. */
 typedef VOID (*PFN_EAD_VOLUME_NOTIFY)(_In_opt_ PVOID Context);
 
-/* AVRCP absolute volume sentinel: not known yet / no pending target. */
+/* AVRCP absolute volume sentinel: headset volume not known yet. */
 #define EAD_AVRCP_VOLUME_UNKNOWN 0xFFu
 
 /*-----------------------------------------------------------------------------
@@ -177,7 +177,7 @@ private:
     ULONG               m_DeviceAddressHigh;
     WCHAR               m_DeviceName[EAD_DEVICE_NAME_CHARS];
     ULONG               m_AvrcpMode;       /* 0 off, 1 client only, 2 client+server */
-    EAD_VHF_KEY_STATE   m_Vhf;            /* media-key HID (ready-callback model) */
+    EAD_VHF_KEY_STATE   m_Vhf;            /* media-key HID */
 
     volatile LONG       m_PreferredCodec;
     volatile LONG       m_LdacEqmid;
@@ -188,17 +188,19 @@ private:
 
     /* Endpoint volume / AVRCP volume bridge.
      *
-     * Single source of truth: the headset's own AVRCP volume
-     * (m_AvrcpVolume, 0..127).  m_EndpointLevel is its projection through
-     * the taper, except while a host SET is in flight (m_TargetAvrcp
-     * pending): then GET keeps returning the host-side level so the slider
-     * stays where the user dragged it, and the first remote report after
-     * the SET is absorbed as its confirmation instead of yanking the UI. */
+     * m_EndpointLevel/m_EndpointMuted are the exact endpoint state exposed
+     * through the topology nodes (clamped to -96..0 dB, no snapping: Windows
+     * sends non-grid taper values and snapping made the slider coarse).
+     * m_AvrcpVolume is the last AVRCP value the host sent or the headset
+     * reported.  A short timestamp window suppresses the headset's quantised
+     * echo of a host SET without ever leaving a sticky "pending" state that
+     * could swallow a later real volume-button report. */
     KSPIN_LOCK          m_VolumeLock;
     LONG                m_EndpointLevel;   /* 1/65536 dB, -96..0 dB */
     BOOLEAN             m_EndpointMuted;
     ULONG               m_AvrcpVolume;     /* 0..127, 0xFF unknown */
-    ULONG               m_TargetAvrcp;     /* pending host SET, 0xFF = none */
+    ULONG               m_LastHostAvrcp;   /* last host-requested value */
+    ULONGLONG           m_LastHostTick;    /* KeQueryInterruptTime of that set */
     PVOID               m_VolumeNotifyContext;
     PFN_EAD_VOLUME_NOTIFY m_VolumeNotify;
     ULONG               m_VolumeNotifyCount; /* diagnostic */

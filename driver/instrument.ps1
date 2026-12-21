@@ -57,7 +57,10 @@ switch ($Phase) {
     Write-Host '=== 1. trust the signing certificate ==='
     if (-not (Test-Path -LiteralPath $CER)) { throw "cert missing: $CER (run sign-package.ps1)" }
     foreach ($store in 'Root', 'TrustedPublisher') {
-        Import-Certificate -FilePath $CER -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+        # certutil instead of Import-Certificate (Cert: drive unavailable
+        # under this machine's app-alias PowerShell 7).
+        certutil.exe -addstore $store $CER | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "certutil -addstore $store failed ($LASTEXITCODE)" }
         Write-Host "  imported into $store"
     }
 

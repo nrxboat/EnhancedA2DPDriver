@@ -211,7 +211,11 @@ switch ($Phase) {
     Write-Output '=== 1. trust the signing certificate (LocalMachine stores) ==='
     if (-not (Test-Path -LiteralPath $CER)) { throw "certificate export missing: $CER (run sign-package.ps1 first)" }
     foreach ($store in 'Root', 'TrustedPublisher') {
-        Import-Certificate -FilePath $CER -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
+        # certutil instead of Import-Certificate: the PKI cmdlet depends on
+        # the Cert: drive, which PowerShell 7 (an app-execution-alias target
+        # for "powershell" on this machine) does not provide.
+        certutil.exe -addstore $store $CER | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "certutil -addstore $store failed ($LASTEXITCODE)" }
         Write-Output "  imported into $store"
     }
 

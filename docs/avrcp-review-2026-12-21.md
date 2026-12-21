@@ -12,6 +12,12 @@ AVRCP 代码；整套 AVRCP（`driver/AvrcpSession.{h,cpp}`、`src/avrcp.c`、
 - 耳机上的播放/暂停/上下曲按键对 Windows 播放**没有任何控制作用**；
 - Windows 音量条与耳机音量**互不联动**（绝对音量两个方向均不生效）。
 
+> **后续实施结果（2026-12-22，0.1.0.68）**：最终没有采用路线 A（in-box 共存真机
+> 验证失败），而是采用 **方案 B1 的简化实现**并已在 W820NB 上完成全部三项真机验证：
+> Windows 音量条→耳机、耳机媒体键→Windows、耳机音量键→Windows 音量条；停止播放后
+> 按键仍可用。下文 §1–§7 保留为历史审阅记录（其中“1.4+ 耳机统一使用 4 字节 AVCTP
+> 头”的假设已被真机帧追踪修正），最终架构、根因与验证结果见文末 **§8**。
+
 ---
 
 ## 1. 结论摘要
@@ -195,3 +201,69 @@ octets 2-3    Profile Identifier (0x110E)          ← PID 在 2-3
   AvrcpTransport 处理（OPPO volwatch 0.77→0.09 即其回写行为）；0.1.0.43
   工作区加入抢占 + 自研 AVCTP 后两个功能一起失效，时间线与本审阅的
   三层根因完全吻合。
+
+---
+
+## 8. 最终落地（2026-12-22，0.1.0.68，方案 B1 简化版）
+
+### 8.1 最终架构
+
+- `110e`/`110c` 继续由 EAD 的常驻 stub FDO 占用，阻止 in-box
+  `Microsoft_Bluetooth_AvrcpTransport` 抢走耳机的 AVCTP 通道（路线 A 真机验证时
+  in-box 节点 Problem 10 且媒体键/音量全部失效）。
+- A2DP FDO 内的 `AvrcpSession` 维护**单条** AVCTP 通道（PSM 0x17）：优先接受耳机
+  主动发起的连接（等待 60×20 ms），否则主动 `OpenChannel` 兜底；同一通道同时承担
+  CT（Windows→耳机 `GetCapabilities` / `RegisterNotification(VOLUME_CHANGED)` /
+  `SetAbsoluteVolume`）和 TG（耳机媒体键 PASSTHROUGH、`RegisterNotification` /
+  `GetPlayStatus` / `GetElementAttributes`、耳机 `SetAbsoluteVolume` 与
+  `VOLUME_CHANGED` 上报）。
+- 媒体键：PASSTHROUGH → VHF 16-bit consumer usage HID（Play/Pause、Next/Prev、
+  Stop、FF/Rewind，INF `LowerFilters=vhf`）；音量键 0x41/0x42/0x43 由驱动内
+  `OnAvrcpVolumeButton` 按 2% taper 步进端点音量，不经过 VHF 的全局音量键。
+- 绝对音量：拓扑 filter 增加 `KSNODETYPE_VOLUME` + `KSNODETYPE_MUTE` 节点
+  （-96..0 dB，0.5 dB 步进），经 `include/volume_taper.h` 的 Windows 测量曲线把
+  滑条% ↔ dB ↔ AVRCP 0..127 双向映射；端点音量变化经 `IPortEvents` 的
+  `KSEVENT_CONTROL_CHANGE` 通知 Windows。短回声窗（1 s / ±4 级）吸收耳机对
+  主机 SET 的量化回显，同时不滞留后续真实按键事件。
+- 诊断：`EAD_STATUS`（196 B）含 `AvrcpNotifyCount` / `TopoPortEvents` /
+  `VhfSubmits` / `VhfDrops` 等；`-diag` 构建的 `BthDiag` 新增
+  `EadDiagAvrcpTrace`，把最近 24 帧 TX/RX 原始字节写入服务注册表
+  `M2AvrcpTrace`（生产构建编译为空操作）。
+
+### 8.2 三个真机根因与修复
+
+1. **AVCTP 头版本假设错误（0.1.0.67）**：W820NB 帧实际是标准 **3 字节**头
+   （`20 11 0E …`），4 字节头（`10 00 11 0E …`）被耳机静默丢弃。原实现在连接后
+   先用 4 字节头发 `GET_CAPABILITIES` 和 `REGISTER_NOTIFICATION(VOLUME_CHANGED)`，
+   两条命令都无应答，所以音量通知从未注册成功（`AvrcpVolume` 一直 255），耳机
+   音量键自然不产生 `VOLUME_CHANGED`；之后驱动从耳机来帧学到 3 字节头，后续
+   `SET_ABSOLUTE_VOLUME` 才被接受，表现为“Windows 调音量正常、耳机音量键无效”。
+   修复：默认 3 字节，收到对端 4 字节帧后自适应切换。
+2. **接收队列只读一帧（0.1.0.65）**：0.1.0.64 简化后每个 DATA 唤醒只调用一次
+   `RecvFrame`；多次 L2CAP indication 合并成一个唤醒标志时，后续帧会滞留在队列里。
+   修复：每次唤醒排空所有已排队帧，并保留 1 s 兜底轮询。
+3. **停止播放后流关闭导致耳机停发按键（0.1.0.68）**：R5 在音频泵停止 2 s 后发送
+   AVDTP CLOSE 并关闭信令/媒体通道；W820NB 约 0.1 s 后随之关闭 AVCTP。驱动 2 s 后
+   主动重连虽成功，但耳机在无 A2DP 流期间不再发按键/音量通知（`rx` 无变化）。
+   修复：将 `EAD_STREAM_IDLE_CLOSE_MS` 从 2000 ms 提高到 **300000 ms（5 分钟）**，
+   停止播放后保持流打开，耳机按键与音量联动继续工作，恢复播放也无需重新协商。
+   代价是空闲时耳机侧 A2DP 流可能保持更久（由耳机自身空闲策略兜底）。
+
+### 8.3 真机验证（W820NB，0.1.0.68，2026-12-21/22）
+
+- 拖动 Windows 音量条 → 耳机音量跟随且跟手；
+- 耳机播放/暂停、切歌键 → Windows 媒体响应（VHF；播放器已完全停止时是否响应取决于
+  播放器/SMTC 会话，不是驱动丢键）；
+- 耳机音量加/减键 → Windows 音量条移动，`AvrcpNotifyCount` 递增、
+  `EndpointVolumeLevel` 跟随；
+- 停止播放等待约 10 s 后按播放/切歌/音量键仍生效；
+- `TopoPortEvents=1`；`IOCTL_EAD_SET_AVRCP_VOLUME` 设 64/32 时 Windows 端点
+  scalar 精确变为 0.5039/0.2519（64/127、32/127）且通知计数递增。
+
+### 8.4 未覆盖 / 后续
+
+- OPPO Enco Free 4 的 AVRCP 与绝对音量尚未真机测试（驱动通道连接失败码
+  `0xC00000B5`/`0xC000009A` 待查，OPPO 节点先接耳机后测）。
+- 元数据（`GET_ELEMENT_ATTRIBUTES`）仍返回无属性；mute 仍映射为 AVRCP 音量 0。
+- 0.1.0.65–0.1.0.68 为方案 B 的真机迭代版本（65 排空修复、66 diag 帧追踪、
+  67 3 字节头默认、68 空闲流保持 5 分钟）；回退的“纯 A2DP 0.1.0.65”方案未采用。
