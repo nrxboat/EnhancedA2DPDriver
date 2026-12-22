@@ -123,6 +123,7 @@ static ULONG EadLhdcKbpsToMode(ULONG Kbps)
 
 CAudioPump::CAudioPump()
 {
+
     m_Stream = NULL;
     m_AdapterCommon = NULL;
     RtlZeroMemory(&m_Format, sizeof(m_Format));
@@ -212,6 +213,7 @@ CAudioPump::CAudioPump()
 
 CAudioPump::~CAudioPump()
 {
+
     Stop();
 
     /* The thread is gone; wait out any callback still in flight before the

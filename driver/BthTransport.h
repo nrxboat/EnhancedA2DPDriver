@@ -104,6 +104,11 @@ public:
      * not start with a page timeout. */
     NTSTATUS EnterActiveMode(_In_ BTH_ADDR Peer);
 
+    /* BRB_ACL_GET_MODE: current baseband ACL mode for `Peer`; AclMode is
+     * ACL_DISCONNECTED when the device is not connected. */
+    NTSTATUS GetAclMode(_In_ BTH_ADDR Peer, _Out_ ACL_MODE *Mode,
+                        _In_ ULONG TimeoutMs = 1000);
+
     /* BRB_L2CA_OPEN_CHANNEL to `Psm`.  Returns the channel handle on success.
      * WithIndications requests CALLBACK_DISCONNECT | CALLBACK_RECV_PACKET,
      * an MTU range and a callback reference object; without them the channel
@@ -163,6 +168,14 @@ public:
      * it, a port that never completes a BRB would hang the session thread and
      * the removal path with it.  Safe to call from PASSIVE_LEVEL at any time. */
     void CancelPending();
+
+    /* Same cancellation, but without the sticky "cancel every later BRB"
+     * flag.  Teardown uses this: after the blocking BRB is cancelled the
+     * session thread still has to send the AVDTP CLOSE and L2CAP close BRBs;
+     * cancelling those leaves the port holding the channel and its
+     * ReferenceObject (the adapter FDO), which blocks driver unload with
+     * STATUS_DRIVER_FAILED_PRIOR_UNLOAD. */
+    void CancelPendingOnce();
 
     /* Cancels only in-flight media-scope BRBs and remembers the media cancel
      * for subsequent media submits until ClearCancelPendingMedia(); control

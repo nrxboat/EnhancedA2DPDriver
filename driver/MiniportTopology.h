@@ -29,12 +29,17 @@ public:
     NTSTATUS VolumePropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest);
     NTSTATUS MutePropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest);
     NTSTATUS ControlChangeEventHandler(_In_ PPCEVENT_REQUEST EventRequest);
+    NTSTATUS FilterPropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest);
+    NTSTATUS JackInfoEventHandler(_In_ PPCEVENT_REQUEST EventRequest);
 
 private:
     static VOID VolumeNotifyThunk(_In_opt_ PVOID Context);
+    static VOID LinkNotifyThunk(_In_opt_ PVOID Context, _In_ BOOLEAN Connected);
+    NTSTATUS JackPropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest,
+                                 _In_ BOOLEAN Description2);
 
-    PUNKNOWN                m_pAdapterCommon;   /* weak reference */
-    CAdapterCommon         *m_pAdapter;         /* weak, same object */
+    PUNKNOWN                m_pAdapterCommon;   /* strong reference */
+    CAdapterCommon         *m_pAdapter;         /* same object, kept alive above */
     PCFILTER_DESCRIPTOR    *m_pFilterDesc;
     PPORTEVENTS             m_pPortEvents;      /* port event list */
 };

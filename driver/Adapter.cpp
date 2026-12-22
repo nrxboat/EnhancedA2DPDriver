@@ -85,6 +85,64 @@ NTSTATUS PnpHandler
     _Inout_ PIRP         Irp
 );
 
+/* Adapter FDO registry: PnpHandler is the DriverObject-wide PnP entry, so it
+ * also sees subdevice/stub device objects whose extension is not our
+ * PortClassDeviceContext.  Only device objects registered here are treated as
+ * the adapter FDO when deciding whether to tear down the adapter common. */
+#define EAD_MAX_ADAPTER_FDOS 8
+static PDEVICE_OBJECT g_EadAdapterFdos[EAD_MAX_ADAPTER_FDOS];
+static KSPIN_LOCK g_EadAdapterFdoLock;
+
+static BOOLEAN EadAdapterFdoRegister(_In_ PDEVICE_OBJECT DeviceObject)
+{
+    KIRQL oldIrql;
+    ULONG i;
+    BOOLEAN ok = FALSE;
+
+    KeAcquireSpinLock(&g_EadAdapterFdoLock, &oldIrql);
+    for (i = 0; i < EAD_MAX_ADAPTER_FDOS; i++) {
+        if (g_EadAdapterFdos[i] == NULL) {
+            g_EadAdapterFdos[i] = DeviceObject;
+            ok = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_EadAdapterFdoLock, oldIrql);
+    return ok;
+}
+
+static BOOLEAN EadAdapterFdoIsRegistered(_In_ PDEVICE_OBJECT DeviceObject)
+{
+    KIRQL oldIrql;
+    ULONG i;
+    BOOLEAN found = FALSE;
+
+    KeAcquireSpinLock(&g_EadAdapterFdoLock, &oldIrql);
+    for (i = 0; i < EAD_MAX_ADAPTER_FDOS; i++) {
+        if (g_EadAdapterFdos[i] == DeviceObject) {
+            found = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_EadAdapterFdoLock, oldIrql);
+    return found;
+}
+
+static VOID EadAdapterFdoUnregister(_In_ PDEVICE_OBJECT DeviceObject)
+{
+    KIRQL oldIrql;
+    ULONG i;
+
+    KeAcquireSpinLock(&g_EadAdapterFdoLock, &oldIrql);
+    for (i = 0; i < EAD_MAX_ADAPTER_FDOS; i++) {
+        if (g_EadAdapterFdos[i] == DeviceObject) {
+            g_EadAdapterFdos[i] = NULL;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&g_EadAdapterFdoLock, oldIrql);
+}
+
 /* PortCls's dispatch entries saved before the control-device wrappers take
  * over; every request that is not for the control device is chained there. */
 static PDRIVER_DISPATCH g_EadOrigCreate = NULL;
@@ -271,6 +329,7 @@ NTSTATUS StartDevice
         /* Ownership of the adapter common moves to the device extension;
          * PnpHandler releases it on remove. */
         extension->m_pCommon = PUNKNOWN(adapterCommon);
+        (void)EadAdapterFdoRegister(DeviceObject);
 
         /* Bluetooth comes up behind the endpoint, not in front of it: a
          * failure to reach the radio or the headset must not make the audio
@@ -484,26 +543,51 @@ NTSTATUS PnpHandler
 
     if (stack->MinorFunction == IRP_MN_REMOVE_DEVICE)
     {
+        BOOLEAN isAdapter = EadAdapterFdoIsRegistered(DeviceObject);
         PPortClassDeviceContext extension =
             static_cast<PPortClassDeviceContext>(DeviceObject->DeviceExtension);
-        if (extension != NULL)
+        BOOLEAN hasCommon = (isAdapter && extension != NULL &&
+                             extension->m_pCommon != NULL);
+
+        if (hasCommon)
         {
             /* The control device holds a reference to the adapter common;
-             * tear it down before the extension's reference is released. */
+             * tear it down before the extension's reference is released.
+             * Stop/SURPRISE_REMOVAL are forwarded to PortCls without tearing
+             * the Bluetooth stack down: the stream may still be running until
+             * PortCls removes the subdevices, and the REMOVE_DEVICE that
+             * always follows surprise removal is the point where the audio
+             * filters are really gone. */
             CAdapterCommon *adapter =
                 static_cast<CAdapterCommon *>(extension->m_pCommon);
-            if (adapter != NULL)
-            {
+            NTSTATUS status;
+
+            /* Take ownership of the extension's creator reference and
+             * keep it across PortCls's FDO/subdevice removal so the
+             * adapter common cannot be freed while PortCls tears down
+             * the filters; release it once PcDispatchIrp returns. */
+            extension->m_pCommon = NULL;
+            EadAdapterFdoUnregister(DeviceObject);
+            /* VHF holds a reference to the parent FDO; release it before
+             * PortCls deletes the device object. */
+            adapter->StopVhf();
+            /* Let PortCls remove the subdevices/streams first: the active
+             * stream may still reference the adapter FDO until PortCls
+             * tears its filters down.  The control device is kept until
+             * after this so the driver object cannot be unloaded while the
+             * cleanup below is still executing. */
+            status = PcDispatchIrp(DeviceObject, Irp);
+            adapter->StopBluetooth();
+            if (adapter->GetControlDevice() != NULL) {
+                /* Drop the extension's creator reference; the control
+                 * device's own reference keeps the adapter common alive
+                 * until EadDestroyControlDevice releases it at the end. */
+                adapter->Release();
                 EadDestroyControlDevice(adapter);
-                /* Stop the session/AVRCP threads before PortCls tears down
-                 * the topology subdevice (which owns the volume event
-                 * notification target). */
-                adapter->StopBluetooth();
+            } else {
+                adapter->Release();
             }
-            if (extension->m_pCommon != NULL)
-            {
-                EAD_SAFE_RELEASE(extension->m_pCommon);
-            }
+            return status;
         }
     }
 
@@ -537,6 +621,8 @@ typedef struct _EAD_CONTROL_DEVICE_EXTENSION
     KSPIN_LOCK      Lock;
     CAdapterCommon *Adapter;    /* strong reference while the device exists */
     BOOLEAN         Removed;
+    LONG            OpenCount;  /* file objects currently open */
+    KEVENT          OpenIdle;   /* signaled when OpenCount reaches zero */
 } EAD_CONTROL_DEVICE_EXTENSION, *PEAD_CONTROL_DEVICE_EXTENSION;
 
 /* First adapter keeps the historical \Device\EadCtl / \DosDevices\EadCtl
@@ -616,7 +702,22 @@ static NTSTATUS EadCtlCreateDispatch(_In_ PDEVICE_OBJECT DeviceObject,
     {
         PEAD_CONTROL_DEVICE_EXTENSION ext =
             (PEAD_CONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
-        NTSTATUS status = ext->Removed ? STATUS_DEVICE_REMOVED : STATUS_SUCCESS;
+        NTSTATUS status;
+        KIRQL oldIrql;
+        PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+
+        KeAcquireSpinLock(&ext->Lock, &oldIrql);
+        if (ext->Removed) {
+            status = STATUS_DEVICE_REMOVED;
+        } else {
+            ext->OpenCount++;
+            KeClearEvent(&ext->OpenIdle);
+            if (stack != NULL && stack->FileObject != NULL) {
+                stack->FileObject->FsContext = (PVOID)(ULONG_PTR)1;
+            }
+            status = STATUS_SUCCESS;
+        }
+        KeReleaseSpinLock(&ext->Lock, oldIrql);
 
         Irp->IoStatus.Status = status;
         Irp->IoStatus.Information = 0;
@@ -641,6 +742,24 @@ static NTSTATUS EadCtlCleanupDispatch(_In_ PDEVICE_OBJECT DeviceObject,
             return STATUS_SUCCESS;
         }
         return EadChainDispatch(g_EadOrigCleanup, DeviceObject, Irp);
+    }
+
+    {
+        PEAD_CONTROL_DEVICE_EXTENSION ext =
+            (PEAD_CONTROL_DEVICE_EXTENSION)DeviceObject->DeviceExtension;
+        PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
+
+        if (stack != NULL && stack->FileObject != NULL &&
+            stack->FileObject->FsContext == (PVOID)(ULONG_PTR)1) {
+            KIRQL oldIrql;
+
+            stack->FileObject->FsContext = NULL;
+            KeAcquireSpinLock(&ext->Lock, &oldIrql);
+            if (ext->OpenCount > 0 && --ext->OpenCount == 0) {
+                KeSetEvent(&ext->OpenIdle, IO_NO_INCREMENT, FALSE);
+            }
+            KeReleaseSpinLock(&ext->Lock, oldIrql);
+        }
     }
 
     Irp->IoStatus.Status = STATUS_SUCCESS;
@@ -800,6 +919,7 @@ static NTSTATUS EadHandleControlIoctl(_In_ CAdapterCommon *Adapter,
                 st.VhfSubmits = vhfSubmits;
                 st.VhfDrops = vhfDrops;
             }
+            st.LinkConnected = Adapter->IsLinkConnected() ? 1u : 0u;
 
             RtlCopyMemory(Buffer, &st, sizeof(st));
             *InfoOut = sizeof(st);
@@ -1045,6 +1165,8 @@ NTSTATUS EadCreateControlDevice(_In_ PDEVICE_OBJECT Fdo,
     KeInitializeSpinLock(&ext->Lock);
     ext->Adapter = Adapter;
     ext->Removed = FALSE;
+    ext->OpenCount = 0;
+    KeInitializeEvent(&ext->OpenIdle, NotificationEvent, TRUE);
     Adapter->AddRef();
 
     status = IoCreateSymbolicLink(&linkName, &deviceName);
@@ -1102,6 +1224,20 @@ void EadDestroyControlDevice(_In_ CAdapterCommon *Adapter)
     adapterRef = ext->Adapter;
     ext->Adapter = NULL;
     KeReleaseSpinLock(&ext->Lock, oldIrql);
+
+    /* A user-mode poller (the configuration app opens the control device
+     * every second) may hold a file object at this instant.  Wait briefly for
+     * its cleanup dispatch so IoDeleteDevice actually frees the device object
+     * before the Bluetooth bus finishes removing the FDO / Windows tries to
+     * unload the driver (otherwise a transient open poisons the unload with
+     * STATUS_DRIVER_FAILED_PRIOR_UNLOAD until reboot). */
+    {
+        LARGE_INTEGER timeout;
+
+        timeout.QuadPart = -1000LL * 10000LL;   /* 1 s */
+        (void)KeWaitForSingleObject(&ext->OpenIdle, Executive, KernelMode,
+                                    FALSE, &timeout);
+    }
 
     link = Adapter->GetControlLinkName();
     if (link != NULL && link->Length > 0 && link->Buffer != NULL)
@@ -1202,6 +1338,8 @@ extern "C" NTSTATUS DriverEntry
     NTSTATUS ntStatus;
 
     EAD_DPF("DriverEntry\n");
+
+    KeInitializeSpinLock(&g_EadAdapterFdoLock);
 
     ntStatus = PcInitializeAdapterDriver(DriverObject,
                                          RegistryPath,
@@ -1679,6 +1817,11 @@ NTSTATUS CAdapterCommon::Init(_In_ PDEVICE_OBJECT DeviceObject,
     KeInitializeEvent(&m_AvrcpIdle, NotificationEvent, TRUE);
     m_NotifyRefs = 0;
     KeInitializeEvent(&m_NotifyIdle, NotificationEvent, TRUE);
+    m_LinkConnected = 1;        /* optimistic until the session polls ACL mode */
+    m_LinkNotifyContext = NULL;
+    m_LinkNotify = NULL;
+    m_LinkRefs = 0;
+    KeInitializeEvent(&m_LinkIdle, NotificationEvent, TRUE);
 
     return STATUS_SUCCESS;
 }
@@ -1789,6 +1932,16 @@ NTSTATUS CAdapterCommon::StartBluetooth(_In_ PDEVICE_OBJECT Pdo)
         }
     }
     return STATUS_SUCCESS;
+}
+
+void CAdapterCommon::StopVhf()
+{
+    PAGED_CODE();
+
+    if (m_Vhf.Handle != NULL)
+    {
+        EadVhfStop(&m_Vhf);
+    }
 }
 
 void CAdapterCommon::StopBluetooth()
@@ -2142,6 +2295,70 @@ void CAdapterCommon::NotifyVolumeChanged()
         m_VolumeNotifyCount++;
         if (m_NotifyRefs > 0 && --m_NotifyRefs == 0) {
             KeSetEvent(&m_NotifyIdle, IO_NO_INCREMENT, FALSE);
+        }
+        KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+    }
+}
+
+void CAdapterCommon::RegisterLinkNotify(_In_opt_ PVOID Context,
+                                        _In_opt_ PFN_EAD_LINK_NOTIFY Notify)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    m_LinkNotifyContext = NULL;
+    m_LinkNotify = NULL;
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+    KeWaitForSingleObject(&m_LinkIdle, Executive, KernelMode, FALSE, NULL);
+
+    if (Notify != NULL) {
+        KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+        m_LinkNotifyContext = Context;
+        m_LinkNotify = Notify;
+        KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+    }
+}
+
+void CAdapterCommon::UnregisterLinkNotify(_In_opt_ PVOID Context)
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    if (m_LinkNotifyContext == Context) {
+        m_LinkNotifyContext = NULL;
+        m_LinkNotify = NULL;
+    }
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+    KeWaitForSingleObject(&m_LinkIdle, Executive, KernelMode, FALSE, NULL);
+}
+
+void CAdapterCommon::SetLinkConnected(_In_ BOOLEAN Connected)
+{
+    KIRQL oldIrql;
+    LONG want = Connected ? 1 : 0;
+    BOOLEAN changed = FALSE;
+    PVOID context = NULL;
+    PFN_EAD_LINK_NOTIFY notify = NULL;
+
+    KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+    if (m_LinkConnected != want) {
+        m_LinkConnected = want;
+        changed = TRUE;
+        context = m_LinkNotifyContext;
+        notify = m_LinkNotify;
+        if (notify != NULL) {
+            m_LinkRefs++;
+            KeClearEvent(&m_LinkIdle);
+        }
+    }
+    KeReleaseSpinLock(&m_VolumeLock, oldIrql);
+
+    if (notify != NULL) {
+        notify(context, Connected);
+
+        KeAcquireSpinLock(&m_VolumeLock, &oldIrql);
+        if (m_LinkRefs > 0 && --m_LinkRefs == 0) {
+            KeSetEvent(&m_LinkIdle, IO_NO_INCREMENT, FALSE);
         }
         KeReleaseSpinLock(&m_VolumeLock, oldIrql);
     }

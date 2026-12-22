@@ -115,8 +115,10 @@ CMiniportTopology::~CMiniportTopology()
 
     if (m_pAdapter != NULL) {
         m_pAdapter->UnregisterVolumeNotify(this);
+        m_pAdapter->UnregisterLinkNotify(this);
     }
     EAD_SAFE_RELEASE(m_pPortEvents);
+    EAD_SAFE_RELEASE(m_pAdapterCommon);
 }
 
 NTSTATUS CMiniportTopology::Init
@@ -129,12 +131,17 @@ NTSTATUS CMiniportTopology::Init
     UNREFERENCED_PARAMETER(ResourceList);
     PAGED_CODE();
 
+
     if (UnknownAdapter == NULL || Port == NULL)
     {
         return STATUS_INVALID_PARAMETER;
     }
 
-    m_pAdapterCommon = UnknownAdapter;      /* weak reference */
+    /* Strong reference: the jack/volume notify thunks and destructor reach
+     * the adapter common, and the FDO remove path releases its own reference
+     * before PortCls tears the topology subdevice down. */
+    m_pAdapterCommon = UnknownAdapter;
+    m_pAdapterCommon->AddRef();
     /* PortCls hands us the adapter common's non-delegating IUnknown, whose
      * address equals the CAdapterCommon object; the static_cast relies on
      * that PortCls convention (see PcNewAdapterCommon / InstallSubdevice). */
@@ -145,6 +152,7 @@ NTSTATUS CMiniportTopology::Init
     if (NT_SUCCESS(Port->QueryInterface(IID_IPortEvents,
                                         (PVOID *)&m_pPortEvents))) {
         m_pAdapter->RegisterVolumeNotify(this, VolumeNotifyThunk);
+        m_pAdapter->RegisterLinkNotify(this, LinkNotifyThunk);
         m_pAdapter->NoteTopoPortEvents(TRUE);
     } else {
         m_pAdapter->NoteTopoPortEvents(FALSE);
@@ -166,6 +174,20 @@ VOID CMiniportTopology::VolumeNotifyThunk(_In_opt_ PVOID Context)
     self->m_pPortEvents->GenerateEventList(
         const_cast<GUID *>(&KSEVENTSETID_AudioControlChange),
         KSEVENT_CONTROL_CHANGE, FALSE, 0, TRUE, EAD_NODE_TOPO_MUTE);
+}
+
+VOID CMiniportTopology::LinkNotifyThunk(_In_opt_ PVOID Context,
+                                        _In_ BOOLEAN Connected)
+{
+    CMiniportTopology *self = (CMiniportTopology *)Context;
+
+    UNREFERENCED_PARAMETER(Connected);
+    if (self == NULL || self->m_pPortEvents == NULL) {
+        return;
+    }
+    self->m_pPortEvents->GenerateEventList(
+        const_cast<GUID *>(&KSEVENTSETID_PinCapsChange),
+        KSEVENT_PINCAPS_JACKINFOCHANGE, TRUE, EAD_PIN_TOPO_LINEOUT, FALSE, 0);
 }
 
 NTSTATUS CMiniportTopology::VolumePropertyHandler(
@@ -268,6 +290,148 @@ NTSTATUS CMiniportTopology::ControlChangeEventHandler(
     return STATUS_SUCCESS;
 }
 
+/* Filter-level KSPROPSETID_Jack handlers.  Windows queries the line-out
+ * pin's KSJACK_DESCRIPTION and treats IsConnected=FALSE as "unplugged";
+ * KSEVENT_PINCAPS_JACKINFOCHANGE wakes the audio service when the Bluetooth
+ * ACL link appears/disappears. */
+static ULONG EadTopoJackPinId(_In_ PPCPROPERTY_REQUEST Request)
+{
+    if (Request == NULL || Request->Instance == NULL) {
+        return (ULONG)-1;
+    }
+    /* Standard KSP_PIN instance; accept a bare PinId too (PortCls has used
+     * both shapes for filter-level properties). */
+    if (Request->InstanceSize >= sizeof(KSP_PIN)) {
+        return ((PKSP_PIN)Request->Instance)->PinId;
+    }
+    if (Request->InstanceSize >= sizeof(ULONG)) {
+        return *(PULONG)Request->Instance;
+    }
+    return (ULONG)-1;
+}
+
+static NTSTATUS EadTopoJackBasicSupport(_In_ PPCPROPERTY_REQUEST Request)
+{
+    if (Request->ValueSize == 0) {
+        Request->ValueSize = sizeof(KSPROPERTY_DESCRIPTION);
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if (Request->ValueSize < sizeof(KSPROPERTY_DESCRIPTION) ||
+        Request->Value == NULL) {
+        Request->ValueSize = 0;
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+    {
+        PKSPROPERTY_DESCRIPTION desc =
+            (PKSPROPERTY_DESCRIPTION)Request->Value;
+
+        desc->AccessFlags = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT;
+        desc->DescriptionSize = sizeof(KSPROPERTY_DESCRIPTION);
+        desc->PropTypeSet.Set = KSPROPTYPESETID_General;
+        desc->PropTypeSet.Id = VT_ILLEGAL;
+        desc->PropTypeSet.Flags = 0;
+        desc->MembersListCount = 0;
+        desc->Reserved = 0;
+        Request->ValueSize = sizeof(KSPROPERTY_DESCRIPTION);
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS CMiniportTopology::JackPropertyHandler(
+    _In_ PPCPROPERTY_REQUEST PropertyRequest,
+    _In_ BOOLEAN Description2)
+{
+    ULONG pinId;
+
+    if (PropertyRequest == NULL || m_pAdapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (PropertyRequest->Verb & KSPROPERTY_TYPE_BASICSUPPORT) {
+        return EadTopoJackBasicSupport(PropertyRequest);
+    }
+    if (!(PropertyRequest->Verb & KSPROPERTY_TYPE_GET)) {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    pinId = EadTopoJackPinId(PropertyRequest);
+    if (pinId != EAD_PIN_TOPO_LINEOUT) {
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+    {
+        ULONG cbNeeded = sizeof(KSMULTIPLE_ITEM) +
+                         (Description2 ? sizeof(KSJACK_DESCRIPTION2)
+                                       : sizeof(KSJACK_DESCRIPTION));
+
+        if (PropertyRequest->ValueSize == 0) {
+            PropertyRequest->ValueSize = cbNeeded;
+            return STATUS_BUFFER_OVERFLOW;
+        }
+        if (PropertyRequest->ValueSize < cbNeeded ||
+            PropertyRequest->Value == NULL) {
+            PropertyRequest->ValueSize = 0;
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        {
+            PKSMULTIPLE_ITEM item = (PKSMULTIPLE_ITEM)PropertyRequest->Value;
+
+            item->Size = cbNeeded;
+            item->Count = 1;
+            if (Description2) {
+                PKSJACK_DESCRIPTION2 desc =
+                    (PKSJACK_DESCRIPTION2)(item + 1);
+
+                RtlZeroMemory(desc, sizeof(*desc));
+                desc->DeviceStateInfo = 0;
+                desc->JackCapabilities = JACKDESC2_PRESENCE_DETECT_CAPABILITY;
+            } else {
+                PKSJACK_DESCRIPTION desc =
+                    (PKSJACK_DESCRIPTION)(item + 1);
+
+                RtlZeroMemory(desc, sizeof(*desc));
+                desc->ChannelMapping = KSAUDIO_SPEAKER_STEREO;
+                desc->Color = 0;
+                desc->ConnectionType = eConnTypeOtherDigital;
+                desc->GeoLocation = eGeoLocBottom;
+                desc->GenLocation = eGenLocPrimaryBox;
+                desc->PortConnection = ePortConnJack;
+                desc->IsConnected =
+                    m_pAdapter->IsLinkConnected() ? TRUE : FALSE;
+            }
+        }
+        PropertyRequest->ValueSize = cbNeeded;
+    }
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS CMiniportTopology::FilterPropertyHandler(
+    _In_ PPCPROPERTY_REQUEST PropertyRequest)
+{
+    if (PropertyRequest == NULL ||
+        PropertyRequest->PropertyItem == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    switch (PropertyRequest->PropertyItem->Id) {
+    case KSPROPERTY_JACK_DESCRIPTION:
+        return JackPropertyHandler(PropertyRequest, FALSE);
+    case KSPROPERTY_JACK_DESCRIPTION2:
+        return JackPropertyHandler(PropertyRequest, TRUE);
+    default:
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+}
+
+NTSTATUS CMiniportTopology::JackInfoEventHandler(
+    _In_ PPCEVENT_REQUEST EventRequest)
+{
+    if (EventRequest == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (EventRequest->Verb == PCEVENT_VERB_ADD &&
+        m_pPortEvents != NULL) {
+        m_pPortEvents->AddEventToEventList(EventRequest->EventEntry);
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS EadTopoVolumePropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest)
 {
     CMiniportTopology *self;
@@ -299,6 +463,28 @@ NTSTATUS EadTopoControlChangeEventHandler(_In_ PPCEVENT_REQUEST EventRequest)
     }
     self = reinterpret_cast<CMiniportTopology *>(EventRequest->MajorTarget);
     return self->ControlChangeEventHandler(EventRequest);
+}
+
+NTSTATUS EadTopoFilterPropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest)
+{
+    CMiniportTopology *self;
+
+    if (PropertyRequest == NULL || PropertyRequest->MajorTarget == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    self = reinterpret_cast<CMiniportTopology *>(PropertyRequest->MajorTarget);
+    return self->FilterPropertyHandler(PropertyRequest);
+}
+
+NTSTATUS EadTopoJackInfoEventHandler(_In_ PPCEVENT_REQUEST EventRequest)
+{
+    CMiniportTopology *self;
+
+    if (EventRequest == NULL || EventRequest->MajorTarget == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    self = reinterpret_cast<CMiniportTopology *>(EventRequest->MajorTarget);
+    return self->JackInfoEventHandler(EventRequest);
 }
 
 STDMETHODIMP_(NTSTATUS) CMiniportTopology::GetDescription

@@ -31,6 +31,12 @@ typedef struct _EAD_STUB_DEVICE_EXTENSION
  * miniport (which owns the PortCls event list).  Called at PASSIVE_LEVEL. */
 typedef VOID (*PFN_EAD_VOLUME_NOTIFY)(_In_opt_ PVOID Context);
 
+/* Bluetooth link (ACL) presence notification to the topology miniport so the
+ * endpoint jack-description IsConnected follows the headset connection.
+ * Called at PASSIVE_LEVEL. */
+typedef VOID (*PFN_EAD_LINK_NOTIFY)(_In_opt_ PVOID Context,
+                                    _In_ BOOLEAN Connected);
+
 /* AVRCP absolute volume sentinel: headset volume not known yet. */
 #define EAD_AVRCP_VOLUME_UNKNOWN 0xFFu
 
@@ -89,6 +95,11 @@ public:
      * (idempotent). */
     void StopBluetooth();
 
+    /* Stops only the VHF media-key child device (part of StopBluetooth).
+     * The remove path calls it before PortCls deletes the parent FDO so VHF
+     * does not keep a reference to a device object being torn down. */
+    void StopVhf();
+
     PDEVICE_OBJECT GetDeviceObject(void)
     {
         return m_pDeviceObject;
@@ -125,6 +136,13 @@ public:
                                _In_opt_ PFN_EAD_VOLUME_NOTIFY Notify);
     void  UnregisterVolumeNotify(_In_opt_ PVOID Context);
     void  NotifyVolumeChanged();
+    /* Bluetooth link presence (from BRB_ACL_GET_MODE in the A2DP session
+     * thread) for the topology jack-description IsConnected state. */
+    void  RegisterLinkNotify(_In_opt_ PVOID Context,
+                             _In_opt_ PFN_EAD_LINK_NOTIFY Notify);
+    void  UnregisterLinkNotify(_In_opt_ PVOID Context);
+    void  SetLinkConnected(_In_ BOOLEAN Connected);
+    BOOLEAN IsLinkConnected() const { return m_LinkConnected != 0; }
     ULONG GetEndpointAvrcpVolume();
     void  SendMediaKey(_In_ UCHAR Opcode, _In_ BOOLEAN Release);
     /* Diagnostic counters for EAD_STATUS (loose reads are fine). */
@@ -215,6 +233,13 @@ private:
     KEVENT              m_AvrcpIdle;
     volatile LONG       m_NotifyRefs;
     KEVENT              m_NotifyIdle;
+
+    /* Link/jack presence state, registered by the topology miniport. */
+    volatile LONG       m_LinkConnected;
+    PVOID               m_LinkNotifyContext;
+    PFN_EAD_LINK_NOTIFY m_LinkNotify;
+    volatile LONG       m_LinkRefs;
+    KEVENT              m_LinkIdle;
 };
 
 /* Control device lifecycle (Adapter.cpp).  Each adapter instance creates its

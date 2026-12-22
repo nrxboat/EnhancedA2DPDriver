@@ -465,6 +465,7 @@ CA2dpSession::CA2dpSession()
     m_RxCount = 0;
     m_LastRxSignal = 0;
     m_LastRxType = 0;
+    m_LastLinkPoll = 0;
     RtlZeroMemory(m_Rx, sizeof(m_Rx));
 }
 
@@ -666,7 +667,7 @@ void CA2dpSession::Stop()
      * (a dead link, a stuck stack).  Cancel it so removal cannot hang; the
      * submitter then returns with STATUS_CANCELLED. */
     if (m_Transport != NULL) {
-        m_Transport->CancelPending();
+        m_Transport->CancelPendingOnce();
     }
 
     KeWaitForSingleObject(m_Thread, Executive, KernelMode, FALSE, NULL);
@@ -787,6 +788,7 @@ void CA2dpSession::Run()
                 LARGE_INTEGER interval;
                 ULONGLONG     elapsedMs;
 
+                PollLink();
                 if (Stopping() || m_AudioActive <= 0) {
                     break;
                 }
@@ -1047,6 +1049,8 @@ void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut,
         uint8_t         signal = 0;
         uint8_t         tl = 0;
         avdtp_msg_type_t type = AVDTP_MSG_COMMAND;
+
+        PollLink();
 
         /* The KS stream format changed under an established stream (for
          * example the user picked a new format in Sound settings): close it
@@ -1314,6 +1318,7 @@ BOOLEAN CA2dpSession::WaitForAudio()
         PVOID         objects[2];
         NTSTATUS      status;
 
+        PollLink();
         if (Stopping()) {
             return FALSE;
         }
@@ -1328,6 +1333,45 @@ BOOLEAN CA2dpSession::WaitForAudio()
         if (status == STATUS_WAIT_0) {
             return FALSE;
         }
+    }
+}
+
+/* Poll the Bluetooth baseband ACL mode (BRB_ACL_GET_MODE) about once a
+ * second and publish it to the topology miniport, whose jack-description
+ * IsConnected lets Windows mark the endpoint unplugged when the headset is
+ * powered off / out of range.  Runs on the session thread only, so the
+ * transport Initialize fallback does not race RunOnce's Initialize. */
+void CA2dpSession::PollLink()
+{
+    ULONGLONG now;
+    BTH_ADDR peer = 0;
+    ACL_MODE mode = ACL_DISCONNECTED;
+    NTSTATUS status;
+
+    now = KeQueryInterruptTime();
+    if (m_LastLinkPoll != 0 && now - m_LastLinkPoll < 10000000ULL) {
+        return;
+    }
+    m_LastLinkPoll = now;
+    if (m_Transport == NULL || m_Adapter == NULL) {
+        return;
+    }
+    if (!m_Transport->IsReady()) {
+        if (!NT_SUCCESS(m_Transport->Initialize(m_Fdo, m_Pdo))) {
+            return;
+        }
+    }
+    if (!NT_SUCCESS(m_Transport->GetPeerAddress(&peer)) || peer == 0) {
+        return;
+    }
+    status = m_Transport->GetAclMode(peer, &mode, 200);
+    if (NT_SUCCESS(status)) {
+        m_Adapter->SetLinkConnected(mode != ACL_DISCONNECTED);
+    } else if (status == STATUS_DEVICE_NOT_CONNECTED ||
+               status == STATUS_CONNECTION_DISCONNECTED ||
+               status == STATUS_DEVICE_NOT_READY ||
+               status == STATUS_INVALID_DEVICE_STATE) {
+        m_Adapter->SetLinkConnected(FALSE);
     }
 }
 
@@ -1365,6 +1409,9 @@ NTSTATUS CA2dpSession::OpenSignalling()
      * run (0xC000000D); reads still work on a bare channel (the session polls
      * with timeouts), so this keeps the bring-up moving and the diag records
      * which form the stack accepted. */
+    if (Stopping()) {
+        return STATUS_CANCELLED;
+    }
     handle = NULL;
     status = m_Transport->OpenChannel(AVDTP_PSM,
                                       m_Peer,
@@ -1412,6 +1459,9 @@ NTSTATUS CA2dpSession::OpenMedia()
         return status;
     }
 
+    if (Stopping()) {
+        return STATUS_CANCELLED;
+    }
     handle = NULL;
     status = m_Transport->OpenChannel(AVDTP_PSM,
                                       m_Peer,

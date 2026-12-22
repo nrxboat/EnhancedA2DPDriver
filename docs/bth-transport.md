@@ -143,3 +143,25 @@ session retries with the *minimal* legal BRB (no configuration block, no
 callbacks, no reference object) and records the variant in `M2Info1` at stage 5.
 Reads work on a bare channel (the session polls with timeouts), so a successful
 fallback still streams; it only loses the disconnect indication.
+
+## Teardown: do not cancel the channel-close BRBs (0.1.0.82)
+
+`BRB_L2CA_OPEN_CHANNEL` takes a `ReferenceObject` (`bthddi.h`: "Object to be
+passed to ObReferenceObject, ObDereferenceObject"; required when a callback is
+requested — we pass `m_Fdo`).  While an L2CAP channel is open, BTHPORT therefore
+holds a reference on the adapter FDO.  That reference is released when the
+channel is closed/deleted, so the close BRBs must actually reach the port.
+
+`CA2dpBthTransport::CancelPending()` is sticky (`m_CancelAll = TRUE`).  Calling
+it from `Stop()` before the session thread reaches its teardown meant every
+`BRB_L2CA_CLOSE_CHANNEL` (and AVRCP close/unregister) submitted afterwards was
+cancelled immediately by `SubmitBrb`, leaving the channels open and the FDO
+reference held; unloading the driver then failed with
+`STATUS_DRIVER_FAILED_PRIOR_UNLOAD` (0xC000038E) and the node could not reload
+until reboot.
+
+Use `CancelPendingOnce()` on the teardown path instead: it cancels BRBs that
+are already in flight (to unblock the session thread) but leaves the sticky
+flag clear so the subsequent AVDTP CLOSE / L2CAP close / server-unregister BRBs
+complete.  Guard fallback opens with `Stopping()` so a cancelled first open
+does not start a fresh 20 s attempt during teardown.

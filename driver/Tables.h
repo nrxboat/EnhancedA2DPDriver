@@ -208,6 +208,8 @@ static PCFILTER_DESCRIPTOR g_EadWaveFilterDescriptor =
 NTSTATUS EadTopoVolumePropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest);
 NTSTATUS EadTopoMutePropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest);
 NTSTATUS EadTopoControlChangeEventHandler(_In_ PPCEVENT_REQUEST EventRequest);
+NTSTATUS EadTopoFilterPropertyHandler(_In_ PPCPROPERTY_REQUEST PropertyRequest);
+NTSTATUS EadTopoJackInfoEventHandler(_In_ PPCEVENT_REQUEST EventRequest);
 
 static PCPROPERTY_ITEM g_EadTopoVolumeProperties[] =
 {
@@ -334,10 +336,51 @@ static PCCONNECTION_DESCRIPTOR g_EadTopoConnections[] =
     { EAD_NODE_TOPO_MUTE, 0, PCFILTER_NODE, EAD_PIN_TOPO_LINEOUT }
 };
 
+/* Filter-level jack description: Windows uses IsConnected (and the
+ * PINCAPS_JACKINFOCHANGE event) to mark the endpoint unplugged while the
+ * Bluetooth link is down. */
+static PCPROPERTY_ITEM g_EadTopoFilterProperties[] =
+{
+    {
+        &KSPROPSETID_Jack,
+        KSPROPERTY_JACK_DESCRIPTION,
+        KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT,
+        EadTopoFilterPropertyHandler
+    },
+    {
+        &KSPROPSETID_Jack,
+        KSPROPERTY_JACK_DESCRIPTION2,
+        KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT,
+        EadTopoFilterPropertyHandler
+    }
+};
+
+static PCEVENT_ITEM g_EadTopoFilterEvents[] =
+{
+    {
+        &KSEVENTSETID_PinCapsChange,
+        KSEVENT_PINCAPS_JACKINFOCHANGE,
+        KSEVENT_TYPE_ENABLE | KSEVENT_TYPE_BASICSUPPORT,
+        EadTopoJackInfoEventHandler
+    }
+};
+
+static const PCAUTOMATION_TABLE g_EadTopoFilterAutomation =
+{
+    sizeof(PCPROPERTY_ITEM),
+    SIZEOF_ARRAY(g_EadTopoFilterProperties),
+    (const PCPROPERTY_ITEM *)g_EadTopoFilterProperties,
+    0, 0, NULL,
+    sizeof(PCEVENT_ITEM),
+    SIZEOF_ARRAY(g_EadTopoFilterEvents),
+    (const PCEVENT_ITEM *)g_EadTopoFilterEvents,
+    0
+};
+
 static PCFILTER_DESCRIPTOR g_EadTopoFilterDescriptor =
 {
     0,
-    NULL,
+    &g_EadTopoFilterAutomation,
     sizeof(PCPIN_DESCRIPTOR),
     SIZEOF_ARRAY(g_EadTopoPins),
     g_EadTopoPins,

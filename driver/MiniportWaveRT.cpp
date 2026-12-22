@@ -20,6 +20,7 @@
  *===========================================================================*/
 
 #include "MiniportWaveRT.h"
+#include "Adapter.h"
 #include "Tables.h"
 #include "AudioPump.h"
 #include "BthDiag.h"
@@ -94,6 +95,7 @@ NTSTATUS CMiniportWaveRTStream::Init
 
     NTSTATUS        ntStatus = STATUS_SUCCESS;
     PWAVEFORMATEX   pWf;
+
 
     if (Miniport == NULL || PortStream == NULL || DataFormat == NULL)
     {
@@ -776,6 +778,7 @@ NTSTATUS CMiniportWaveRT::Init
     UNREFERENCED_PARAMETER(ResourceList);
     UNREFERENCED_PARAMETER(Port);
     PAGED_CODE();
+
 
     if (UnknownAdapter == NULL)
     {

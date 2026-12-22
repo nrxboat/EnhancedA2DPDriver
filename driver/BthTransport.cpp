@@ -298,6 +298,20 @@ NTSTATUS CA2dpBthTransport::SubmitBrb(_In_ PBRB Brb, _In_ ULONG TimeoutMs,
     return status;
 }
 
+void CA2dpBthTransport::CancelPendingOnce()
+{
+    KIRQL oldIrql;
+    ULONG i;
+
+    KeAcquireSpinLock(&m_PendingLock, &oldIrql);
+    for (i = 0; i < EAD_MAX_PENDING_BRBS; i++) {
+        if (m_PendingIrps[i] != NULL) {
+            (void)IoCancelIrp(m_PendingIrps[i]);
+        }
+    }
+    KeReleaseSpinLock(&m_PendingLock, oldIrql);
+}
+
 void CA2dpBthTransport::CancelPending()
 {
     KIRQL oldIrql;
@@ -479,6 +493,36 @@ NTSTATUS CA2dpBthTransport::EnterActiveMode(_In_ BTH_ADDR Peer)
 
     brb->BrbAclEnterActiveMode.BtAddress = Peer;
     status = SubmitBrb(brb, EAD_BRB_OPEN_TIMEOUT_MS);
+
+    m_Interface.BthFreeBrb(brb);
+    return status;
+}
+
+NTSTATUS CA2dpBthTransport::GetAclMode(_In_ BTH_ADDR Peer,
+                                       _Out_ ACL_MODE *Mode,
+                                       _In_ ULONG TimeoutMs)
+{
+    PBRB        brb;
+    NTSTATUS    status;
+
+    if (Mode != NULL) {
+        *Mode = ACL_DISCONNECTED;
+    }
+    if (!m_InterfaceReady || Mode == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    brb = m_Interface.BthAllocateBrb(BRB_ACL_GET_MODE, EAD_POOLTAG);
+    if (brb == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    brb->BrbAclGetMode.BtAddress = Peer;
+    brb->BrbAclGetMode.AclMode = ACL_DISCONNECTED;
+    status = SubmitBrb(brb, TimeoutMs);
+    if (NT_SUCCESS(status)) {
+        *Mode = brb->BrbAclGetMode.AclMode;
+    }
 
     m_Interface.BthFreeBrb(brb);
     return status;

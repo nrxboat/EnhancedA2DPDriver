@@ -186,6 +186,7 @@ private:
 
     BOOLEAN  Stopping() const { return m_Stop != 0; }
     BOOLEAN  WaitForAudio();
+    void     PollLink();
 
     CA2dpBthTransport   *m_Transport;
     PDEVICE_OBJECT       m_Fdo;
@@ -241,6 +242,7 @@ private:
                                          * channel while streaming */
     ULONG                m_LastRxSignal;
     ULONG                m_LastRxType;
+    ULONGLONG            m_LastLinkPoll;
 
     uint8_t              m_Rx[1024];    /* signalling reassembly / PDU buffer */
 };

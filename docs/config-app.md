@@ -92,6 +92,9 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
   未收到时为 0）。播放中 PCM 格式变化时驱动优先用 `RECONFIGURE` 在同一编解码器上
   切换，应用提示会显示“PCM x Hz 按 N:1 抽取到 y Hz”及耳机报告延迟。
 - 驱动当前配置：`PreferredCodec`、`LdacEqmidConfig`、`LhdcQualityConfig`、`TestTone`。
+- 连接状态（0.1.0.71+）：`LinkConnected`（1 = `BRB_ACL_GET_MODE` 报告 ACL 已连接，0 = 断开）。
+  `EAD_STATUS` 因此从 196 字节增至 200 字节；`EadNative.GetStatus` 用 512 字节缓冲区读取并只
+  拷贝当前已知前缀，旧应用/旧驱动组合仍可工作。
 - 泵/编码器：`PumpConfigured`、`EncoderCodec`、`BitrateKbps`、`LdacEqmidInUse`、
   `LhdcQualityInUse`、`Frames`、`PacketsSent`、`PacketsFailed`、`FramesPerSec`、
   `MaxLagMs`、`Resyncs`、`SendMaxUs`、`SendAvgUs`、`WakesPerSec`、`ConfigStatus`

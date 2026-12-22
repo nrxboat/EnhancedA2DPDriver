@@ -131,7 +131,7 @@ void CAvrcpSession::Stop()
     InterlockedExchange(&m_Stop, 1);
     KeSetEvent(&m_StopEvent, IO_NO_INCREMENT, FALSE);
     if (m_Transport != NULL) {
-        m_Transport->CancelPending();
+        m_Transport->CancelPendingOnce();
     }
     KeWaitForSingleObject(m_Thread, Executive, KernelMode, FALSE, NULL);
     ObDereferenceObject(m_Thread);
@@ -498,6 +498,10 @@ void CAvrcpSession::Run()
                 }
             }
             SleepMs(20);
+        }
+
+        if (Stopping()) {
+            continue;
         }
 
         if (handle == NULL) {

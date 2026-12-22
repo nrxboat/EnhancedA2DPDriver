@@ -828,3 +828,58 @@ cause.
   `sendAvg≈305 µs`.  192 kHz/24-bit at fixed 400 kbps also sounds normal.
   The build is release `0.1.0.70` (unit tests and `/analyze` clean modulo WDK
   header warnings).
+
+### 0.1.0.71–0.1.0.83: link presence, endpoint unplug, and driver unload fix
+
+**Symptoms (2026-12-22):** after powering W820NB off/on, Windows still showed
+the EAD audio device; after reconnecting it showed as connected but had no
+audio device/no sound.  Toggling Bluetooth off→on while audio had been used
+left the driver stopped with all six `BTHENUM` nodes in
+`CM_PROB_DRIVER_FAILED_PRIOR_UNLOAD` (Kernel-PnP event 219, status
+`0xC000038E`) until reboot.
+
+- **Endpoint presence follows the Bluetooth link (0.1.0.71+).**
+  `CA2dpSession::PollLink` polls `BRB_ACL_GET_MODE` (throttled to 1 s, called
+  from `WaitForAudio`, the idle loop and the retry back-off), and
+  `CAdapterCommon::SetLinkConnected` notifies the topology miniport.
+  `CMiniportTopology` implements the standard Jack properties
+  (`KSPROPSETID_Jack` `KSPROPERTY_JACK_DESCRIPTION` /
+  `KSJACK_DESCRIPTION2` with `JACKDESC2_PRESENCE_DETECT_CAPABILITY`) and
+  raises `KSEVENT_PINCAPS_JACKINFOCHANGE`; `KSJACK_DESCRIPTION.IsConnected`
+  reflects the ACL state.  Windows Audio/EndpointBuilder therefore marks the
+  EAD render endpoint unplugged (未插入/消失) when the headset is switched off
+  or disconnects.  `EAD_STATUS` grew to 200 bytes with `LinkConnected` (196 B
+  earlier; old config apps keep working because `GetStatus` reads a 512-byte
+  buffer and copies the known prefix).
+- **PnP/teardown ordering (0.1.0.72–0.1.0.79).**  `PnpHandler` now identifies
+  adapter FDOs through a registry (`EadAdapterFdoRegister`) so it never treats
+  subdevice/stub device objects as adapters.  Cleanup runs on
+  `IRP_MN_REMOVE_DEVICE` only (`SURPRISE_REMOVAL`/`STOP_DEVICE` are forwarded
+  to PortCls untouched); VHF is stopped before PortCls deletes the FDO;
+  `PcDispatchIrp(REMOVE)` runs first so the pump/stream are gone, then
+  `StopBluetooth`, then the adapter common/control device are released.
+- **Root cause of `0xC000038E` while streaming (found 0.1.0.81 via reference
+  tracing, fixed 0.1.0.82/0.1.0.83).**  `CA2dpBthTransport::CancelPending()`
+  had a sticky `m_CancelAll = TRUE`.  When a Bluetooth radio-off/off→on
+  removed the device while an audio stream was active, `Stop()` set that flag
+  before the session thread reached its `done:` teardown, so the
+  `BRB_L2CA_CLOSE_CHANNEL` BRBs for the signalling/media channels (and the
+  AVRCP channel/server unregister) were cancelled immediately.  BTHPORT kept
+  the L2CAP channels alive, and each channel opened with callback/indications
+  holds a reference on its `ReferenceObject` — our adapter FDO (`m_Fdo`).
+  That lingering device-object reference kept the DriverObject alive, so the
+  next driver load failed with `STATUS_DRIVER_FAILED_PRIOR_UNLOAD` until
+  reboot.  No-stream removal happened to have no channels open, which is why
+  only playback/reconnect reproduced it.
+  **Fix:** `CA2dpBthTransport::CancelPendingOnce()` cancels only BRBs already
+  in flight without setting the sticky flag; `CA2dpSession::Stop()` and
+  `CAvrcpSession::Stop()` use it, and both guard channel-open fallbacks with
+  `Stopping()`.  Teardown close/unregister BRBs now complete normally (radio
+  off stops the driver in ~1.7 s).
+- **Hardware verification (W820NB, 0.1.0.83, 2026-12-22):** exclusive LDAC
+  48 kHz/24-bit playback active → Bluetooth off: `service=Stopped` in ~1.7 s;
+  Bluetooth on: `service=Running`, all 6 `BTHENUM` nodes `CM_PROB_NONE`, no
+  Kernel-PnP 219 events (`ev219=0`); W820NB reconnects and playback works
+  again (`stream=1 codec=2 rate=48000 fps=374 frames=1125 fail=0`).
+  No-stream off→on had already worked in 0.1.0.73; the fix closes the
+  active-stream case.  `/analyze` and builds are clean (WDK headers only).

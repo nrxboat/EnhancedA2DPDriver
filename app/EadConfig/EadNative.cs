@@ -6,7 +6,7 @@ using Microsoft.Win32.SafeHandles;
 namespace EadConfig;
 
 // Mirrors include/ead_ioctl.h.  All fields are 32-bit; keep the layout and
-// the sizes (48 / 196 / 148 / 12) in sync with test/ioctl_contract_test.c.
+// the sizes (48 / 200 / 148 / 12) in sync with test/ioctl_contract_test.c.
 [StructLayout(LayoutKind.Sequential)]
 internal struct EadConfigData
 {
@@ -74,6 +74,7 @@ internal struct EadStatusData
     public uint TopoPortEvents;   // 1 = topology miniport holds IPortEvents
     public uint VhfSubmits;       // HID reports submitted to VHF
     public uint VhfDrops;         // reports overwritten before submit
+    public uint LinkConnected;    // 1 = Bluetooth ACL link connected
 }
 
 [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

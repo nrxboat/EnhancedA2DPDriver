@@ -67,7 +67,7 @@ typedef struct _EAD_CONFIG {
 } EAD_CONFIG;
 
 typedef struct _EAD_STATUS {
-    ULONG Size;             /* sizeof(EAD_STATUS) = 196 */
+    ULONG Size;             /* sizeof(EAD_STATUS) = 200 */
     ULONG Version;          /* EAD_IOCTL_VERSION */
 
     /* AVDTP session */
@@ -122,6 +122,7 @@ typedef struct _EAD_STATUS {
     ULONG TopoPortEvents;   /* 1 = topology miniport holds IPortEvents (diagnostic) */
     ULONG VhfSubmits;       /* HID reports submitted to VHF (diagnostic) */
     ULONG VhfDrops;         /* reports overwritten before submit (diagnostic) */
+    ULONG LinkConnected;    /* 1 = Bluetooth ACL link connected (BRB_ACL_GET_MODE) */
 } EAD_STATUS;
 
 /* Set the headset's absolute volume through AVRCP (0..127). */
