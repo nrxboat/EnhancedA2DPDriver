@@ -1073,3 +1073,14 @@ Hands-Free endpoint when EAD failed to load after a Bluetooth off→on.
   deep TX queue (`m_TxFifoMaxDepth >= 12`) or mean send `>4 ms`, plus the
   frame-rate check; sticky downgrade after real congestion remains.
   0.1.0.114 is built/signed/staged; verification after reboot is pending.
+- **0.1.0.115 — no live LDAC eqmid switching at 96 kHz:** after the 0.1.0.114
+  diagnosis, the user still heard noise at 96 kHz even after the driver was
+  forced to fixed HQ (990 kbps); power-cycling the W820NB cleared it.  This
+  points to a mid-stream LDAC frame-size switch (ABR SQ→HQ/HQ→SQ or manual
+  `ldacBT_set_eqmid`) leaving the W820NB decoder in a bad state until the
+  stream is recreated.  Above 48 kHz, `RefreshLdacQuality` now defers all
+  quality changes to the next stream and `AbrTick` is a no-op (ABR initializes
+  and stays at HQ 990); `TryConfigure` selects HQ when ABR is requested at
+  96 kHz.  24/48 kHz ABR and manual live switching are unchanged.  0.1.0.115
+  is built/signed/staged (`oem116`); hardware verification after reboot is
+  pending.  At 48 kHz the old ABR live switch remained stable (0.1.0.27).

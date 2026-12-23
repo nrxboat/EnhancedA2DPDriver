@@ -847,6 +847,12 @@ BOOLEAN CAudioPump::TryConfigure()
         }
 
         rate = avdtp_ldac_sf_hz(ldac->sampling_freq);
+        /* At 96 kHz W820NB can get stuck decoding noise after a live LDAC
+         * eqmid/frame-size switch.  ABR therefore stays at HQ and quality
+         * changes are deferred to the next stream at >48 kHz. */
+        if (abr && rate > 48000u) {
+            eqmid = EAD_LDAC_EQ_HQ;
+        }
         channels = avdtp_ldac_channels(ldac->channel_mode);
         bitpool = eqmid;    /* M2PumpConfig's low byte carries the EQMID */
 
@@ -2071,6 +2077,28 @@ void CAudioPump::RefreshLdacQuality()
                    ? m_AdapterCommon->GetLdacEqmid()
                    : (ULONG)EAD_LDAC_EQ_HQ;
     }
+    if (want > EAD_LDAC_EQ_MQ) {
+        want = EAD_LDAC_EQ_HQ;
+    }
+
+    /* A live ldacBT_set_eqmid switch at 96 kHz can leave W820NB decoding
+     * noise until reconnect.  Defer every quality change to the next stream
+     * above 48 kHz (ABR also stays at HQ; see AbrTick). */
+    if (m_ConfiguredRate > 48000u) {
+        if (want == EAD_LDAC_EQ_ABR) {
+            if (!m_LdacAbr) {
+                m_LdacAbr = TRUE;
+                m_LdacAbrSticky = FALSE;
+                m_AbrHealthyWindows = 0;
+                m_AbrWarmup = 2;
+                m_AbrLastFailed = m_Failed;
+                m_AbrLastResyncs = m_Resyncs;
+            }
+        } else {
+            m_LdacAbr = FALSE;
+        }
+        return;
+    }
 
     if (want == EAD_LDAC_EQ_ABR) {
         if (!m_LdacAbr) {
@@ -2085,9 +2113,6 @@ void CAudioPump::RefreshLdacQuality()
         return;
     }
 
-    if (want > EAD_LDAC_EQ_MQ) {
-        want = EAD_LDAC_EQ_HQ;
-    }
     if (!m_LdacAbr && want == m_LdacEqmid) {
         return;
     }
@@ -2313,6 +2338,11 @@ void CAudioPump::AbrTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
 
     if (!m_EncoderReady || m_Codec != EAD_PUMP_CODEC_LDAC ||
         !m_LdacAbr || m_Ldac == NULL) {
+        return;
+    }
+    /* Live LDAC frame-size switching is unsafe at 96 kHz (W820NB decoder
+     * stays noisy until reconnect); ABR stays at HQ for the whole stream. */
+    if (m_ConfiguredRate > 48000u) {
         return;
     }
 
