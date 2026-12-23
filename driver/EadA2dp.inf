@@ -78,7 +78,8 @@ EadA2dp_CopyFiles = 13          ; 13 = "run from driver store"
 ;=============================================================================
 
 [Manufacturer]
-%ProviderName% = EadA2dp,NTamd64.10.0...16299,NTamd64.10.0...22000,NTarm64.10.0...16299,NTarm64.10.0...22000
+; x64 only: ARM64 is not built, tested, or supported for now.
+%ProviderName% = EadA2dp,NTamd64.10.0...16299,NTamd64.10.0...22000
 
 [EadA2dp.NTamd64.10.0...16299]
 %DeviceDescription% = EadA2dp10,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
@@ -86,16 +87,6 @@ EadA2dp_CopyFiles = 13          ; 13 = "run from driver store"
 %EadAvrcpIdleDescription% = EadA2dpIdle,BTHENUM\{0000110c-0000-1000-8000-00805f9b34fb}
 
 [EadA2dp.NTamd64.10.0...22000]
-%DeviceDescription% = EadA2dp11,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
-%EadAvrcpDescription% = EadA2dpAvrcp,BTHENUM\{0000110e-0000-1000-8000-00805f9b34fb}
-%EadAvrcpIdleDescription% = EadA2dpIdle,BTHENUM\{0000110c-0000-1000-8000-00805f9b34fb}
-
-[EadA2dp.NTarm64.10.0...16299]
-%DeviceDescription% = EadA2dp10,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
-%EadAvrcpDescription% = EadA2dpAvrcp,BTHENUM\{0000110e-0000-1000-8000-00805f9b34fb}
-%EadAvrcpIdleDescription% = EadA2dpIdle,BTHENUM\{0000110c-0000-1000-8000-00805f9b34fb}
-
-[EadA2dp.NTarm64.10.0...22000]
 %DeviceDescription% = EadA2dp11,BTHENUM\{0000110b-0000-1000-8000-00805f9b34fb}
 %EadAvrcpDescription% = EadA2dpAvrcp,BTHENUM\{0000110e-0000-1000-8000-00805f9b34fb}
 %EadAvrcpIdleDescription% = EadA2dpIdle,BTHENUM\{0000110c-0000-1000-8000-00805f9b34fb}

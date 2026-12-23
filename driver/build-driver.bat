@@ -11,6 +11,10 @@ rem ============================================================================
 setlocal
 
 set "VSDIR=C:\Program Files\Microsoft Visual Studio\18\Community"
+if not exist "%VSDIR%\Common7\Tools\VsDevCmd.bat" (
+  set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+  if exist "%VSWHERE%" for /f "usebackq tokens=*" %%I in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%I"
+)
 set "KITS=C:\Program Files (x86)\Windows Kits\10"
 set "INC=%KITS%\Include\10.0.26100.0"
 set "KMLIB=%KITS%\Lib\10.0.26100.0\km\x64"

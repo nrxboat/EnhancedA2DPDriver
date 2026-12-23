@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  user-mode-tests:
+    name: User-mode tests (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository and submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build and run user-mode tests
+        shell: cmd
+        run: test\run-all-tests.bat
+
+  app-build:
+    name: Config app build (WinUI 3)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Build EadConfig
+        shell: cmd
+        run: app\build-app.bat

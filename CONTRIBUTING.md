@@ -39,6 +39,11 @@ test\build-lhdc-test.bat
 测试驱动需要管理员权限、开启测试签名并信任本地测试证书；只在自己的测试机/虚拟机上做，
 不要引导普通用户长期关闭驱动签名强制或 Secure Boot。
 
+CI（`.github/workflows/ci.yml`）会在 `windows-latest` 上通过
+`test\run-all-tests.bat` 构建并运行全部用户态测试，以及 `app\build-app.bat` 构建配置
+应用；驱动构建（依赖 WDK）仍建议在本地执行 `driver\build-driver.bat` 与
+`driver\build-analyze.bat`。
+
 ## 3. 代码约定
 
 - **C/C++**：保持 `/W4` 警告干净（WDK 头文件警告除外）；内核代码不得在

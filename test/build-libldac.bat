@@ -2,6 +2,10 @@
 setlocal
 
 set "VSDIR=C:\Program Files\Microsoft Visual Studio\18\Community"
+if not exist "%VSDIR%\Common7\Tools\VsDevCmd.bat" (
+  set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+  if exist "%VSWHERE%" for /f "usebackq tokens=*" %%I in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSDIR=%%I"
+)
 for %%I in ("%~dp0..\third_party\libldac") do set "LDAC=%%~fI"
 set "OUT=%LDAC%\build"
 

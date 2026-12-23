@@ -33,7 +33,7 @@ EAD 是一个从公开规范独立实现的 Windows 蓝牙 **A2DP Source** 驱�
 
 | 项目 | 状态 |
 |---|---|
-| 平台 | Windows 11 x64（26100）已验证；Windows 10 未验证；ARM64 仅 INF 声明、未构建 |
+| 平台 | Windows 11 x64（26100）已验证；Windows 10 暂无条件测试；ARM64 暂不支持（x64-only，INF 已移除 ARM64 声明） |
 | 编码器 | SBC ✅、LDAC ✅、LHDC V5 ✅；AAC-LC / aptX / aptX LL / LC3 未实现 |
 | 端采样率/位深 | 16/24-bit × 44.1/48/96/192 kHz；整数 2..8 倍盒式抽取（LDAC 最高 96 kHz，LHDC 最高 192 kHz，SBC 最高 48 kHz） |
 | 已验证耳机 | EDIFIER W820NB 双金标版（LDAC/SBC）、OPPO Enco Free 4（LHDC V5/SBC） |
@@ -94,6 +94,7 @@ EnhancedA2dpDriver/
 ├─ THIRD_PARTY_NOTICES.md    第三方组件许可声明
 ├─ HANDOFF.md                交接记录（历史 + 当前状态）
 ├─ docs/                     设计/审核/里程碑文档（本文件为开发入口）
+├─ .github/workflows/ci.yml  CI：用户态测试 + 配置应用构建
 ├─ driver/
 │  ├─ EadA2dp.inf            设备节点绑定、服务、KS 接口、AVRCP stub
 │  ├─ Adapter.{h,cpp}        DriverEntry/PnP、CAdapterCommon、控制 IOCTL、音量桥
@@ -181,7 +182,9 @@ pwsh -File driver\sign-package.ps1   # 自签测试证书签 sys -> Inf2Cat -> �
 `docs/bth-transport.md`（连接/通道生命周期）、`docs/config-app.md`（应用）与
 `docs/avrcp-review-2026-12-21.md`（AVRCP）。截至 0.1.0.112：驱动
 `build-driver.bat`、`-diag`、`build-analyze.bat`、应用 `build-app.bat`（0 警告）与
-用户态测试均通过；仓库尚未配置 CI。
+用户态测试均通过。CI 配置见 `.github/workflows/ci.yml`（`windows-latest` 上运行
+`test/run-all-tests.bat` 并构建 `EadConfig` 应用；驱动本身需要本机 WDK，未纳入
+GitHub-hosted CI，仍需本地 `build-driver.bat` / `build-analyze.bat` 验证）。
 
 ---
 
@@ -193,8 +196,8 @@ pwsh -File driver\sign-package.ps1   # 自签测试证书签 sys -> Inf2Cat -> �
 - 未创建根 `LICENSE`；公开开源前需决定许可证并补充 `THIRD_PARTY_NOTICES.md`
   （libldac Apache-2.0、LHDC-V5-Encoder Apache-2.0 + KISS FFT BSD-3、sysvad MIT、
   Fluent 图标 MIT 等）以及 LHDC 商业授权评估。
-- 发布前仍需解决：Microsoft 生产签名/安装器、Windows 10/ARM64/更多设备测试、
-  AVRCP 标准缺口（`avrcp-review` §9）、根许可证与合规声明。
+- 发布前仍需解决：Microsoft 生产签名/安装器、根许可证与合规声明、更多耳机/系统测试
+  （Windows 10/其他耳机暂无条件验证）、AVRCP 标准缺口（`avrcp-review` §9）。
 
 ---
 
