@@ -2158,15 +2158,27 @@ void CAudioPump::PublishStatus()
     }
 
     RtlZeroMemory(&snapshot, sizeof(snapshot));
-    snapshot.Active = (m_Thread != NULL && m_StopFlag == 0) ? 1u : 0u;
-    snapshot.Configured = m_EncoderReady ? 1u : 0u;
-    snapshot.Codec = !m_EncoderReady
-                         ? EAD_CODEC_ID_NONE
-                         : (m_Codec == EAD_PUMP_CODEC_SBC)
-                               ? EAD_CODEC_ID_SBC
-                               : (m_Codec == EAD_PUMP_CODEC_LDAC)
-                                     ? EAD_CODEC_ID_LDAC
-                                     : EAD_CODEC_ID_LHDC;
+    {
+        BOOLEAN running = (m_Thread != NULL && m_StopFlag == 0) ? TRUE : FALSE;
+
+        snapshot.Active = running ? 1u : 0u;
+        snapshot.Configured = (running && m_EncoderReady) ? 1u : 0u;
+        snapshot.Codec = !running || !m_EncoderReady
+                             ? EAD_CODEC_ID_NONE
+                             : (m_Codec == EAD_PUMP_CODEC_SBC)
+                                   ? EAD_CODEC_ID_SBC
+                                   : (m_Codec == EAD_PUMP_CODEC_LDAC)
+                                         ? EAD_CODEC_ID_LDAC
+                                         : EAD_CODEC_ID_LHDC;
+        /* Per-second figures describe the pump while it is running; leaving
+         * the last window in the snapshot after STOP made the app claim a
+         * stream was still transferring with a stale frame rate. */
+        snapshot.FramesPerSec = running ? m_StatFramesPerSec : 0u;
+        snapshot.MaxLagMs = running ? m_StatMaxLagMs : 0u;
+        snapshot.SendMaxUs = running ? m_StatSendMaxUs : 0u;
+        snapshot.SendAvgUs = running ? m_StatSendAvgUs : 0u;
+        snapshot.WakesPerSec = running ? m_StatWakesPerSec : 0u;
+    }
     snapshot.SampleRate = m_ConfiguredRate;
     snapshot.Channels = m_ConfiguredChannels;
     snapshot.BitsPerSample = m_ConfiguredBits;
@@ -2179,12 +2191,7 @@ void CAudioPump::PublishStatus()
     snapshot.Frames = m_Frames;
     snapshot.PacketsSent = m_Sent;
     snapshot.PacketsFailed = m_Failed;
-    snapshot.FramesPerSec = m_StatFramesPerSec;
-    snapshot.MaxLagMs = m_StatMaxLagMs;
     snapshot.Resyncs = m_Resyncs;
-    snapshot.SendMaxUs = m_StatSendMaxUs;
-    snapshot.SendAvgUs = m_StatSendAvgUs;
-    snapshot.WakesPerSec = m_StatWakesPerSec;
 
     m_AdapterCommon->PublishPumpSnapshot(&snapshot);
 }

@@ -570,7 +570,8 @@ public sealed partial class MainWindow : Window
             DeviceEntry? active = entries.FirstOrDefault(e => e.Key == _activeDeviceKey);
             if (active == null)
             {
-                DeviceEntry chosen = entries.FirstOrDefault(e => e.Status.Streaming != 0)
+                DeviceEntry chosen = entries.FirstOrDefault(e => e.Status.PumpConfigured != 0)
+                                     ?? entries.FirstOrDefault(e => e.Status.Streaming != 0)
                                      ?? entries.OrderByDescending(e => e.Status.Attempts).First();
                 SelectDevice(chosen);
                 active = chosen;
@@ -764,10 +765,14 @@ public sealed partial class MainWindow : Window
 
     private void UpdateStatus(EadStatusData st)
     {
-        bool streaming = st.Streaming != 0;
-        StreamValue.Text = streaming ? "传输中" : "空闲";
-        StreamDot.Fill = streaming ? SuccessBrush() : NeutralBrush();
-        StreamBadge.Background = streaming ? SuccessBackgroundBrush() : NeutralBackgroundBrush();
+        bool streamOpen = st.Streaming != 0;
+        // Streaming only says the AVDTP stream is started; it stays open for
+        // five minutes after playback stops.  The pump snapshot distinguishes
+        // an idle established stream from audio actually being encoded.
+        bool active = streamOpen && st.PumpConfigured != 0;
+        StreamValue.Text = active ? "传输中" : streamOpen ? "流已建立" : "空闲";
+        StreamDot.Fill = active ? SuccessBrush() : NeutralBrush();
+        StreamBadge.Background = active ? SuccessBackgroundBrush() : NeutralBackgroundBrush();
 
         NegotiatedCodecValue.Text = CodecName(st.NegotiatedCodec);
 
@@ -788,19 +793,22 @@ public sealed partial class MainWindow : Window
         string rateText = st.SampleRate != 0
             ? (st.SampleRate / 1000.0).ToString("0.#", CultureInfo.InvariantCulture) + " kHz"
             : "";
-        if (st.EncoderCodec == 1)
+        // While the pump is idle the encoder codec is 0, but the established
+        // stream still has a negotiated codec/rate; show that instead of "—".
+        uint dispCodec = st.EncoderCodec != 0 ? st.EncoderCodec : st.NegotiatedCodec;
+        if (dispCodec == 1)
         {
             CodecFormatValue.Text = st.BitrateKbps != 0
                 ? $"SBC · {rateText} · 16-bit 编码（PCM {st.BitsPerSample}-bit 输入已转换）· {st.BitrateKbps} kbps"
                 : "—";
         }
-        else if (st.EncoderCodec == 2)
+        else if (dispCodec == 2)
         {
             CodecFormatValue.Text = st.BitrateKbps != 0
                 ? $"LDAC · {rateText} · PCM {st.BitsPerSample}-bit 输入 · {st.BitrateKbps} kbps"
                 : "—";
         }
-        else if (st.EncoderCodec == 3)
+        else if (dispCodec == 3)
         {
             CodecFormatValue.Text = st.BitrateKbps != 0
                 ? $"LHDC V5 · {rateText} · PCM {st.BitsPerSample}-bit 输入 · {st.BitrateKbps} kbps"
@@ -845,16 +853,21 @@ public sealed partial class MainWindow : Window
             : "";
         uint pcmRate = st.StreamRate != 0 ? st.StreamRate : st.SampleRate;
 
-        if (st.Streaming == 0 && st.StreamRate != 0 && st.Attempts > 0 &&
+        if (!streamOpen && st.StreamRate != 0 && st.Attempts > 0 &&
             st.ConfigStatus != 0)
         {
             SetStreamHint(InfoBarSeverity.Error,
                 $"当前 PCM 格式 {st.StreamRate} Hz / {st.StreamBits} bit 与耳机未能协商出可用编码器（LHDC 最高 192 kHz，LDAC 最高 96 kHz，SBC 仅 44.1/48 kHz 编码；高采样率 PCM 会按整数抽取到编码采样率）。");
         }
-        else if (st.Streaming == 0)
+        else if (!streamOpen)
         {
             SetStreamHint(InfoBarSeverity.Informational,
                 "当前没有活动的 AVDTP 流：播放任意音频时会自动建立流并协商编码器。");
+        }
+        else if (!active)
+        {
+            SetStreamHint(InfoBarSeverity.Informational,
+                "AVDTP 流已建立，编码器当前空闲：开始播放音频后会自动编码并发送。");
         }
         else if (st.NegotiatedCodec == 2)
         {
@@ -877,7 +890,7 @@ public sealed partial class MainWindow : Window
         }
 
         FpsValue.Text = st.FramesPerSec != 0 ? $"{st.FramesPerSec} 帧/秒" : "—";
-        LagValue.Text = streaming ? $"{st.MaxLagMs} ms" : "—";
+        LagValue.Text = active ? $"{st.MaxLagMs} ms" : "—";
         ResyncValue.Text = st.Resyncs.ToString(CultureInfo.InvariantCulture);
         WakesValue.Text = st.WakesPerSec != 0 ? $"{st.WakesPerSec} 次" : "—";
         SendMaxValue.Text = st.SendMaxUs != 0 ? $"{st.SendMaxUs} µs" : "—";

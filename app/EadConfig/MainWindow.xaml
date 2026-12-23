@@ -147,7 +147,7 @@
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="首选编码器" Style="{ThemeResource BodyTextBlockStyle}" />
-                                    <TextBlock Text="自动模式把 LDAC 和 LHDC V5 作为同一优先级（按当前质量档选择），都不可用时回退 SBC。更改在下次建立流时生效。"
+                                    <TextBlock Text="自动模式把 LDAC 和 LHDC V5 作为同一优先级（按当前质量档选择），都不可用时回退 SBC。切换后立即重建当前流；未播放时下次播放按新编码器建立。"
                                                Style="{ThemeResource CaptionTextBlockStyle}"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />
@@ -197,7 +197,7 @@
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="LHDC V5 质量" Style="{ThemeResource BodyTextBlockStyle}" />
-                                    <TextBlock Text="400 / 500 / 900 / 1000 kbps（受耳机协商范围限制）；自动模式从最高协商码率开始，按链路健康度自动升降档。实时生效。"
+                                    <TextBlock Text="400 / 500 / 900 / 1000 kbps（受耳机协商范围限制）；自动模式从最高协商码率开始，按链路健康度自动升降档。实时生效；若出现细碎杂音可降到自动或 500/400 kbps。"
                                                Style="{ThemeResource CaptionTextBlockStyle}"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />

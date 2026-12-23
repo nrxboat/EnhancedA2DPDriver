@@ -445,6 +445,7 @@ CA2dpSession::CA2dpSession()
     m_FormatBits = 0;
     m_FormatSerial = 0;
     m_ConfigFormatSerial = 0;
+    m_NegotiatedPref = EAD_CODEC_PREF_AUTO;
     m_Signalling = NULL;
     m_Media = NULL;
     m_Peer = 0;
@@ -483,6 +484,12 @@ CA2dpSession::CA2dpSession()
 CA2dpSession::~CA2dpSession()
 {
     Stop();
+}
+
+ULONG CA2dpSession::PreferredCodec() const
+{
+    return (m_Adapter != NULL) ? m_Adapter->GetPreferredCodec()
+                               : (ULONG)EAD_CODEC_PREF_AUTO;
 }
 
 void CA2dpSession::GetState(_Out_ EAD_SESSION_STATE *State) const
@@ -1124,8 +1131,7 @@ ULONG CA2dpSession::BuildLocalSeps(_Out_writes_(Capacity) EAD_LOCAL_SEP *Seps,
     if (Seps == NULL || Capacity == 0) {
         return 0;
     }
-    pref = (m_Adapter != NULL) ? m_Adapter->GetPreferredCodec()
-                               : (ULONG)EAD_CODEC_PREF_AUTO;
+    pref = PreferredCodec();
     switch (pref) {
     case EAD_CODEC_PREF_LDAC:
         order = ldacOrder;
@@ -1327,6 +1333,7 @@ BOOLEAN CA2dpSession::HandleSetConfiguration(
     }
     acpSeid = (uint8_t)((Payload[0] >> 2) & 0x3Fu);
     peerSeid = (uint8_t)((Payload[1] >> 2) & 0x3Fu);
+    m_NegotiatedPref = PreferredCodec();
     sepCount = BuildLocalSeps(seps, 3);
     for (i = 0; i < sepCount; i++) {
         if (seps[i].Seid == acpSeid) {
@@ -1534,6 +1541,7 @@ void CA2dpSession::RunAcceptor(_In_ L2CAP_CHANNEL_HANDLE SignallingHandle)
     m_LastRxType = 0;
     m_SinkDelayTenthMs = 0;
     m_ConfigFormatSerial = m_FormatSerial;
+    m_NegotiatedPref = PreferredCodec();
     RtlZeroMemory(&m_Config, sizeof(m_Config));
     RtlZeroMemory(&m_LdacConfig, sizeof(m_LdacConfig));
     RtlZeroMemory(&m_LhdcConfig, sizeof(m_LhdcConfig));
@@ -1555,10 +1563,11 @@ void CA2dpSession::RunAcceptor(_In_ L2CAP_CHANNEL_HANDLE SignallingHandle)
             break;
         }
 
-        /* A pump stream-format change can invalidate the configuration the
-         * sink picked.  OPPO/W820 keep decoding the old codec if RECONFIGURE
-         * is used blindly, so close this session and let the outer loop
-         * negotiate as initiator for the new format. */
+        /* A new codec preference or a pump stream-format change invalidates
+         * the configuration the sink picked.  OPPO/W820 keep decoding the
+         * old codec if RECONFIGURE is used blindly, so close this session
+         * and let the outer loop negotiate as initiator for the new
+         * preference/format. */
         {
             ULONG fmtSerial;
             ULONG fmtRate;
@@ -1569,6 +1578,23 @@ void CA2dpSession::RunAcceptor(_In_ L2CAP_CHANNEL_HANDLE SignallingHandle)
             fmtRate = m_FormatRate;
             configured = m_Configured;
             KeReleaseSpinLock(&m_StateLock, oldIrql);
+            if (configured && PreferredCodec() != m_NegotiatedPref) {
+                uint8_t cmd[8];
+                uint8_t tl;
+                int built;
+
+                EAD_DPF("AVDTP: codec preference changed, acceptor renegotiation\n");
+                tl = (uint8_t)((m_Tl + 1) & 0x0F);
+                built = avdtp_build_seid_command(cmd, sizeof(cmd), tl,
+                                                 AVDTP_SIG_ABORT,
+                                                 m_RemoteSeid);
+                if (built > 0 && m_RemoteSeid != 0) {
+                    m_Tl = tl;
+                    (void)SendCommand(cmd, (size_t)built);
+                }
+                m_StartPending = FALSE;
+                break;
+            }
             if (configured && fmtRate != 0 &&
                 fmtSerial != m_ConfigFormatSerial) {
                 if (AcceptorConfigCompatible()) {
@@ -1710,6 +1736,7 @@ void CA2dpSession::RunAcceptor(_In_ L2CAP_CHANNEL_HANDLE SignallingHandle)
                 uint8_t configuredSeid = 0;
                 int n;
 
+                m_NegotiatedPref = PreferredCodec();
                 count = BuildLocalSeps(seps, 3);
                 KeAcquireSpinLock(&m_StateLock, &oldIrql);
                 configured = m_Configured;
@@ -1751,6 +1778,7 @@ void CA2dpSession::RunAcceptor(_In_ L2CAP_CHANNEL_HANDLE SignallingHandle)
                     break;
                 }
                 seid = (uint8_t)((payload[0] >> 2) & 0x3Fu);
+                m_NegotiatedPref = PreferredCodec();
                 count = BuildLocalSeps(seps, 3);
                 for (j = 0; j < count; j++) {
                     if (seps[j].Seid == seid) {
@@ -2365,6 +2393,17 @@ void CA2dpSession::RunOnce(_Out_ BOOLEAN *PeerClosedOut,
         avdtp_msg_type_t type = AVDTP_MSG_COMMAND;
 
         PollLink();
+
+        /* A new codec preference from the control interface must take effect
+         * even while a stream is already established: a codec change needs a
+         * fresh SET_CONFIGURATION, so close this stream and let the outer
+         * loop negotiate again (or leave it idle until the next playback). */
+        if (PreferredCodec() != m_NegotiatedPref) {
+            EAD_DPF("AVDTP: codec preference changed, closing for renegotiation\n");
+            status = STATUS_SUCCESS;
+            *FormatChangedOut = TRUE;
+            break;
+        }
 
         /* The KS stream format changed under an established stream (for
          * example the user picked a new format in Sound settings): close it
@@ -3110,11 +3149,11 @@ NTSTATUS CA2dpSession::Negotiate()
      * 44.1 kHz stereo endpoint can carry are considered. */
     /* Preferred codec from the control interface (default AUTO: LDAC first,
      * SBC fallback).  The -diag M2ForceSbc knob still forces SBC. */
-    prefCodec = (m_Adapter != NULL) ? m_Adapter->GetPreferredCodec()
-                                    : (ULONG)EAD_CODEC_PREF_AUTO;
+    prefCodec = PreferredCodec();
     if (EadDiagForceSbcRequested()) {
         prefCodec = EAD_CODEC_PREF_SBC;
     }
+    m_NegotiatedPref = prefCodec;
     allowLdac = (prefCodec == EAD_CODEC_PREF_AUTO ||
                  prefCodec == EAD_CODEC_PREF_LDAC) ? TRUE : FALSE;
     allowLhdc = (prefCodec == EAD_CODEC_PREF_AUTO ||

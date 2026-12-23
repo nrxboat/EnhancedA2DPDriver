@@ -959,3 +959,28 @@ Hands-Free endpoint when EAD failed to load after a Bluetooth off→on.
   tables now expose only the requested SEP; AUTO still advertises
   LDAC + LHDC + SBC.  Hardware-verified on OPPO Enco Free 4: `stream=1
   codec=3 rate=96000 attempts=1`, app shows LHDC V5 96 kHz / 400 kbps.
+- **0.1.0.108/0.1.0.109 — codec preference changes rebuild the live stream:**
+  changing `PreferredCodec` in the app only stored the value; an already
+  established AVDTP stream stayed on the old codec until something else
+  closed it (a Windows PCM-format change, radio reconnect or the 5-minute
+  idle close).  This showed up as "switch to SBC at 192 kHz, app still says
+  LDAC/LHDC; change Windows format to 48 kHz and it becomes SBC".  The
+  session now records `m_NegotiatedPref` for the current attempt;
+  `RunOnce`'s active/idle loop and `RunAcceptor` compare it with
+  `PreferredCodec()` and, on a mismatch, deliberately close/abort the stream
+  so the outer loop renegotiates immediately with the new preference (while
+  playing audio) or stays idle until the next playback (no audio).  The
+  acceptor updates `m_NegotiatedPref` on DISCOVER/GET_CAP/SET_CONFIG so the
+  negotiation itself and the check stay consistent.  `PublishStatus` now
+  zeroes `Configured`/`Codec`/per-second statistics when the pump thread is
+  not running, avoiding stale "200 fps" readouts after STOP.  Hardware
+  verified (OPPO Enco Free 4, 0.1.0.108): playing at 48 kHz, switching
+  AUTO → SBC switched attempts 2→3 and codec 3→1 (SBC 48 kHz, 273 kbps,
+  `fail=0`, frames continuing); at 192 kHz/24-bit PCM, AUTO negotiated LHDC
+  V5 192 kHz/1000 kbps (`frames=1287 fail=0`) and switching to SBC closed
+  and reopened as SBC 48 kHz (4:1 decimation, `attempts=5`, `frames=2206
+  fail=0`, `fps=374`, `resync=2`).  Steady LHDC 192 kHz/1000 kbps stats were
+  healthy (`fps=199`, `resync=1`, `lag=6 ms`, `sendMax<0.5 ms`, `fail=0`);
+  intermittent fine static at fixed 1000 kbps is therefore link/RF or
+  headset-side rather than pump backlog — lower LHDC quality (AUTO/500/400)
+  is the mitigation.  0.1.0.109 carries the PublishStatus cleanup.

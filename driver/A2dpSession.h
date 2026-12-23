@@ -235,6 +235,7 @@ private:
                              _In_ size_t Length);
 
     BOOLEAN  Stopping() const { return m_Stop != 0; }
+    ULONG    PreferredCodec() const;
     BOOLEAN  WaitForAudio();
     void     PollLink();
 
@@ -272,6 +273,8 @@ private:
     ULONG                m_FormatBits;
     ULONG                m_FormatSerial;       /* bumped on format change */
     ULONG                m_ConfigFormatSerial; /* format serial negotiated */
+    ULONG                m_NegotiatedPref;     /* preference used for the
+                                                * current stream/attempt */
 
     L2CAP_CHANNEL_HANDLE m_Signalling;
     L2CAP_CHANNEL_HANDLE m_Media;

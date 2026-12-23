@@ -150,13 +150,17 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
   `config.json`；ToolTip 显示当前设备名称、控制设备路径或连接错误；未连接/
   无设备时禁用并显示对应占位文字（“未连接驱动控制设备”/“未找到驱动控制设备”），
   断连时清空旧列表与选中项。无管理员权限说明保留在页脚。
-- 当前状态卡：大号当前编码（LDAC/SBC/无）+ 传输中/空闲徽章、编码格式摘要行
-  （采样率/码率/PCM 输入位深）、两列键值信息（PCM 输入格式、LDAC 使用中质量档、
-  编码器配置状态、控制设备配置），底部为 `InfoBar` 状态提示（空闲=Informational，
-  LDAC 传输中=Success，SBC+不支持采样率/协商失败=Warning/Error）。
+- 当前状态卡：大号当前编码（LDAC/SBC/无）+ 传输中/流已建立/空闲徽章、编码格式摘要行
+  （采样率/码率/PCM 输入位深）、两列键值信息（PCM 输入格式、LDAC/LHDC 使用中质量档、
+  编码器配置状态、驱动配置），底部为 `InfoBar` 状态提示（流已建立但无音频播放=
+  Informational，传输中=Success，SBC+不支持采样率/协商失败=Warning/Error）。
+  “传输中”以 `PumpConfigured` 为准，`Streaming` 仅表示 AVDTP 流处于 STARTED（播放停止后
+  驱动会保留流最多 5 分钟）；2026-12-23 起驱动在泵停止时清零每窗口统计，避免残留帧率。
 - 设置区：以 SettingsCard 风格卡片呈现「首选编码器」「LDAC 质量」
   「LHDC V5 质量」「测试音」「开机自动启动」；控制设备选择已移至页头右上角，
-  不再重复出现设置卡片；每台设备独立保存/下发配置。
+  不再重复出现设置卡片；每台设备独立保存/下发配置。首选编码器切换后驱动立即
+  关闭并按新偏好重建当前流（播放中立即切换；未播放时关闭旧流，下次播放按新编码器
+  建立），无需再改 Windows 采样率触发重协商。
   按设置页规范取消独立“应用”按钮，更改立即 `SET_CONFIG` 并保存到
   `%LOCALAPPDATA%\\EAD\\config.json`（成功/警告/失败通过 `InfoBar` 反馈，
   成功 3 秒后自动收起）；驱动控制设备未连接时先在本地保存，连接恢复后自动下发。
@@ -175,11 +179,13 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
   null 项，损坏的 `config.json` 不再触发 `NullReferenceException`；
   `ShowFromTray` 从托盘/激活事件线程通过 `DispatcherQueue` 切回 UI 线程再
   `AppWindow.Show()`/`Activate()`。
-- 验证（2026-12-23，驱动 0.1.0.107）：应用构建 0 警告/0 错误；UIA 读到页头
+- 验证（2026-12-23，驱动 0.1.0.109）：应用构建 0 警告/0 错误；UIA 读到页头
   “控制设备”ComboBox 且已启用，截图确认右上角显示
-  `EAD - OPPO Enco Free4 (A8:E6:E8:8F:A5:AD)`，状态卡显示 LHDC V5 / 96 kHz /
-  PCM 24-bit / 400 kbps 传输中，设置区无重复控制设备卡片；再次启动 exe 后
-  进程数保持 1 且窗口可从托盘恢复前置。
+  `EAD - OPPO Enco Free4 (A8:E6:E8:8F:A5:AD)`，设置区无重复控制设备卡片；
+  再次启动 exe 后进程数保持 1 且窗口可从托盘恢复前置。驱动 0.1.0.108 实测：
+  48 kHz 播放中 AUTO→SBC 立即重协商为 SBC 48 kHz（attempts 2→3、codec 3→1、
+  `fail=0`）；192 kHz/24-bit 播放中 AUTO→SBC 从 LHDC 192 kHz/1000 kbps 立即切到
+  SBC 48 kHz（4:1 抽取、attempts 4→5、`fail=0`、`fps=374`）。
 - 交互验证（2026-12-20，驱动仍为 0.1.0.30，仅应用改动）：深色/浅色主题截图
   检查通过；用 UI Automation 切换「仅 SBC → 仅 LDAC」、LDAC 质量
   `ABR → HQ`、测试音开→关，驱动 `GET_CONFIG`/`config.json` 均即时变化并恢复为
