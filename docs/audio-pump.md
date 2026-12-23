@@ -984,3 +984,58 @@ Hands-Free endpoint when EAD failed to load after a Bluetooth off→on.
   intermittent fine static at fixed 1000 kbps is therefore link/RF or
   headset-side rather than pump backlog — lower LHDC quality (AUTO/500/400)
   is the mitigation.  0.1.0.109 carries the PublishStatus cleanup.
+- **0.1.0.110–0.1.0.112 — high-bitrate TX stalls and adaptive quality:**
+  a follow-up report said fine static occurred at 48 kHz too and showed stats
+  around `fps=196`, `sendMax=12.9 ms`, `resync=52`.  Side-by-side sampling
+  on OPPO Enco Free 4 (192 kHz/24-bit input) showed the bitrate was the
+  trigger, not the sample rate: at fixed LHDC 1000 kbps bursts made
+  `BRB_L2CA_ACL_TRANSFER` block 12–25 ms, averaging 5.0–5.9 ms per 5 ms
+  packet (link below ~1 Mbps in those windows); the pump thread was blocked,
+  missed the cyclic-buffer recycling window and resynced (+5..+11 per
+  second), heard as fine static.  At fixed 500 kbps the same link ran
+  `fps=199`, `resync=0`, `sendMax<0.9 ms`; LDAC HQ at 48 kHz is 990 kbps and
+  suffers the same near-capacity effect as LHDC 1000.
+  - **Async transmit queue (0.1.0.110+):** `CAudioPump` now has a dedicated
+    sender thread (`TxRun`) and a 32 × 768-byte ring (`EAD_TX_QUEUE_DEPTH`;
+    ~160 ms at 200 frames/s).  `SendPacket` copies a packed media packet and
+    returns immediately, so the 1 ms pump thread never blocks on BRB send
+    stalls and keeps consuming the WaveRT buffer on time.  Send timing,
+    succeeded/failed counts and worst queue depth are measured on the sender
+    under `m_TxLock`; `PacketsFailed` also counts queue-overflow drops when
+    congestion outlasts the queue.  `StopTxThread` joins the sender before
+    session teardown (cancelling pending media IO after 1 s if needed);
+    `PublishStatus` only reports active encoder/statistics while the pump
+    thread is running.  Hardware on 0.1.0.110: a 24.9 ms send stall at
+    900 kbps was absorbed with `fail=0` and no resync, whereas sustained
+    1000 kbps saturation filled the queue and dropped packets instead of
+    stalling the pump.
+  - **ABR starts safe and stops cycling (0.1.0.111/112):** health now uses
+    TX queue depth (`>= 12` packets), failed enqueues/sends, resyncs, mean
+    send `> 4 ms` and frame rate, not a single long send that the queue
+    absorbed.  LHDC AUTO starts at 900 kbps (OPPO advertises 400 kbps max;
+    1000 is an extended-mode setting) instead of 1000; LDAC ABR starts at SQ
+    (660/606 kbps) instead of HQ (990/909).  After any downgrade the ABR is
+    sticky for the rest of the stream (no step-up cycling that glitched
+    every healthy interval), otherwise it probes one level up after 30
+    healthy seconds; the one-second settle window after a rate change is
+    skipped so a switch cannot cascade down another step.  App defaults for
+    new devices changed to LDAC ABR; the app's LHDC quality text notes AUTO
+    starts at 900 and recommends AUTO/500 for static.
+  - **Hardware verification (OPPO Enco Free 4, 0.1.0.112):** `LHDC AUTO`
+    started at 900 kbps (`lhdcUse=3`), one congestion window stepped down
+    once to 500 kbps (`lhdcUse=2`, no cascade to 400) and stayed clean
+    (`fps=199`, `fail+0`, `resync+0`, `sendMax<0.9 ms`); fixed 1000 kbps
+    bursts still overflow the queue when the link is below 1 Mbps (expected
+    physical limit; UI now warns); 48 kHz/24-bit exclusive playtest
+    start/stop exercised pump+TXT thread teardown cleanly (service Running,
+    `frames=480`, `fail=0`); radio off→on reloaded 0.1.0.112 with all EAD
+    nodes healthy.  W820NB LDAC ABR/SQ was not re-run in this session
+    (headset disconnected); the code path is symmetric and builds/analyzes
+    clean.
+  - **App link-stress warning (0.1.0.112):** `UpdateStatus` watches
+    `SendMaxUs >= 5 ms`, `PacketsFailed` and `Resyncs` growth while audio
+    is active and shows a 4-second warning `InfoBar` with the measured
+    values and the suggestion to switch LHDC to AUTO/500 kbps or LDAC to
+    ABR/SQ; startup's single resync is ignored.  Saved preferences were set
+    to OPPO `PreferredCodec=lhdc, LhdcQuality=auto` and W820NB
+    `LdacQuality=abr` so the tested configuration is stable out of the box.

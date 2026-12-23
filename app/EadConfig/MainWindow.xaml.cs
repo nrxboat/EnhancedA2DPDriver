@@ -40,6 +40,11 @@ public sealed partial class MainWindow : Window
     private readonly HashSet<string> _pushedDeviceTokens = new();
     private string _deviceListSignature = "";
     private DeviceSettings _currentDeviceSettings = new();
+    private string _stressKey = "";
+    private uint _lastResyncs;
+    private uint _lastFailedPackets;
+    private DateTime _stressUntil = DateTime.MinValue;
+    private string _stressMessage = "";
 
     public MainWindow()
     {
@@ -774,6 +779,39 @@ public sealed partial class MainWindow : Window
         StreamDot.Fill = active ? SuccessBrush() : NeutralBrush();
         StreamBadge.Background = active ? SuccessBackgroundBrush() : NeutralBackgroundBrush();
 
+        // Link-stress detector: a long send (transport throttling) or any
+        // dropped/resynced frame while audio is flowing means the current
+        // codec bitrate is above what this Bluetooth link can sustain.
+        string stressKey = (_activeCtlPath ?? "") + "|" + st.Attempts;
+        if (stressKey != _stressKey)
+        {
+            _stressKey = stressKey;
+            _lastResyncs = st.Resyncs;
+            _lastFailedPackets = st.PacketsFailed;
+            _stressUntil = DateTime.MinValue;
+            _stressMessage = "";
+        }
+        uint resyncDelta = st.Resyncs >= _lastResyncs ? st.Resyncs - _lastResyncs : 0;
+        uint failDelta = st.PacketsFailed >= _lastFailedPackets
+            ? st.PacketsFailed - _lastFailedPackets : 0;
+        _lastResyncs = st.Resyncs;
+        _lastFailedPackets = st.PacketsFailed;
+        bool startupResyncOnly = resyncDelta == 1 && st.Frames <= 400;
+        if (active && (st.SendMaxUs >= 5000 || failDelta > 0 ||
+                       (resyncDelta > 0 && !startupResyncOnly)))
+        {
+            var parts = new List<string>();
+            if (st.SendMaxUs != 0)
+            {
+                parts.Add($"发送耗时峰值 {(st.SendMaxUs / 1000.0).ToString("0.0", CultureInfo.InvariantCulture)} ms");
+            }
+            if (resyncDelta > 0) parts.Add($"Resync +{resyncDelta}");
+            if (failDelta > 0) parts.Add($"丢包 +{failDelta}");
+            _stressMessage = "检测到蓝牙链路拥塞（" + string.Join("，", parts) +
+                "）：可能出现细碎杂音或断续。建议把 LHDC 质量改为自动/500 kbps，或把 LDAC 质量改为 ABR/SQ。";
+            _stressUntil = DateTime.UtcNow.AddSeconds(4);
+        }
+
         NegotiatedCodecValue.Text = CodecName(st.NegotiatedCodec);
 
         uint dispRate = st.StreamRate != 0 ? st.StreamRate : st.SampleRate;
@@ -868,6 +906,10 @@ public sealed partial class MainWindow : Window
         {
             SetStreamHint(InfoBarSeverity.Informational,
                 "AVDTP 流已建立，编码器当前空闲：开始播放音频后会自动编码并发送。");
+        }
+        else if (DateTime.UtcNow < _stressUntil)
+        {
+            SetStreamHint(InfoBarSeverity.Warning, _stressMessage);
         }
         else if (st.NegotiatedCodec == 2)
         {

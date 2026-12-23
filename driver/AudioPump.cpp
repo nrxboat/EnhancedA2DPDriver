@@ -134,6 +134,19 @@ CAudioPump::CAudioPump()
     KeInitializeEvent(&m_WakeEvent, SynchronizationEvent, FALSE);
     m_Thread = NULL;
     m_StopFlag = 0;
+    KeInitializeSpinLock(&m_TxLock);
+    KeInitializeEvent(&m_TxEvent, NotificationEvent, FALSE);
+    m_TxThread = NULL;
+    m_TxStopFlag = 0;
+    m_TxHead = 0;
+    m_TxCount = 0;
+    m_TxWinMaxUs = 0;
+    m_TxWinSumUs = 0;
+    m_TxWinCount = 0;
+    m_TxWinMaxDepth = 0;
+    m_TxFifoMaxDepth = 0;
+    RtlZeroMemory(m_TxData, sizeof(m_TxData));
+    RtlZeroMemory(m_TxLen, sizeof(m_TxLen));
     m_pWakeTimer = NULL;
     RtlZeroMemory(&m_Encoder, sizeof(m_Encoder));
     RtlZeroMemory(&m_Media, sizeof(m_Media));
@@ -161,6 +174,7 @@ CAudioPump::CAudioPump()
     m_AbrWarmup = 0;
     m_AbrLastFailed = 0;
     m_AbrLastResyncs = 0;
+    m_LdacAbrSticky = FALSE;
     RtlZeroMemory(m_LdacStream, sizeof(m_LdacStream));
     m_LhdcMem = NULL;
     m_Lhdc = NULL;
@@ -171,6 +185,7 @@ CAudioPump::CAudioPump()
     m_LhdcAbrWarmup = 0;
     m_LhdcAbrLastFailed = 0;
     m_LhdcAbrLastResyncs = 0;
+    m_LhdcAbrSticky = FALSE;
     m_LhdcMinIndex = 0;
     m_LhdcMaxIndex = 0;
     m_LhdcInputBits = 0;
@@ -247,6 +262,7 @@ void CAudioPump::ReleaseLhdc()
     m_LhdcAbrWarmup = 0;
     m_LhdcAbrLastFailed = 0;
     m_LhdcAbrLastResyncs = 0;
+    m_LhdcAbrSticky = FALSE;
     m_LhdcMinIndex = 0;
     m_LhdcMaxIndex = 0;
     m_LhdcInputBits = 0;
@@ -300,11 +316,29 @@ NTSTATUS CAudioPump::Start()
     InterlockedExchange(&m_StopFlag, 0);
     KeClearEvent(&m_StopEvent);
     KeClearEvent(&m_WakeEvent);
+    InterlockedExchange(&m_TxStopFlag, 0);
+    KeClearEvent(&m_TxEvent);
+    m_TxHead = 0;
+    m_TxCount = 0;
+    m_TxWinMaxUs = 0;
+    m_TxWinSumUs = 0;
+    m_TxWinCount = 0;
+    m_TxWinMaxDepth = 0;
+    m_TxFifoMaxDepth = 0;
 
     if (m_pWakeTimer == NULL)
     {
         m_pWakeTimer = ExAllocateTimer(WakeTimerCallback, this,
                                        EX_TIMER_HIGH_RESOLUTION);
+    }
+
+    /* The sender runs before the pump so packets enqueued on the first tick
+     * have a consumer. */
+    status = StartTxThread();
+    if (!NT_SUCCESS(status)) {
+        EadDiagPumpStart(status);
+        PublishStatus();
+        return status;
     }
 
     status = PsCreateSystemThread(&threadHandle,
@@ -316,6 +350,7 @@ NTSTATUS CAudioPump::Start()
                                   this);
     EadDiagPumpStart(status);
     if (!NT_SUCCESS(status)) {
+        StopTxThread();
         return status;
     }
 
@@ -336,6 +371,7 @@ NTSTATUS CAudioPump::Start()
         InterlockedExchange(&m_StopFlag, 0);
         KeClearEvent(&m_StopEvent);
         KeClearEvent(&m_WakeEvent);
+        StopTxThread();
         EadDiagPumpStart(status);
         PublishStatus();
         return status;
@@ -374,44 +410,52 @@ void CAudioPump::Stop()
     LARGE_INTEGER timeout;
     NTSTATUS status;
 
-    if (m_Thread == NULL) {
+    if (m_Thread == NULL && m_TxThread == NULL) {
         return;
     }
 
-    InterlockedExchange(&m_StopFlag, 1);
-    KeSetEvent(&m_StopEvent, IO_NO_INCREMENT, FALSE);
-    if (m_pWakeTimer != NULL)
-    {
-        (void)ExCancelTimer(m_pWakeTimer, NULL);
-    }
-
-    /* The thread may be inside a media BRB that the link is not completing.
-     * Give it a second to notice the stop on its own; if it is still there,
-     * cancel the outstanding BRB (the only thing that can block it) and wait
-     * for the cancellation to be delivered.  Submission is re-armed
-     * afterwards so a later negotiation is not cancelled on sight. */
-    timeout.QuadPart = -10000000LL;     /* 1 s */
-    status = KeWaitForSingleObject(m_Thread, Executive, KernelMode, FALSE, &timeout);
-
-    if (status == STATUS_TIMEOUT) {
-        session = (m_AdapterCommon != NULL)
-                      ? m_AdapterCommon->GetBluetoothSession()
-                      : NULL;
-        if (session != NULL) {
-            session->CancelPendingMediaIo();
+    if (m_Thread != NULL) {
+        InterlockedExchange(&m_StopFlag, 1);
+        KeSetEvent(&m_StopEvent, IO_NO_INCREMENT, FALSE);
+        if (m_pWakeTimer != NULL)
+        {
+            (void)ExCancelTimer(m_pWakeTimer, NULL);
         }
-        KeWaitForSingleObject(m_Thread, Executive, KernelMode, FALSE, NULL);
-        if (session != NULL) {
-            session->ClearCancelPendingMediaIo();
+
+        /* The thread may be waiting on a BRB that the link is not completing.
+         * Give it a second to notice the stop on its own; if it is still
+         * there, cancel the outstanding media BRBs and wait for the
+         * cancellation to be delivered.  Submission is re-armed afterwards
+         * so a later negotiation is not cancelled on sight. */
+        timeout.QuadPart = -10000000LL;     /* 1 s */
+        status = KeWaitForSingleObject(m_Thread, Executive, KernelMode, FALSE, &timeout);
+
+        if (status == STATUS_TIMEOUT) {
+            session = (m_AdapterCommon != NULL)
+                          ? m_AdapterCommon->GetBluetoothSession()
+                          : NULL;
+            if (session != NULL) {
+                session->CancelPendingMediaIo();
+            }
+            KeWaitForSingleObject(m_Thread, Executive, KernelMode, FALSE, NULL);
+            if (session != NULL) {
+                session->ClearCancelPendingMediaIo();
+            }
+        }
+
+        /* Final counter snapshot: "how far did the pump get before the
+         * stream stopped" is the question a silent test asks. */
+        if (m_Frames != m_LastReport) {
+            EadDiagPumpCounters(m_Frames, m_Sent, m_Failed, m_MaxLevel,
+                                m_NonSilent);
+            m_LastReport = m_Frames;
         }
     }
 
-    /* Final counter snapshot: "how far did the pump get before the stream
-     * stopped" is the question a silent test asks. */
-    if (m_Frames != m_LastReport) {
-        EadDiagPumpCounters(m_Frames, m_Sent, m_Failed, m_MaxLevel, m_NonSilent);
-        m_LastReport = m_Frames;
-    }
+    /* Stop the transmit thread after the producer is gone, so it neither
+     * waits on a slow media BRB while the session is being torn down nor
+     * leaves queued packets behind a freed pump. */
+    StopTxThread();
 
     /* Review R5: audio stopped; the session closes the stream after its idle
      * timeout unless Start() raises the demand again first. */
@@ -423,8 +467,10 @@ void CAudioPump::Stop()
         }
     }
 
-    ObDereferenceObject(m_Thread);
-    m_Thread = NULL;
+    if (m_Thread != NULL) {
+        ObDereferenceObject(m_Thread);
+        m_Thread = NULL;
+    }
     m_SbcPending = 0;
     m_SbcPendingLen = 0;
     if (m_Codec == EAD_PUMP_CODEC_LHDC) {
@@ -450,6 +496,160 @@ void CAudioPump::ThreadEntry(_In_ PVOID Context)
         pump->Run();
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+_Function_class_(KSTART_ROUTINE)
+void CAudioPump::TxThreadEntry(_In_ PVOID Context)
+{
+    CAudioPump *pump = (CAudioPump *)Context;
+
+    if (pump != NULL) {
+        pump->TxRun();
+    }
+    PsTerminateSystemThread(STATUS_SUCCESS);
+}
+
+NTSTATUS CAudioPump::StartTxThread()
+{
+    NTSTATUS status;
+    HANDLE threadHandle = NULL;
+
+    if (m_TxThread != NULL) {
+        return STATUS_SUCCESS;
+    }
+    InterlockedExchange(&m_TxStopFlag, 0);
+    KeClearEvent(&m_TxEvent);
+    m_TxHead = 0;
+    m_TxCount = 0;
+
+    status = PsCreateSystemThread(&threadHandle,
+                                  THREAD_ALL_ACCESS,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  TxThreadEntry,
+                                  this);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    status = ObReferenceObjectByHandle(threadHandle, THREAD_ALL_ACCESS, NULL,
+                                       KernelMode, (PVOID *)&m_TxThread, NULL);
+    if (!NT_SUCCESS(status)) {
+        m_TxThread = NULL;
+        InterlockedExchange(&m_TxStopFlag, 1);
+        KeSetEvent(&m_TxEvent, IO_NO_INCREMENT, FALSE);
+        (void)ZwWaitForSingleObject(threadHandle, FALSE, NULL);
+        ZwClose(threadHandle);
+        InterlockedExchange(&m_TxStopFlag, 0);
+        KeClearEvent(&m_TxEvent);
+        return status;
+    }
+    ZwClose(threadHandle);
+    return STATUS_SUCCESS;
+}
+
+void CAudioPump::StopTxThread()
+{
+    CA2dpSession *session;
+    LARGE_INTEGER timeout;
+    KIRQL oldIrql;
+
+    if (m_TxThread == NULL) {
+        return;
+    }
+
+    InterlockedExchange(&m_TxStopFlag, 1);
+    KeSetEvent(&m_TxEvent, IO_NO_INCREMENT, FALSE);
+
+    /* A send can block up to the 200 ms BRB timeout; if the link is dead,
+     * cancel outstanding media BRBs after a second so removal cannot hang. */
+    timeout.QuadPart = -10000000LL;     /* 1 s */
+    if (KeWaitForSingleObject(m_TxThread, Executive, KernelMode, FALSE,
+                              &timeout) == STATUS_TIMEOUT) {
+        session = (m_AdapterCommon != NULL)
+                      ? m_AdapterCommon->GetBluetoothSession()
+                      : NULL;
+        if (session != NULL) {
+            session->CancelPendingMediaIo();
+        }
+        KeWaitForSingleObject(m_TxThread, Executive, KernelMode, FALSE, NULL);
+        if (session != NULL) {
+            session->ClearCancelPendingMediaIo();
+        }
+    }
+
+    ObDereferenceObject(m_TxThread);
+    m_TxThread = NULL;
+
+    KeAcquireSpinLock(&m_TxLock, &oldIrql);
+    m_TxHead = 0;
+    m_TxCount = 0;
+    m_TxWinMaxUs = 0;
+    m_TxWinSumUs = 0;
+    m_TxWinCount = 0;
+    m_TxWinMaxDepth = 0;
+    m_TxFifoMaxDepth = 0;
+    KeReleaseSpinLock(&m_TxLock, oldIrql);
+    InterlockedExchange(&m_TxStopFlag, 0);
+    KeClearEvent(&m_TxEvent);
+}
+
+void CAudioPump::TxRun()
+{
+    for (;;) {
+        uint8_t data[EAD_TX_SLOT_BYTES];
+        ULONG length = 0;
+        CA2dpSession *session;
+        LARGE_INTEGER sendStart;
+        LARGE_INTEGER sendEnd;
+        ULONGLONG elapsedUs;
+        NTSTATUS sendStatus;
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&m_TxLock, &oldIrql);
+        if (m_TxStopFlag != 0) {
+            KeReleaseSpinLock(&m_TxLock, oldIrql);
+            break;
+        }
+        if (m_TxCount == 0) {
+            KeClearEvent(&m_TxEvent);
+            KeReleaseSpinLock(&m_TxLock, oldIrql);
+            (void)KeWaitForSingleObject(&m_TxEvent, Executive, KernelMode,
+                                        FALSE, NULL);
+            continue;
+        }
+        length = m_TxLen[m_TxHead];
+        RtlCopyMemory(data, m_TxData[m_TxHead], length);
+        m_TxHead = (m_TxHead + 1u) % EAD_TX_QUEUE_DEPTH;
+        m_TxCount--;
+        KeReleaseSpinLock(&m_TxLock, oldIrql);
+
+        session = (m_AdapterCommon != NULL)
+                      ? m_AdapterCommon->GetBluetoothSession()
+                      : NULL;
+        sendStart = KeQueryPerformanceCounter(NULL);
+        sendStatus = (session != NULL)
+                         ? session->SendMedia(data, length)
+                         : STATUS_DEVICE_NOT_READY;
+        sendEnd = KeQueryPerformanceCounter(NULL);
+
+        elapsedUs = EadQpcDeltaTo100ns(
+                        sendEnd.QuadPart - sendStart.QuadPart,
+                        m_PerfFrequency.QuadPart) / 10u;
+        KeAcquireSpinLock(&m_TxLock, &oldIrql);
+        if (elapsedUs > m_TxWinMaxUs) {
+            m_TxWinMaxUs = (ULONG)elapsedUs;
+        }
+        m_TxWinSumUs += (ULONG)elapsedUs;
+        m_TxWinCount++;
+        if (NT_SUCCESS(sendStatus)) {
+            m_Sent++;
+        } else {
+            m_Failed++;
+        }
+        KeReleaseSpinLock(&m_TxLock, oldIrql);
+    }
 }
 
 /* High-resolution timer callback (DISPATCH_LEVEL): wakes the pump thread.
@@ -629,15 +829,17 @@ BOOLEAN CAudioPump::TryConfigure()
 
         /* The -diag knob overrides the control-interface configuration when
          * it is set; otherwise use the app's LDAC quality choice.  3 means
-         * ABR: start at HQ and let AbrTick adapt HQ/SQ/MQ to link health. */
+         * ABR: start at SQ (660 kbps) and let AbrTick adapt SQ/HQ/MQ to link
+         * health; HQ (990 kbps) saturates marginal links and causes audible
+         * static, so it is only probed once the link proves healthy. */
         if (eqmode > 2u) {
             eqmode = (m_AdapterCommon != NULL)
                          ? m_AdapterCommon->GetLdacEqmid()
-                         : (ULONG)EAD_LDAC_EQ_HQ;
+                         : (ULONG)EAD_LDAC_EQ_SQ;
         }
         if (eqmode == EAD_LDAC_EQ_ABR) {
             abr = TRUE;
-            eqmid = EAD_LDAC_EQ_HQ;
+            eqmid = EAD_LDAC_EQ_SQ;
         } else if (eqmode <= EAD_LDAC_EQ_MQ) {
             eqmid = eqmode;
         } else {
@@ -734,6 +936,7 @@ BOOLEAN CAudioPump::TryConfigure()
         m_SbcPending = 0;
         m_SbcPendingLen = 0;
         m_LdacAbr = abr;
+        m_LdacAbrSticky = FALSE;
         m_AbrHealthyWindows = 0;
         m_AbrWarmup = abr ? 2u : 0u;
         m_AbrLastFailed = m_Failed;
@@ -814,7 +1017,14 @@ BOOLEAN CAudioPump::TryConfigure()
             wantMode = EAD_LHDC_QUALITY_AUTO;
         }
         if (wantMode == EAD_LHDC_QUALITY_AUTO) {
-            wantIdx = maxIdx;
+            wantIdx = m_LhdcMaxIndex;
+            /* 1000 kbps is beyond the headset's advertised range (OPPO
+             * advertises 400) and saturates marginal links; start AUTO at
+             * 900 so the link stays clean while ABR decides whether to probe
+             * up. */
+            if (wantIdx > LHDC_QUALITY_HIGH) {
+                wantIdx = LHDC_QUALITY_HIGH;
+            }
             if (wantIdx < LHDC_QUALITY_LOW) {
                 wantIdx = LHDC_QUALITY_LOW;
             }
@@ -905,6 +1115,7 @@ BOOLEAN CAudioPump::TryConfigure()
         m_LhdcMinIndex = minIdx;
         m_LhdcMaxIndex = maxIdx;
         m_LhdcAuto = (wantMode == EAD_LHDC_QUALITY_AUTO) ? TRUE : FALSE;
+        m_LhdcAbrSticky = FALSE;
         m_LhdcAbrIndex = wantIdx;
         m_LhdcAbrHealthy = 0;
         m_LhdcAbrWarmup = m_LhdcAuto ? 2u : 0u;
@@ -1059,42 +1270,44 @@ record:
  * Data path
  *===========================================================================*/
 
-void CAudioPump::SendPacket(_In_ CA2dpSession *Session,
-                            _In_reads_bytes_(Length) const uint8_t *Data,
+void CAudioPump::SendPacket(_In_reads_bytes_(Length) const uint8_t *Data,
                             _In_ ULONG Length)
 {
-    LARGE_INTEGER sendStart;
-    LARGE_INTEGER sendEnd;
-    ULONGLONG     elapsedUs;
-    NTSTATUS      sendStatus;
+    KIRQL oldIrql;
+    ULONG slot;
 
-    sendStart = KeQueryPerformanceCounter(NULL);
-    sendStatus = Session->SendMedia(Data, Length);
-    sendEnd = KeQueryPerformanceCounter(NULL);
-
-    /* How long the port took to accept the packet.  A send that regularly
-     * costs more than a frame period is the transport starving the sink,
-     * which sounds like dropouts rather than like a codec problem. */
-    elapsedUs = EadQpcDeltaTo100ns(sendEnd.QuadPart - sendStart.QuadPart,
-                                      m_PerfFrequency.QuadPart) / 10u;
-    if (elapsedUs > m_SendMaxUs) {
-        m_SendMaxUs = (ULONG)elapsedUs;
-    }
-    m_SendSumUs += (ULONG)elapsedUs;
-    m_SendCount++;
-
-    if (NT_SUCCESS(sendStatus)) {
-        m_Sent++;
-    } else {
+    if (Data == NULL || Length == 0 || Length > EAD_TX_SLOT_BYTES) {
+        KeAcquireSpinLock(&m_TxLock, &oldIrql);
         m_Failed++;
+        KeReleaseSpinLock(&m_TxLock, oldIrql);
+        return;
     }
+
+    /* Never block the 1 ms pump thread on the transport: the sender thread
+     * absorbs ACL credit stalls (a 10-25 ms BRB send at high bitrates is
+     * common) while this thread keeps reading the cyclic buffer on time. */
+    KeAcquireSpinLock(&m_TxLock, &oldIrql);
+    if (m_TxStopFlag != 0 || m_TxCount >= EAD_TX_QUEUE_DEPTH) {
+        m_Failed++;
+        KeReleaseSpinLock(&m_TxLock, oldIrql);
+        return;
+    }
+    slot = (m_TxHead + m_TxCount) % EAD_TX_QUEUE_DEPTH;
+    RtlCopyMemory(m_TxData[slot], Data, Length);
+    m_TxLen[slot] = Length;
+    m_TxCount++;
+    if (m_TxCount > m_TxWinMaxDepth) {
+        m_TxWinMaxDepth = m_TxCount;
+    }
+    KeReleaseSpinLock(&m_TxLock, oldIrql);
+    KeSetEvent(&m_TxEvent, IO_NO_INCREMENT, FALSE);
 }
 
 /* One 128 samples/channel input frame for LDAC.  libldac buffers the input
  * and emits a whole media payload only when its transport buffer is full (two
  * frames at HQ / 44.1 kHz), so streamSize is zero on most calls; frameNum is
  * the number of LDAC frames in the returned sequence. */
-void CAudioPump::EncodeLdac(_In_ CA2dpSession *Session)
+void CAudioPump::EncodeLdac()
 {
     KFLOATING_SAVE fpu;
     int        pcmUsed = 0;
@@ -1145,14 +1358,14 @@ void CAudioPump::EncodeLdac(_In_ CA2dpSession *Session)
         m_Dumped++;
     }
 
-    SendPacket(Session, m_Packets, (ULONG)outLen);
+    SendPacket(m_Packets, (ULONG)outLen);
 }
 
 /* One 5 ms LHDC frame.  The encoder takes packed S16 or packed S24 stereo
  * input; the stream format may be 16/24/32-bit, so convert (and sign-extend /
  * truncate) as needed.  LHDC does not fragment frames across media packets,
  * so a complete encoder output sequence is packed into one packet. */
-void CAudioPump::EncodeLhdc(_In_ CA2dpSession *Session)
+void CAudioPump::EncodeLhdc()
 {
     KFLOATING_SAVE fpu;
     uint32_t written = 0;
@@ -1203,7 +1416,7 @@ void CAudioPump::EncodeLhdc(_In_ CA2dpSession *Session)
         m_Dumped++;
     }
 
-    SendPacket(Session, m_Packets, (ULONG)outLen);
+    SendPacket(m_Packets, (ULONG)outLen);
 }
 
 /* Sample at Index in a PCM buffer of Bits per sample, normalized to 16-bit
@@ -1424,11 +1637,11 @@ void CAudioPump::EncodeOne()
     }
 
     if (m_Codec == EAD_PUMP_CODEC_LDAC) {
-        EncodeLdac(session);
+        EncodeLdac();
         return;
     }
     if (m_Codec == EAD_PUMP_CODEC_LHDC) {
-        EncodeLhdc(session);
+        EncodeLhdc();
         return;
     }
 
@@ -1510,7 +1723,7 @@ void CAudioPump::EncodeOne()
             EadDiagPacket(m_Packets, (ULONG)multiLen, m_CapsMasks, m_Dumped);
             m_Dumped++;
         }
-        SendPacket(session, m_Packets, (ULONG)multiLen);
+        SendPacket(m_Packets, (ULONG)multiLen);
         return;
     }
 
@@ -1534,7 +1747,7 @@ void CAudioPump::EncodeOne()
     }
 
     for (i = 0; i < descCount; i++) {
-        SendPacket(session, m_Packets + m_Descs[i].offset, m_Descs[i].len);
+        SendPacket(m_Packets + m_Descs[i].offset, m_Descs[i].len);
     }
 }
 
@@ -1751,6 +1964,21 @@ void CAudioPump::ReportRate()
 
     frames = (ULONGLONG)(m_Frames - m_RateFramesStart);
     frames = (frames * (ULONGLONG)m_PerfFrequency.QuadPart) / elapsed;
+
+    {
+        KIRQL oldIrql;
+
+        KeAcquireSpinLock(&m_TxLock, &oldIrql);
+        m_SendMaxUs = m_TxWinMaxUs;
+        m_SendSumUs = m_TxWinSumUs;
+        m_SendCount = m_TxWinCount;
+        m_TxFifoMaxDepth = m_TxWinMaxDepth;
+        m_TxWinMaxUs = 0;
+        m_TxWinSumUs = 0;
+        m_TxWinCount = 0;
+        m_TxWinMaxDepth = 0;
+        KeReleaseSpinLock(&m_TxLock, oldIrql);
+    }
     avgUs = (m_SendCount != 0) ? (m_SendSumUs / m_SendCount) : 0;
 
     {
@@ -1847,6 +2075,7 @@ void CAudioPump::RefreshLdacQuality()
     if (want == EAD_LDAC_EQ_ABR) {
         if (!m_LdacAbr) {
             m_LdacAbr = TRUE;
+            m_LdacAbrSticky = FALSE;
             m_AbrHealthyWindows = 0;
             m_AbrWarmup = 2;
             m_AbrLastFailed = m_Failed;
@@ -1864,6 +2093,7 @@ void CAudioPump::RefreshLdacQuality()
     }
     if (ApplyLdacEqmid(want)) {
         m_LdacAbr = FALSE;
+        m_LdacAbrSticky = FALSE;
         m_AbrHealthyWindows = 0;
     }
 }
@@ -1904,6 +2134,11 @@ void CAudioPump::RefreshLhdcQuality()
             return;
         }
         wantIdx = m_LhdcMaxIndex;
+        /* Start AUTO at 900 kbps: 1000 kbps is beyond the headset's
+         * advertised range and saturates marginal links. */
+        if (wantIdx > LHDC_QUALITY_HIGH) {
+            wantIdx = LHDC_QUALITY_HIGH;
+        }
         if (wantIdx < LHDC_QUALITY_LOW) {
             wantIdx = LHDC_QUALITY_LOW;
         }
@@ -1935,6 +2170,7 @@ void CAudioPump::RefreshLhdcQuality()
     }
 
     m_LhdcAuto = (wantMode == EAD_LHDC_QUALITY_AUTO) ? TRUE : FALSE;
+    m_LhdcAbrSticky = FALSE;
     m_LhdcAbrIndex = wantIdx;
     m_LhdcAbrHealthy = 0;
     m_LhdcAbrWarmup = m_LhdcAuto ? 2u : 0u;
@@ -1950,10 +2186,12 @@ void CAudioPump::RefreshLhdcQuality()
                m_LhdcQuality, m_BitrateKbps, m_LhdcAuto ? " (auto)" : "");
 }
 
-/* LHDC ABR: when LhdcQuality is AUTO, start at the highest negotiated
- * bitrate and step down on link trouble (same health criteria as LDAC ABR);
- * step back up after 20 healthy seconds.  The index stays in the 400..1000
- * kbps modes (indices 5..8) and within the negotiated min/max range. */
+/* LHDC ABR: when LhdcQuality is AUTO, start at 900 kbps and step down on
+ * link trouble (failed enqueue/send, backlog resync, deep TX queue or a
+ * send mean near the frame period).  After a downgrade it stays at the
+ * lower rate for the rest of the stream; otherwise a marginal link cycles
+ * up and glitches every healthy interval.  Without a downgrade it probes
+ * the next rate up after 30 healthy seconds. */
 void CAudioPump::AbrLhdcTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
 {
     CA2dpSession *session;
@@ -1995,10 +2233,10 @@ void CAudioPump::AbrLhdcTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
     if (m_Resyncs > m_LhdcAbrLastResyncs) {
         unhealthy = TRUE;
     }
-    if (m_SendMaxUs > 5000u) {
+    if (m_TxFifoMaxDepth >= 12u) {
         unhealthy = TRUE;
     }
-    if (AvgSendUs > 1500u) {
+    if (AvgSendUs > 4000u) {
         unhealthy = TRUE;
     }
     if (expected != 0 &&
@@ -2020,12 +2258,14 @@ void CAudioPump::AbrLhdcTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
         m_LhdcAbrHealthy = 0;
         if (m_LhdcAbrIndex > floorIdx) {
             target = m_LhdcAbrIndex - 1u;
+            m_LhdcAbrSticky = TRUE;
         }
     } else {
         if (m_LhdcAbrHealthy < 1000u) {
             m_LhdcAbrHealthy++;
         }
-        if (m_LhdcAbrHealthy >= 20u && m_LhdcAbrIndex < m_LhdcMaxIndex) {
+        if (!m_LhdcAbrSticky && m_LhdcAbrHealthy >= 30u &&
+            m_LhdcAbrIndex < m_LhdcMaxIndex) {
             target = m_LhdcAbrIndex + 1u;
             m_LhdcAbrHealthy = 0;
         }
@@ -2044,6 +2284,11 @@ void CAudioPump::AbrLhdcTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
                 if (kbps != 0) {
                     m_BitrateKbps = (ULONG)kbps;
                 }
+                /* The encoder transition itself can cost one window; don't
+                 * cascade down another step because of that settle window. */
+                m_LhdcAbrWarmup = 1u;
+                m_LhdcAbrLastFailed = m_Failed;
+                m_LhdcAbrLastResyncs = m_Resyncs;
                 EAD_DPF("AudioPump: LHDC ABR -> mode %u (%u kbps)\n",
                            m_LhdcQuality, m_BitrateKbps);
             }
@@ -2055,11 +2300,11 @@ void CAudioPump::AbrLhdcTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
 }
 
 /* LDAC ABR: step the quality down one level when the last one-second window
- * shows link trouble, and back up one level after 20 consecutive healthy
- * seconds.  Trouble = any failed send, any backlog resync, a send taking
- * > 5 ms, a mean send > 1.5 ms, or the encoded frame rate below 75% of the
- * stream rate.  The first two windows after (re)configuration are ignored so
- * start-up resyncs do not trigger a downgrade. */
+ * shows link trouble, and (before any downgrade) probe one level up after
+ * 30 consecutive healthy seconds.  Trouble = a failed enqueue/send, a
+ * backlog resync, a deep TX queue, a mean send near the frame period, or
+ * the encoded frame rate below 75% of the stream rate.  The first two
+ * windows after (re)configuration are ignored. */
 void CAudioPump::AbrTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
 {
     CA2dpSession *session;
@@ -2098,10 +2343,10 @@ void CAudioPump::AbrTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
     if (m_Resyncs > m_AbrLastResyncs) {
         unhealthy = TRUE;
     }
-    if (m_SendMaxUs > 5000u) {
+    if (m_TxFifoMaxDepth >= 12u) {
         unhealthy = TRUE;
     }
-    if (AvgSendUs > 1500u) {
+    if (AvgSendUs > 4000u) {
         unhealthy = TRUE;
     }
     if (expected != 0 &&
@@ -2119,6 +2364,12 @@ void CAudioPump::AbrTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
 
             target = from + 1u;
             if (ApplyLdacEqmid(target)) {
+                m_LdacAbrSticky = TRUE;
+                /* Ignore the transition window so one switch does not
+                 * immediately trigger another downgrade. */
+                m_AbrWarmup = 1u;
+                m_AbrLastFailed = m_Failed;
+                m_AbrLastResyncs = m_Resyncs;
                 EAD_DPF("AudioPump: ABR down %u -> %u (failed %u->%u "
                            "resync %u->%u sendMax %u avg %u fps %u/%u)\n",
                            from, target, m_AbrLastFailed, m_Failed,
@@ -2130,7 +2381,8 @@ void CAudioPump::AbrTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
         if (m_AbrHealthyWindows < 1000u) {
             m_AbrHealthyWindows++;
         }
-        if (m_AbrHealthyWindows >= 20u && m_LdacEqmid > EAD_LDAC_EQ_HQ) {
+        if (!m_LdacAbrSticky && m_AbrHealthyWindows >= 30u &&
+            m_LdacEqmid > EAD_LDAC_EQ_HQ) {
             ULONG from = m_LdacEqmid;
 
             target = from - 1u;

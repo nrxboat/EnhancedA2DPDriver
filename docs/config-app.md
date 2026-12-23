@@ -156,6 +156,9 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
   Informational，传输中=Success，SBC+不支持采样率/协商失败=Warning/Error）。
   “传输中”以 `PumpConfigured` 为准，`Streaming` 仅表示 AVDTP 流处于 STARTED（播放停止后
   驱动会保留流最多 5 分钟）；2026-12-23 起驱动在泵停止时清零每窗口统计，避免残留帧率。
+  链路拥塞告警（0.1.0.112）：播放中若 `SendMaxUs >= 5 ms`、失败/丢包数或 `Resyncs`
+  增长，状态 InfoBar 显示 4 秒 Warning（发送峰值、Resync/丢包增量），提示将 LHDC
+  切到 AUTO/500 kbps 或 LDAC 切到 ABR/SQ；流启动时的一次 Resync 不触发告警。
 - 设置区：以 SettingsCard 风格卡片呈现「首选编码器」「LDAC 质量」
   「LHDC V5 质量」「测试音」「开机自动启动」；控制设备选择已移至页头右上角，
   不再重复出现设置卡片；每台设备独立保存/下发配置。首选编码器切换后驱动立即
@@ -178,7 +181,9 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
   `AppSettings.Normalize` 用 `Keys.ToList()` 遍历并移除 `Devices` 字典中的
   null 项，损坏的 `config.json` 不再触发 `NullReferenceException`；
   `ShowFromTray` 从托盘/激活事件线程通过 `DispatcherQueue` 切回 UI 线程再
-  `AppWindow.Show()`/`Activate()`。
+  `AppWindow.Show()`/`Activate()`。默认质量（新设备）2026-12-23 起 LDAC 为
+  `abr`；验证后本机保存的配置为 OPPO `lhdc / auto`、W820NB `auto / abr`，避免
+  固定 1000/990 kbps 在瓶颈链路上产生细碎杂音。
 - 验证（2026-12-23，驱动 0.1.0.109）：应用构建 0 警告/0 错误；UIA 读到页头
   “控制设备”ComboBox 且已启用，截图确认右上角显示
   `EAD - OPPO Enco Free4 (A8:E6:E8:8F:A5:AD)`，设置区无重复控制设备卡片；

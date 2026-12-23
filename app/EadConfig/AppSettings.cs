@@ -12,7 +12,7 @@ namespace EadConfig;
 internal sealed class DeviceSettings
 {
     public string PreferredCodec { get; set; } = "auto";  // auto | sbc | ldac | lhdc
-    public string LdacQuality { get; set; } = "hq";       // hq | sq | mq | abr
+    public string LdacQuality { get; set; } = "abr";      // hq | sq | mq | abr
     public string LhdcQuality { get; set; } = "auto";     // auto | 400 | 500 | 900 | 1000
     public bool TestTone { get; set; }
 
@@ -57,8 +57,9 @@ internal sealed class DeviceSettings
         {
             "sq" => "sq",
             "mq" => "mq",
+            "hq" => "hq",
             "abr" => "abr",
-            _ => "hq",
+            _ => "abr",
         };
         LhdcQuality = LhdcQuality?.ToLowerInvariant() switch
         {
@@ -84,7 +85,7 @@ internal sealed class AppSettings
 
     // Legacy single-device values (also the fallback for new devices).
     public string PreferredCodec { get; set; } = "auto";  // auto | sbc | ldac | lhdc
-    public string LdacQuality { get; set; } = "hq";       // hq | sq | mq | abr
+    public string LdacQuality { get; set; } = "abr";      // hq | sq | mq | abr
     public string LhdcQuality { get; set; } = "auto";     // auto | 400 | 500 | 900 | 1000
     public bool TestTone { get; set; }
 
@@ -157,8 +158,9 @@ internal sealed class AppSettings
         {
             "sq" => "sq",
             "mq" => "mq",
+            "hq" => "hq",
             "abr" => "abr",
-            _ => "hq",
+            _ => "abr",
         };
         LhdcQuality = LhdcQuality?.ToLowerInvariant() switch
         {

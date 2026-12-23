@@ -42,6 +42,16 @@ extern "C" {
 #define EAD_PUMP_CODEC_LDAC  1u
 #define EAD_PUMP_CODEC_LHDC  2u
 
+/* Queued media packets between the 1 ms pump thread and the transport send
+ * thread.  A synchronous send that blocks 10-25 ms while the controller
+ * throttles ACL traffic (high LDPC/LDAC bitrates, RF retries) used to stall
+ * the pump past the half-notification window, forcing a resync that skipped
+ * audio and was heard as fine static.  Queueing 32 packets (~160 ms at
+ * LHDC/LDAC frame rates) keeps the pump reading the cyclic buffer on time
+ * while the sender drains at the link's pace. */
+#define EAD_TX_QUEUE_DEPTH 32u
+#define EAD_TX_SLOT_BYTES  768u
+
 class CAdapterCommon;
 class CA2dpSession;
 class CMiniportWaveRTStream;
@@ -66,19 +76,23 @@ public:
 private:
     _Function_class_(KSTART_ROUTINE)
     static VOID ThreadEntry(_In_ PVOID Context);
+    _Function_class_(KSTART_ROUTINE)
+    static VOID TxThreadEntry(_In_ PVOID Context);
     _Function_class_(EXT_CALLBACK)
     static VOID WakeTimerCallback(_In_ PEX_TIMER Timer, _In_opt_ PVOID Context);
 
     void    Run();
+    void    TxRun();
+    NTSTATUS StartTxThread();
+    void    StopTxThread();
     void    PumpOnce();
     BOOLEAN TryConfigure();
     void    EncodeOne();
-    void    EncodeLdac(_In_ CA2dpSession *Session);
-    void    EncodeLhdc(_In_ CA2dpSession *Session);
+    void    EncodeLdac();
+    void    EncodeLhdc();
     void    ReleaseLhdc();
     void    RefreshLhdcQuality();
-    void    SendPacket(_In_ CA2dpSession *Session,
-                       _In_reads_bytes_(Length) const uint8_t *Data,
+    void    SendPacket(_In_reads_bytes_(Length) const uint8_t *Data,
                        _In_ ULONG Length);
     void    ReportRate();
     void    RefreshLdacQuality();
@@ -98,6 +112,23 @@ private:
     KEVENT                 m_StopEvent;
     PETHREAD               m_Thread;
     volatile LONG          m_StopFlag;
+
+    /* Transmit thread and its packet ring (producer: pump thread,
+     * consumer: TxRun).  m_TxLock protects the ring and the per-window send
+     * timing (m_TxWin*); m_Sent/m_Failed are updated with Interlocked*. */
+    KSPIN_LOCK             m_TxLock;
+    KEVENT                 m_TxEvent;
+    PETHREAD               m_TxThread;
+    volatile LONG          m_TxStopFlag;
+    uint8_t                m_TxData[EAD_TX_QUEUE_DEPTH][EAD_TX_SLOT_BYTES];
+    ULONG                  m_TxLen[EAD_TX_QUEUE_DEPTH];
+    ULONG                  m_TxHead;
+    ULONG                  m_TxCount;
+    ULONG                  m_TxWinMaxUs;
+    ULONG                  m_TxWinSumUs;
+    ULONG                  m_TxWinCount;
+    ULONG                  m_TxWinMaxDepth;
+    ULONG                  m_TxFifoMaxDepth; /* worst queue depth last window */
 
     /* High-resolution 1 ms wake source.  The plain KeWaitForSingleObject
      * timeout rounds up to the system timer tick (measured: the pump's worst
@@ -134,6 +165,7 @@ private:
     ULONG                  m_AbrWarmup;            /* windows to skip after config */
     ULONG                  m_AbrLastFailed;
     ULONG                  m_AbrLastResyncs;
+    BOOLEAN                m_LdacAbrSticky;   /* downgraded: no step-up this stream */
     uint8_t                m_LdacStream[LDACBT_MAX_NBYTES];
 
     /* LHDC V5 encoder (statically allocated context in non-paged pool). */
@@ -146,6 +178,7 @@ private:
     ULONG                  m_LhdcAbrWarmup;   /* windows to skip after config */
     ULONG                  m_LhdcAbrLastFailed;
     ULONG                  m_LhdcAbrLastResyncs;
+    BOOLEAN                m_LhdcAbrSticky;   /* downgraded: no step-up this stream */
     ULONG                  m_LhdcMinIndex;    /* negotiated min bitrate index */
     ULONG                  m_LhdcMaxIndex;    /* negotiated max bitrate index */
     ULONG                  m_LhdcInputBits;   /* negotiated encoder input depth */
@@ -201,7 +234,8 @@ private:
     /* SBC encoder input (always 16-bit): 24/32-bit PCM is converted here. */
     int16_t                m_Pcm16[SBC_MAX_BLOCKS * SBC_MAX_SUBBANDS * SBC_MAX_CHANNELS];
     /* Worst case: 15 fragments * 13 bytes of headers + the largest SBC frame.
-     * (The largest LDAC packet is 12 + 1 + LDACBT_MAX_NBYTES = 1037, smaller.) */
+     * (Note: a single on-air packet is bounded by the L2CAP MTU; the larger
+     * size here covers fragmented SBC payloads assembled by the packer.) */
     uint8_t                m_Packets[A2DP_MAX_FRAGMENTS * A2DP_MEDIA_OVERHEAD + SBC_MAX_FRAME_BYTES];
     a2dp_pkt_desc_t        m_Descs[A2DP_MAX_FRAGMENTS];
 };
