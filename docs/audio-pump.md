@@ -1039,3 +1039,26 @@ Hands-Free endpoint when EAD failed to load after a Bluetooth off→on.
     ABR/SQ; startup's single resync is ignored.  Saved preferences were set
     to OPPO `PreferredCodec=lhdc, LhdcQuality=auto` and W820NB
     `LdacQuality=abr` so the tested configuration is stable out of the box.
+- **0.1.0.113 — acceptor renegotiates to the best sample rate:** a
+  sink-initiated (acceptor) stream is configured before the Windows audio
+  stream opens, so `BuildLocalCaps` advertises the default 48 kHz.  When
+  Windows later opened 96 kHz, the old `AcceptorConfigCompatible` accepted
+  almost any divisor (48 kHz → 96 kHz = 2:1) and kept LDAC 48 kHz even
+  though W820NB advertises LDAC 96 kHz.  Added `EadBestRate()` and
+  `AcceptorConfigCompatible` now requires the current codec rate to equal
+  the best local rate for the stream format:
+  - SBC {44.1, 48 kHz}, LDAC {44.1, 48, 88.2, 96 kHz},
+    LHDC {44.1, 48, 96, 192 kHz}.
+  A mismatch makes `RunAcceptor` ABORT the stream and hand off to
+  `RunOnce` (initiator), which queries the sink's real capabilities and
+  renegotiates (falling back to decimation only if the sink lacks the
+  higher rate).
+  **Hardware verification (W820NB, 0.1.0.113, 2026-12-23):**
+  96 kHz/24-bit stream → `stream=1 codec=2 rate=96000 streamFmt=96000/2/24
+  attempts=2 pumpCfg=1 frames=7510 fps=749 fail=0 resync=0 kbps=990`;
+  192 kHz/24-bit exclusive playtest → `streamFmt=192000/2/24 codec=2
+  rate=96000 attempts=2 fps=749 fail=0 resync=1` (2:1 retained);
+  `/analyze` clean; release build passed.  The stock initiator path
+  already preferred the best rate from the sink's `GET_CAPABILITIES`
+  sampling-frequency masks; this fix makes the sink-initiated acceptor
+  path consistent with it.

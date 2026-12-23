@@ -141,6 +141,32 @@ static uint8_t EadSelectSf(ULONG StreamRate, uint8_t AdvertisedMask,
     return best;
 }
 
+/* Highest codec rate in Rates that can carry StreamRate with integer
+ * decimation.  Used by the acceptor: when a sink-initiated stream was
+ * configured against the 48 kHz default before the Windows audio stream
+ * opened, a later 96 kHz/192 kHz stream must not silently stay at 48 kHz
+ * (2:1/4:1 decimation) when a higher rate is possible. */
+static ULONG EadBestRate(ULONG StreamRate, const ULONG *Rates, size_t RateCount)
+{
+    ULONG bestRate = 0;
+    ULONG bestFactor = 0;
+    size_t i;
+
+    for (i = 0; i < RateCount; i++) {
+        ULONG factor = EadDecimationFactor(StreamRate, Rates[i]);
+
+        if (factor == 0) {
+            continue;
+        }
+        if (bestRate == 0 || factor < bestFactor ||
+            (factor == bestFactor && Rates[i] > bestRate)) {
+            bestRate = Rates[i];
+            bestFactor = factor;
+        }
+    }
+    return bestRate;
+}
+
 static uint8_t EadSelectLdacSf(ULONG StreamRate, uint8_t AdvertisedMask)
 {
     static const ULONG rates[4] = { 44100u, 48000u, 88200u, 96000u };
@@ -1295,9 +1321,25 @@ BOOLEAN CA2dpSession::AcceptorConfigCompatible() const
     } else {
         return FALSE;
     }
-    return (codecRate != 0 && EadDecimationFactor(fmtRate, codecRate) != 0)
-               ? TRUE
-               : FALSE;
+    {
+        static const ULONG sbcRates[] = { 44100u, 48000u };
+        static const ULONG ldacRates[] = { 44100u, 48000u, 88200u, 96000u };
+        static const ULONG lhdcRates[] = { 44100u, 48000u, 96000u, 192000u };
+        ULONG bestRate;
+
+        if (codec == EAD_CODEC_SBC) {
+            bestRate = EadBestRate(fmtRate, sbcRates, 2);
+        } else if (codec == EAD_CODEC_LDAC) {
+            bestRate = EadBestRate(fmtRate, ldacRates, 4);
+        } else {
+            bestRate = EadBestRate(fmtRate, lhdcRates, 4);
+        }
+        /* Require the best local rate, not merely any rate that divides the
+         * stream rate: 96 kHz LDAC must upgrade from a 48 kHz default
+         * accept, while 192 kHz LDAC stays at 96 kHz (2:1) and 192 kHz SBC
+         * stays at 48 kHz (4:1). */
+        return (codecRate != 0 && codecRate == bestRate) ? TRUE : FALSE;
+    }
 }
 
 BOOLEAN CA2dpSession::HandleSetConfiguration(

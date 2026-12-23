@@ -3,9 +3,9 @@
 > 面向用户的安装、功能与已知限制请看根目录 [`README.md`](../README.md)。
 > 本文是开发者的架构、构建、测试与里程碑说明。
 >
-> **当前状态（2026-12-23）**：版本 `0.1.0.112`，Windows 11 x64 开发机测试签名运行；
-> `main` 领先 `origin/main` 13 个提交（未推送）；`testsigning` 开启，
-> `driver/restore-machine.ps1` 待需要时执行。
+> **当前状态（2026-12-23）**：版本 `0.1.0.113`，Windows 11 26H2 x64 开发机测试签名运行；
+> `origin/main` 已推送至 `615d6a7`；最新 0.1.0.113 修复 acceptor 在 96 kHz 流下停留在
+> 48 kHz LDAC 的问题。
 
 ---
 
@@ -29,7 +29,7 @@ EAD 是一个从公开规范独立实现的 Windows 蓝牙 **A2DP Source** 驱�
 
 ---
 
-## 2. 当前状态（0.1.0.112）
+## 2. 当前状态（0.1.0.113）
 
 | 项目 | 状态 |
 |---|---|
@@ -180,7 +180,7 @@ pwsh -File driver\sign-package.ps1   # 自签测试证书签 sys -> Inf2Cat -> �
 
 硬件验证记录不在此重复，见 `docs/audio-pump.md`（音频/ABR/队列）、
 `docs/bth-transport.md`（连接/通道生命周期）、`docs/config-app.md`（应用）与
-`docs/avrcp-review-2026-12-21.md`（AVRCP）。截至 0.1.0.112：驱动
+`docs/avrcp-review-2026-12-21.md`（AVRCP）。截至 0.1.0.113：驱动
 `build-driver.bat`、`-diag`、`build-analyze.bat`、应用 `build-app.bat`（0 警告）与
 用户态测试均通过。CI 配置见 `.github/workflows/ci.yml`（`windows-latest` 上运行
 `test/run-all-tests.bat` 并构建 `EadConfig` 应用；驱动本身需要本机 WDK，未纳入
@@ -217,6 +217,7 @@ GitHub-hosted CI，仍需本地 `build-driver.bat` / `build-analyze.bat` 验证�
 | M4e | sink 主动 A2DP（PSM 0x19 acceptor）+ 通道引用卸载修复 | ✅ 0.1.0.96–0.1.0.106 |
 | M4f | 编码器偏好即时重建 + 配置应用 UI/稳定性 | ✅ 0.1.0.107–0.1.0.109 |
 | M4g | 异步 TX 队列 + 安全 ABR + 链路拥塞提示 | ✅ 0.1.0.110–0.1.0.112 |
+| M4h | acceptor 按流格式重协商最佳采样率（修复 W820NB 96 kHz 被降到 48 kHz） | ✅ 0.1.0.113（W820NB 96k LDAC / 192k→96k 2:1 实测） |
 | M5 | LC3（LE Audio 路径） | ➖ 不在本驱动范围（LE Audio 由 Windows 系统蓝牙栈处理） |
 
 各版本详细根因、实验数据与验证记录在 `docs/audio-pump.md`；完整改动历史见 `git log`。
