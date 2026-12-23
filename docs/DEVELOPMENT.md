@@ -141,6 +141,12 @@ build-analyze.bat         :: /analyze 静态分析（除 WDK 头文件告警外�
 默认路径，找不到时通过 `vswhere` 自动定位已安装的 Visual Studio；WDK/SDK 路径仍按
 开发机 `C:\Program Files (x86)\Windows Kits\10` 假定，如安装位置不同需调整脚本。
 
+> **杀毒软件误报提示**：自行构建/测试签名的内核驱动容易触发杀毒软件启发式误报。
+> 已知火绒会把新构建的 `EadA2dp.sys` 报为 `Trojan/W64.ShellLoader.ht!crit` 并隔离，
+> 或在 `pnputil` 安装时删除 `C:\Windows\System32\DriverStore\Temp` 中的临时解压文件。
+> 确认来源后请对项目目录、`driver\build`、用户 `Temp` 和 DriverStore Temp 添加排除项；
+> 构建/签名脚本会把 Inf2Cat 的 TEMP 重定向到项目内的 `build\tmp`。
+
 ### 配置应用
 
 ```bat
