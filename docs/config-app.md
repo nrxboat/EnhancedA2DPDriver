@@ -145,25 +145,41 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
   避免 Explorer 对旧 exe 图标的缓存）。矢量源与重建脚本在
   `Assets/icon-src/`（Python + Pillow，用 Edge/Chrome headless 栅格化；
   `Assets/icon-src` 已从 WinUI 默认的 `Assets/**` Content 中移除）。
-- 页头：页面标题 + 右侧连接状态胶囊（绿点已连接 / 红点未连接，Tooltip 显示
-  控制设备路径或错误）；无管理员权限说明保留在页脚。
+- 页头：页面标题 + 右上角「控制设备」下拉框（取代旧连接状态胶囊）；下拉框按
+  蓝牙名称+地址列出全部控制设备，选择后立即切换查看/配置目标并保存到
+  `config.json`；ToolTip 显示当前设备名称、控制设备路径或连接错误；未连接/
+  无设备时禁用并显示对应占位文字（“未连接驱动控制设备”/“未找到驱动控制设备”），
+  断连时清空旧列表与选中项。无管理员权限说明保留在页脚。
 - 当前状态卡：大号当前编码（LDAC/SBC/无）+ 传输中/空闲徽章、编码格式摘要行
   （采样率/码率/PCM 输入位深）、两列键值信息（PCM 输入格式、LDAC 使用中质量档、
   编码器配置状态、控制设备配置），底部为 `InfoBar` 状态提示（空闲=Informational，
   LDAC 传输中=Success，SBC+不支持采样率/协商失败=Warning/Error）。
-- 设置区：以 SettingsCard 风格卡片呈现「控制设备」「首选编码器」「LDAC 质量」
-  「LHDC V5 质量」「测试音」「开机自动启动」；设备下拉框按蓝牙名称+地址列出，
-  每台设备独立保存/下发配置。
+- 设置区：以 SettingsCard 风格卡片呈现「首选编码器」「LDAC 质量」
+  「LHDC V5 质量」「测试音」「开机自动启动」；控制设备选择已移至页头右上角，
+  不再重复出现设置卡片；每台设备独立保存/下发配置。
   按设置页规范取消独立“应用”按钮，更改立即 `SET_CONFIG` 并保存到
   `%LOCALAPPDATA%\\EAD\\config.json`（成功/警告/失败通过 `InfoBar` 反馈，
   成功 3 秒后自动收起）；驱动控制设备未连接时先在本地保存，连接恢复后自动下发。
   页脚提供「打开 Windows 声音设置」HyperlinkButton（`ms-settings:sound`）。
-- 托盘/自启动：单实例互斥锁（`Local\EnhancedA2dpDriver.Config`）；关闭窗口最小化到
-  系统托盘（`TrayIcon.cs`，消息窗口 + `Shell_NotifyIcon`，右键菜单“打开配置/退出”）；
+- 托盘/自启动：单实例互斥锁（`Local\EnhancedA2dpDriver.Config`）+ 激活事件
+  （`Local\EnhancedA2dpDriver.Config.Activate`）；再次启动 exe 会向首实例发信号
+  并从托盘恢复/前置已有窗口，而不是静默退出；关闭窗口最小化到系统托盘
+  （`TrayIcon.cs`，消息窗口 + `Shell_NotifyIcon`，右键菜单“打开配置/退出”）；
   “开机自动启动”开关写 HKCU Run（`"...\EadConfig.exe" --minimized`），登录后隐藏启动到托盘。
 - 实时统计卡：帧率、最大延迟、唤醒/秒、发送耗时平均/最大、Resync、累计编码帧、
   已发/失败包、协商尝试次数，3 列网格；每秒轮询一次（每次打开/关闭控制设备，
   PnP 禁用/重启用时自动重连）。
+- 稳定性修复（2026-12-23）：`EadNative.SetConfig` 校验驱动返回的
+  `Size`/`Version`，结构不匹配时抛出明确错误而不是下发未知结构；
+  `AppSettings.Normalize` 用 `Keys.ToList()` 遍历并移除 `Devices` 字典中的
+  null 项，损坏的 `config.json` 不再触发 `NullReferenceException`；
+  `ShowFromTray` 从托盘/激活事件线程通过 `DispatcherQueue` 切回 UI 线程再
+  `AppWindow.Show()`/`Activate()`。
+- 验证（2026-12-23，驱动 0.1.0.107）：应用构建 0 警告/0 错误；UIA 读到页头
+  “控制设备”ComboBox 且已启用，截图确认右上角显示
+  `EAD - OPPO Enco Free4 (A8:E6:E8:8F:A5:AD)`，状态卡显示 LHDC V5 / 96 kHz /
+  PCM 24-bit / 400 kbps 传输中，设置区无重复控制设备卡片；再次启动 exe 后
+  进程数保持 1 且窗口可从托盘恢复前置。
 - 交互验证（2026-12-20，驱动仍为 0.1.0.30，仅应用改动）：深色/浅色主题截图
   检查通过；用 UI Automation 切换「仅 SBC → 仅 LDAC」、LDAC 质量
   `ABR → HQ`、测试音开→关，驱动 `GET_CONFIG`/`config.json` 均即时变化并恢复为

@@ -39,22 +39,14 @@
                         <TextBlock Text="音频" Style="{ThemeResource TitleTextBlockStyle}" />
                         <TextBlock Text="管理蓝牙音频编码器并查看 A2DP 链路实时状态"
                                    Style="{ThemeResource BodyTextBlockStyle}"
-                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                   Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                   TextWrapping="Wrap" />
                     </StackPanel>
-                    <Border Grid.Column="1" x:Name="ConnectionPill" VerticalAlignment="Center"
-                            CornerRadius="14" Padding="12,6"
-                            Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                            BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
-                            BorderThickness="1">
-                        <StackPanel Orientation="Horizontal" Spacing="8">
-                            <Ellipse x:Name="ConnectionDot" Width="8" Height="8"
-                                     VerticalAlignment="Center"
-                                     Fill="{ThemeResource SystemFillColorNeutralBrush}" />
-                            <TextBlock x:Name="DeviceStatusText" Text="正在连接…"
-                                       Style="{ThemeResource CaptionTextBlockStyle}"
-                                       VerticalAlignment="Center" />
-                        </StackPanel>
-                    </Border>
+                    <ComboBox Grid.Column="1" x:Name="DeviceCombo" Width="340"
+                              VerticalAlignment="Center"
+                              PlaceholderText="正在检测驱动控制设备…"
+                              AutomationProperties.Name="控制设备"
+                              SelectionChanged="DeviceCombo_SelectionChanged" />
                 </Grid>
 
                 <!-- Current state -->
@@ -128,7 +120,7 @@
                                            Style="{ThemeResource BodyTextBlockStyle}" />
                             </StackPanel>
                             <StackPanel Grid.Row="1" Grid.Column="1" Spacing="2">
-                                <TextBlock Text="控制设备配置"
+                                <TextBlock Text="驱动配置（已生效）"
                                            Style="{ThemeResource CaptionTextBlockStyle}"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock x:Name="DriverConfigValue" Text="—"
@@ -147,26 +139,6 @@
                 <StackPanel Spacing="8">
                     <TextBlock Text="播放设置" Style="{ThemeResource BodyStrongTextBlockStyle}" />
                     <StackPanel Spacing="4">
-                        <Border Style="{StaticResource SettingCardBorderStyle}">
-                            <Grid ColumnSpacing="20">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <StackPanel Spacing="2" VerticalAlignment="Center">
-                                    <TextBlock Text="控制设备" Style="{ThemeResource BodyTextBlockStyle}" />
-                                    <TextBlock Text="选择要查看和配置的蓝牙耳机；每台设备单独保存并下发自己的设置。"
-                                               Style="{ThemeResource CaptionTextBlockStyle}"
-                                               Foreground="{ThemeResource TextFillColorSecondaryBrush}"
-                                               TextWrapping="Wrap" />
-                                </StackPanel>
-                                <ComboBox Grid.Column="1" x:Name="DeviceCombo" Width="280"
-                                          VerticalAlignment="Center"
-                                          AutomationProperties.Name="控制设备"
-                                          SelectionChanged="DeviceCombo_SelectionChanged" />
-                            </Grid>
-                        </Border>
-
                         <Border Style="{StaticResource SettingCardBorderStyle}">
                             <Grid ColumnSpacing="20">
                                 <Grid.ColumnDefinitions>
@@ -382,7 +354,7 @@
                     <TextBlock Style="{ThemeResource CaptionTextBlockStyle}"
                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                TextWrapping="Wrap"
-                               Text="PCM 格式（44.1/48/96/192 kHz，16/24 bit）在 Windows 声音设置 → 输出设备 → 格式中选择；仅 SBC 时请使用 44.1 或 48 kHz。控制设备：\\.\EadCtl · 每秒自动刷新 · 无需管理员权限。" />
+                               Text="PCM 格式（44.1/48/96/192 kHz，16/24 bit）在 Windows 声音设置 → 输出设备 → 格式中选择；仅 SBC 时请使用 44.1 或 48 kHz。控制设备：右上角选择 · 每秒自动刷新 · 无需管理员权限。" />
                 </StackPanel>
             </StackPanel>
         </ScrollViewer>

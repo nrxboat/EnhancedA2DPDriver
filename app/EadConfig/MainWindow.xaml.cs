@@ -17,6 +17,7 @@ namespace EadConfig;
 public sealed partial class MainWindow : Window
 {
     private readonly AppSettings _settings;
+    private readonly DispatcherQueue _queue;
     private readonly DispatcherQueueTimer _timer;
     private readonly DispatcherQueueTimer _infoTimer;
     private TrayIcon? _tray;
@@ -35,7 +36,6 @@ public sealed partial class MainWindow : Window
     private bool _windowSized;
     private string? _activeCtlPath;
     private string? _activeDeviceKey;
-    private int _ctlCount;
     private List<DeviceEntry> _devices = new();
     private readonly HashSet<string> _pushedDeviceTokens = new();
     private string _deviceListSignature = "";
@@ -56,13 +56,13 @@ public sealed partial class MainWindow : Window
         _activeDeviceKey = _settings.LastDeviceKey;
         LoadSettingsIntoControls(_settings.GetDeviceSettings(_activeDeviceKey ?? ""));
 
-        DispatcherQueue queue = DispatcherQueue.GetForCurrentThread();
-        _timer = queue.CreateTimer();
+        _queue = DispatcherQueue.GetForCurrentThread();
+        _timer = _queue.CreateTimer();
         _timer.Interval = TimeSpan.FromMilliseconds(1000);
         _timer.Tick += (_, _) => Poll();
         _timer.Start();
 
-        _infoTimer = queue.CreateTimer();
+        _infoTimer = _queue.CreateTimer();
         _infoTimer.Interval = TimeSpan.FromSeconds(3);
         _infoTimer.IsRepeating = false;
         _infoTimer.Tick += (_, _) =>
@@ -279,6 +279,11 @@ public sealed partial class MainWindow : Window
 
     public void ShowFromTray()
     {
+        if (!_queue.HasThreadAccess)
+        {
+            _queue.TryEnqueue(ShowFromTray);
+            return;
+        }
         AppWindow.Show();
         Activate();
     }
@@ -412,19 +417,20 @@ public sealed partial class MainWindow : Window
     {
         if (connected)
         {
-            ConnectionDot.Fill = SuccessBrush();
-            DeviceStatusText.Text = _ctlCount > 1
-                ? $"已连接驱动控制设备（{_ctlCount}）"
-                : "已连接驱动控制设备";
-            ToolTipService.SetToolTip(ConnectionPill,
-                "当前设备：" + (_activeCtlPath ?? EadNative.DevicePath));
+            DeviceCombo.IsEnabled = true;
+            DeviceCombo.PlaceholderText = "选择控制设备";
+            DeviceEntry? active = _devices.FirstOrDefault(d => d.Key == _activeDeviceKey);
+            string tooltip = active != null
+                ? $"当前控制设备：{active.Display}\n路径：{active.Path}"
+                : $"当前控制设备：{_activeCtlPath ?? EadNative.DevicePath}";
+            ToolTipService.SetToolTip(DeviceCombo, tooltip);
         }
         else
         {
-            ConnectionDot.Fill = CriticalBrush();
-            DeviceStatusText.Text = "未连接驱动控制设备";
-            ToolTipService.SetToolTip(ConnectionPill, error != null
-                ? $"{EadNative.DevicePath}：{error}"
+            DeviceCombo.IsEnabled = false;
+            DeviceCombo.PlaceholderText = "未连接驱动控制设备";
+            ToolTipService.SetToolTip(DeviceCombo, error != null
+                ? $"驱动控制设备错误：{error}"
                 : "等待驱动控制设备出现");
         }
     }
@@ -443,7 +449,45 @@ public sealed partial class MainWindow : Window
                 selected = item;
             }
         }
-        DeviceCombo.SelectedItem = selected ?? (DeviceCombo.Items.Count > 0 ? DeviceCombo.Items[0] : null);
+        if (DeviceCombo.Items.Count == 0)
+        {
+            DeviceCombo.SelectedItem = null;
+            DeviceCombo.PlaceholderText = "未找到驱动控制设备";
+        }
+        else
+        {
+            DeviceCombo.SelectedItem = selected ?? DeviceCombo.Items[0];
+            DeviceCombo.PlaceholderText = "选择控制设备";
+        }
+        _suppressSettingEvents = false;
+    }
+
+    private void ClearDeviceCombo(string placeholder)
+    {
+        _suppressSettingEvents = true;
+        DeviceCombo.Items.Clear();
+        DeviceCombo.SelectedItem = null;
+        DeviceCombo.PlaceholderText = placeholder;
+        _suppressSettingEvents = false;
+    }
+
+    private void SyncDeviceComboSelection(string key)
+    {
+        _suppressSettingEvents = true;
+        if (DeviceCombo.SelectedItem is ComboBoxItem current &&
+            (string?)current.Tag == key)
+        {
+            _suppressSettingEvents = false;
+            return;
+        }
+        foreach (object item in DeviceCombo.Items)
+        {
+            if (item is ComboBoxItem ci && (string?)ci.Tag == key)
+            {
+                DeviceCombo.SelectedItem = ci;
+                break;
+            }
+        }
         _suppressSettingEvents = false;
     }
 
@@ -514,7 +558,6 @@ public sealed partial class MainWindow : Window
                         ? $"控制设备无法读取：{lastPathError.Message}"
                         : "未找到驱动控制设备");
             }
-            _ctlCount = entries.Count;
             _devices = entries;
 
             string signature = string.Join("|", entries.Select(e => e.Key + ":" + e.Display));
@@ -531,18 +574,9 @@ public sealed partial class MainWindow : Window
                                      ?? entries.OrderByDescending(e => e.Status.Attempts).First();
                 SelectDevice(chosen);
                 active = chosen;
-                _suppressSettingEvents = true;
-                foreach (object item in DeviceCombo.Items)
-                {
-                    if (item is ComboBoxItem ci && (string?)ci.Tag == chosen.Key)
-                    {
-                        DeviceCombo.SelectedItem = ci;
-                        break;
-                    }
-                }
-                _suppressSettingEvents = false;
             }
             _activeCtlPath = active.Path;
+            SyncDeviceComboSelection(active.Key);
 
             if (!_connected)
             {
@@ -604,10 +638,11 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             _connected = false;
-            _ctlCount = 0;
+            _activeCtlPath = null;
             _pushedDeviceTokens.Clear();
             _deviceListSignature = "";
             _devices.Clear();
+            ClearDeviceCombo("未连接驱动控制设备");
             SetConnectionState(false, ex.Message);
             ClearDynamicValues(ex.Message);
         }

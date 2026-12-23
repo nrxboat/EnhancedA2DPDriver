@@ -1107,12 +1107,10 @@ ULONG CA2dpSession::BuildLocalSeps(_Out_writes_(Capacity) EAD_LOCAL_SEP *Seps,
         { EAD_SEID_SBC,  EAD_CODEC_SBC  }
     };
     static const EAD_LOCAL_SEP ldacOrder[] = {
-        { EAD_SEID_LDAC, EAD_CODEC_LDAC },
-        { EAD_SEID_SBC,  EAD_CODEC_SBC  }
+        { EAD_SEID_LDAC, EAD_CODEC_LDAC }
     };
     static const EAD_LOCAL_SEP lhdcOrder[] = {
-        { EAD_SEID_LHDC, EAD_CODEC_LHDC },
-        { EAD_SEID_SBC,  EAD_CODEC_SBC  }
+        { EAD_SEID_LHDC, EAD_CODEC_LHDC }
     };
     static const EAD_LOCAL_SEP sbcOrder[] = {
         { EAD_SEID_SBC, EAD_CODEC_SBC }

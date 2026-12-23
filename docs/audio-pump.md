@@ -951,3 +951,11 @@ Hands-Free endpoint when EAD failed to load after a Bluetooth off→on.
   plus the existing `avdtp_ldac_test`) and `/analyze` pass.  OPPO Enco Free
   4 was powered off during this session, so its initiator path (unchanged
   except matching local SEIDs) was not re-run; W820NB covers LDAC+SBC.
+- **0.1.0.107 — explicit codec preference honoured by the acceptor:** the
+  acceptor's `ldacOrder`/`lhdcOrder` SEP tables still appended SBC as a
+  fallback even when `PreferredCodec` was "LDAC only" or "LHDC V5 only", so
+  OPPO Enco Free 4 (which initiates A2DP itself and runs LHDC V5) could be
+  offered SBC and negotiate it despite the explicit preference.  Those two
+  tables now expose only the requested SEP; AUTO still advertises
+  LDAC + LHDC + SBC.  Hardware-verified on OPPO Enco Free 4: `stream=1
+  codec=3 rate=96000 attempts=1`, app shows LHDC V5 96 kHz / 400 kbps.

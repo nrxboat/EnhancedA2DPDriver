@@ -169,8 +169,14 @@ internal sealed class AppSettings
             _ => "auto",
         };
         Devices ??= new();
-        foreach (DeviceSettings settings in Devices.Values)
+        foreach (string key in Devices.Keys.ToList())
         {
+            DeviceSettings? settings = Devices[key];
+            if (settings == null)
+            {
+                Devices.Remove(key);
+                continue;
+            }
             settings.Normalize();
         }
     }

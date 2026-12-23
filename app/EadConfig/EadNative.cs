@@ -261,10 +261,16 @@ internal static class EadNative
         cfg.Size = (uint)Marshal.SizeOf<EadConfigData>();
         cfg.Version = IoctlVersion;
         using SafeFileHandle h = Open(path);
-        if (!DeviceIoControlSetConfig(h, IoctlSetConfig, ref cfg, cfg.Size,
-                                      out EadConfigData outCfg, cfg.Size, out _, IntPtr.Zero))
+        uint size = (uint)Marshal.SizeOf<EadConfigData>();
+        if (!DeviceIoControlSetConfig(h, IoctlSetConfig, ref cfg, size,
+                                      out EadConfigData outCfg, size, out _, IntPtr.Zero))
         {
             throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+        if (outCfg.Size != size || outCfg.Version != IoctlVersion)
+        {
+            throw new InvalidOperationException(
+                $"驱动返回的配置结构不匹配（size={outCfg.Size}, version={outCfg.Version}）");
         }
         return outCfg;
     }
