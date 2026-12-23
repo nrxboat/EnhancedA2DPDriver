@@ -1,5 +1,9 @@
 # Enhanced A2DP Driver (EAD) — 一个独立实现的 Windows A2DP 源驱动
 
+> **开发者文档（2026-12-23 更新）**：面向用户的安装、功能和已知限制请看根目录
+> [`README.md`](../README.md)。本文保留项目架构、构建、签名路径与开发里程碑。
+> 当前工程版本为 **0.1.0.112**（测试签名运行于开发机；正式签名方案暂搁置）。
+
 用公开规范与公开资料实现 Windows 蓝牙 A2DP 源（Source）驱动，让 Windows 能用上比 SBC 更好的
 蓝牙音频编解码器。
 
@@ -85,39 +89,44 @@ WASAPI / DirectSound 能直接选它、系统音量、媒体键都能用。
 
 ```
 EnhancedA2dpDriver/
-├─ README.md                     本文件
+├─ README.md                     用户版说明（功能、安装、已知限制）
 ├─ HANDOFF.md                    跨会话交接：现状、坑、下一步
+├─ docs/                         设计、审核与历史记录（DEVELOPMENT.md 本文件）
 ├─ driver/
-│  ├─ EadA2dp.inf               驱动安装描述（设备节点、服务注册、KS 过滤器）
-│  ├─ Adapter.cpp                DriverEntry / PnP、PortCls 子设备装配
+│  ├─ EadA2dp.inf               驱动安装描述（设备节点、服务注册、KS 过滤器、AVRCP stub）
+│  ├─ Adapter.cpp                DriverEntry / PnP、PortCls 子设备装配、音量桥/控制设备
 │  ├─ MiniportWaveRT.cpp         WaveRT 小端口 + 流（软件位置、通知定时器）
-│  ├─ MiniportTopology.cpp       Topology 小端口
+│  ├─ MiniportTopology.cpp       Topology 小端口（音量/静音/Jack 节点）
 │  ├─ Tables.h                   端点广告的格式与 KSPIN 描述符
-│  ├─ BthTransport.{h,cpp}       BRB / L2CAP 客户端（开通道、收发、取消）
-│  ├─ A2dpSession.{h,cpp}        AVDTP 信令会话线程（发现→配置→开流→START）
-│  ├─ AudioPump.{h,cpp}          音频泵：WaveRT 缓冲 → SBC → RTP → Send
+│  ├─ BthTransport.{h,cpp}       BRB / L2CAP 客户端（开通道、收发、取消、PSM server）
+│  ├─ A2dpSession.{h,cpp}        AVDTP 信令会话线程（source initiator + sink acceptor）
+│  ├─ AudioPump.{h,cpp}          音频泵：WaveRT 缓冲 → 编码 → 异步 TX 队列 → RTP → Send
+│  ├─ AvrcpSession.{h,cpp}       AVCTP/AVRCP 会话（CT 绝对音量 + TG 媒体键/音量）
+│  ├─ VhfButtons.{h,cpp}         VHF consumer HID 媒体键
 │  ├─ BthDiag.{h,cpp}            仅 -diag 构建启用的寄存器诊断
 │  ├─ build-driver.bat           编译发布版 / -diag 版驱动
 │  ├─ build-analyze.bat          全量 /analyze 静态分析
-│  ├─ sign-package.ps1           签名并暂存安装包
+│  ├─ sign-package.ps1           测试签名并暂存安装包
 │  ├─ run-m1-test.ps1            硬件测试：prepare / observe / cleanup / status
 │  └─ restore-machine.ps1        一键恢复机器（卸包、回退、关测试签名）
 ├─ app/
-│  ├─ EadConfig/                 WinUI 3 配置应用（C# .NET 8）
+│  ├─ EadConfig/                 WinUI 3 配置应用（C# .NET 8，多设备/ABR/统计/托盘）
 │  └─ build-app.bat              构建配置应用
 ├─ include/
-│  ├─ avdtp.h                    AVDTP 信令结构、消息、编解码器能力结构
+│  ├─ avdtp.h / avrcp.h          AVDTP / AVCTP+AVRCP 结构、消息、编解码器能力
 │  ├─ ead_ioctl.h                控制设备 IOCTL / 配置状态契约
-│  ├─ sbc.h                      SBC 编解码参数与 API
+│  ├─ sbc.h / pcm_resample.h     SBC 参数 API / 整数抽取
+│  ├─ volume_taper.h             Windows 音量曲线 ↔ AVRCP 映射
 │  └─ a2dp_media.h               RTP + 媒体载荷头打包接口
 ├─ src/
-│  ├─ avdtp.c                    AVDTP 信令消息的解析与构造
-│  ├─ sbc_encoder.c              SBC 编码器（分析滤波器组 + 量化 + 比特流打包）
-│  ├─ sbc_tables.c               附录 B 的表（原型、偏移、比例因子）
-│  └─ a2dp_media.c               RTP 头 + Figure 4.3 媒体头
-├─ test/                         用户态测试（sbc_test、a2dp_media_test、avdtp_ldac_test 等）
+│  ├─ avdtp.c / avrcp.c          AVDTP / AVRCP 消息解析与构造
+│  ├─ sbc_encoder.c / sbc_tables.c  SBC 编码器及附录 B 表
+│  └─ a2dp_media.c               RTP 头 + 媒体载荷头
+├─ test/                         用户态测试（sbc/a2dp_media/avdtp_ldac/avrcp/lhdc/ioctl 等）
+├─ build/                        本机构建输出与临时产物（gitignore）
 ├─ third_party/libldac/          Sony libldac（Apache-2.0，子模块）
-└─ docs/                         设计与审核文档
+├─ third_party/lhdcv5/           LHDC V5 C99 编码器（Apache-2.0 + KISS FFT BSD-3，子模块）
+└─ third_party/*                 其余子模块与本地素材
 ```
 
 ---
@@ -196,6 +205,8 @@ pnputil /add-driver EadA2dp.inf /install
 | **M4c** | LHDC 格式切换 + 44.1 kHz 读取提前量修复（0.1.0.69/0.1.0.70） | ✅ 2026-12-22 OPPO Enco Free 4 硬件验证：Windows 声音格式在 96/48/192/44.1 kHz 间切换后音质正常（实际配置变化改为关流并用 `SET_CONFIGURATION` 重建，不再依赖原地 `RECONFIGURE`；格式切换关闭跳过 2 s 重试退避）；泵 `lead = blockBytes/2 + frameBytes` 修复 44.1 kHz 持续 `resync`（现 `fps=183`、`resync=1`）；详见 `docs/audio-pump.md` 0.1.0.69/70 |
 | **M4d** | 连接状态/端点随蓝牙实际连接变化 + 蓝牙关→开驱动重载修复（0.1.0.71–0.1.0.83） | ✅ 2026-12-22 W820NB 硬件验证：会话线程用 `BRB_ACL_GET_MODE` 轮询 ACL，把 `LinkConnected` 通过拓扑 Jack `KSPROPSETID_Jack` 的 `IsConnected` + `KSEVENT_PINCAPS_JACKINFOCHANGE` 发布给 Windows（`EAD_STATUS` 200 字节含 `LinkConnected`，配置应用重建）；耳机断电/断开后 EAD 端点变为未插入/消失。修复播放中蓝牙关→开导致 `0xC000038E STATUS_DRIVER_FAILED_PRIOR_UNLOAD` 的根因：teardown 用的 `CancelPending()` 是黏性标志，把随后的 `BRB_L2CA_CLOSE_CHANNEL` 也立即取消，BTHPORT 保留 L2CAP 通道及其 `ReferenceObject`（适配器 FDO）引用；改为 `CancelPendingOnce()`（仅取消当前在飞 BRB）后，播放中蓝牙关→开 ~1.7 s 内完成卸载并重载成功、无 Event 219，重连后 LDAC 48 kHz 播放正常（`frames=1125`、`fail=0`）。详见 `docs/audio-pump.md` 0.1.0.71–0.1.0.83 与 `docs/bth-transport.md` |
 | **M4e** | 耳机主动发起 A2DP（PSM 0x19 L2CAP server + AVDTP acceptor）+ 通道引用卸载修复（0.1.0.96–0.1.0.106） | ✅ 2026-12-23 W820NB 硬件验证：耳机开机重连后会主动打开 PSM 0x19 信令通道；EAD 注册 L2CAP server 并运行 acceptor（DISCOVER/GET_CAPABILITIES/GET_ALL_CAPABILITIES/SET_CONFIGURATION/GET_CONFIGURATION/OPEN/START/SUSPEND/CLOSE/ABORT/DELAY_REPORT），本地 SEP 为 SEID1 SBC / 2 LDAC / 3 LHDC（按当前 PCM 格式或 48 kHz 默认值生成能力）；W820 关机再开机后 `attempts=2`、LDAC 48 kHz 正常播放（`frames=3380 fail=0`），用户确认有声音。修复清理阶段暴露的 `0xC000038E` 回归：BTHPORT 在断链时关闭 A2DP 信令通道后未释放通道对适配器 FDO 的 `ReferenceObject`，改为 A2DP 通道不带回调/引用（仍请求 MTU/QoS，轮询收发），并补齐 PSM 注册/注销、断链不发送 CLOSE 与旧连接 Reject；播放中蓝牙关→开 6 节点 `OK`、无 Event 219；详见 `docs/audio-pump.md` 0.1.0.96–0.1.0.106 与 `docs/bth-transport.md` |
+| **M4f** | 编码器偏好即时生效 + 配置应用 UI/稳定性更新（0.1.0.107–0.1.0.109） | ✅ 0.1.0.107 修复 acceptor 在显式“仅 LDAC/仅 LHDC”下仍附带 SBC SEP 的问题（OPPO LHDC 96 kHz 验证）；0.1.0.108/109 切换首选编码器时立即关闭当前 AVDTP 流并按新偏好重协商（48 kHz 与 192 kHz/24-bit 实测 AUTO↔SBC、LHDC）；`PublishStatus` 在泵停止时清零窗口统计，应用区分“传输中/流已建立/空闲”；配置应用顶部设备下拉框替代连接状态胶囊、单实例激活恢复托盘窗口、SetConfig 返回结构校验、损坏 config.json 保护；详见 `docs/audio-pump.md` 0.1.0.107–0.109 与 `docs/config-app.md` |
+| **M4g** | 高码率 TX 卡顿修复 + 安全 ABR + 链路拥塞提示（0.1.0.110–0.1.0.112） | ✅ 定位细碎沙沙声根因：固定 LHDC 1000/LDAC HQ 990 kbps 超过当前链路时可导致 BRB 发送阻塞 12–25 ms，旧泵线程阻塞后 Resync 丢帧；新增异步 TX 线程 + 32 包队列（约 160 ms），泵线程不再被同步发送阻塞；ABR 改用 TX 队列深度作为健康指标，LHDC AUTO 从 900 起步、LDAC ABR 从 SQ 起步、降档后本流粘滞不再升档，30 s 健康才探测上一档；应用新增链路拥塞 InfoBar 与默认 LDAC ABR；默认 OPPO `LHDC/自动`、W820NB `LDAC/ABR`。OPPO 0.1.0.112 实测：AUTO 从 900 一次降档到 500 后稳定（`fps=199 fail+0 resync+0 sendMax<0.9 ms`）；48 kHz 独占启动/停止、radio off→on 重载正常；静态分析通过。详见 `docs/audio-pump.md` 0.1.0.110–0.112 与 `docs/config-app.md` |
 | **M5** | LC3（LE Audio 路径） | ⬜ |
 
 现状细节、已踩过的坑（`HANDOFF.md` §7）与下一步见 [`HANDOFF.md`](HANDOFF.md)；

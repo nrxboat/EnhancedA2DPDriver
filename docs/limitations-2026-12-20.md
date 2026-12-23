@@ -12,6 +12,23 @@
 - **P2** — 功能与体验缺口
 - **P3** — 工程卫生与可维护性
 
+> **当前进展快照（2026-12-23，0.1.0.112；本文其余部分保留 2026-12-20 基线 0.1.0.30 的原始记录）**：
+> - 已落地并在真机验证：LDAC/LHDC V5/SBC 与 192 kHz 整数抽取、sink 主动 A2DP acceptor
+>   （0.1.0.96–106）、AVRCP 媒体键+绝对音量（W820NB/OPPO Enco Free 4，部分实现，
+>   见 `docs/avrcp-review-2026-12-21.md` §9）、编码器偏好即时重建（0.1.0.109）、
+>   异步 TX 队列 + 安全 ABR + 链路拥塞提示（0.1.0.110–112）、多设备配置应用、
+>   端点连接存在性（Jack）与卸载/重载修复。
+> - P1 3.1–3.9 已基本修复并有构建/测试记录；**仍开放的发布/功能项**：
+>   - 无生产签名/安装包/卸载/升级；当前开发机仍为测试签名 0.1.0.112（`restore-machine` 待执行）；
+>   - 根目录无 `LICENSE` / `THIRD_PARTY_NOTICES`；LHDC 商业授权待评估；
+>   - ARM64 仅在 INF 声明（未构建/未验证），Windows 10 / 其他耳机未验证；
+>   - 仅整数盒式抽取（不支持 44.1↔48 非整数比/上采样）；无 AAC-LC/aptX/LC3；
+>   - 单流/单设备（不支持多副耳机同时播放）；
+>   - AVRCP 元数据/Browsing/通知/分片/TL 匹配等未完成（§9.3 清单）；
+>   - 无 APO/sysfx、WMI/WPP ETW、CI；构建脚本硬编码本机 VS/WDK 路径。
+> - 旧的“待硬件验证”注记是 2026-12-20 当时状态；后续硬件验证记录见
+>   `docs/audio-pump.md`、`docs/config-app.md`、`docs/avrcp-review-2026-12-21.md` 与 `HANDOFF.md`。
+
 > **新 EAD 仓库中的状态（2026-12-20，`00c524f`）**：
 > - 2.5 命名问题已解决：项目已完整改名为 Enhanced A2DP Driver (EAD)，驱动/服务/控制设备/应用/配置路径全部切换为 EAD 命名。
 > - 2.3 的未使用 `ldacBT` 子模块已移除；新仓库只保留 `third_party/libldac` 子模块。
@@ -211,8 +228,11 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 
 - SBC bitpool 固定从 53 起，只按对端 min/max 钳制；对端 max > 53 时不会用满
   （`driver/A2dpSession.cpp:143-167`）；不能配置 block length/subbands/allocation。
-- ABR 覆盖 LDAC EQMID 与 LHDC AUTO（0.1.0.40）；启发式仍为简单窗口规则（`driver/AudioPump.cpp:1367-1456`）：阈值写死、
-  只看 1 s 窗口、无长期统计/迟滞（仅 20 s 升档），无 LDAC↔SBC 切换、无 SBC bitpool 调节。
+- ABR 覆盖 LDAC EQMID 与 LHDC AUTO；0.1.0.112 起健康判据改为 TX 队列深度
+  （≥12）、失败/丢包、Resync、平均发送耗时 >4 ms 与帧率，LHDC AUTO 从 900 kbps 起步、
+  LDAC ABR 从 SQ 起步，降档后本流不再反复升档（30 s 健康才探测上一档）；仍无
+  LDAC↔SBC 自动切换、无 SBC bitpool 调节；固定 1000/990 kbps 在链路吞吐不足时仍会
+  丢包（应用有拥塞警告，实际限制见 `docs/audio-pump.md` 0.1.0.110–112）。
 
 ### 4.5 系统集成
 

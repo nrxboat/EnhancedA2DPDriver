@@ -1,9 +1,12 @@
 # HANDOFF — Enhanced A2DP Driver (EAD)
 
-Written 2026-10-16 at the end of a long session, for whoever picks this up next.
+Written 2026-10-16; last updated **2026-12-23** (current code **0.1.0.112**, local `main`).
+User-facing documentation is now the root `README.md`; developer architecture/milestones
+are in `docs/DEVELOPMENT.md`.
 Read this first, then `docs/portcls-skeleton-plan.md` and `docs/brb-l2cap-contract.md`.
-Current gaps and improvement order (0.1.0.30, 2026-12-20): `docs/limitations-2026-12-20.md`.
-AVRCP media-key/absolute-volume root causes, final design and hardware results (0.1.0.68, 2026-12-22): `docs/avrcp-review-2026-12-21.md`.
+Current gaps and improvement order: `docs/limitations-2026-12-20.md` (with AVRCP §9);
+AVRCP design, verification and generic-device gaps: `docs/avrcp-review-2026-12-21.md`;
+audio/ABR/queue history: `docs/audio-pump.md`; config app: `docs/config-app.md`.
 
 ---
 
@@ -30,8 +33,11 @@ codecs than the in-box stack offers.
 
 | Thing | Status |
 |---|---|
+| **Current state (2026-12-23, 0.1.0.112)** | ✅ `main` at `e655240` (local, unpushed; 12 commits ahead of `origin/main` at 0.1.0.42). Installed/running on dev machine: **0.1.0.112 test-signed**; testsigning ON; `restore-machine.ps1` pending. Latest: immediate codec-preference rebuild (0.109), async TX queue + safe ABR + link-stress warning (0.112), user-facing README; OPPO AVRCP media keys/volume confirmed by user 2026-12-23; AVRCP standard-conformance gaps and unimplemented list in `docs/avrcp-review-2026-12-21.md` §9. |
+| **Signing / release** | Test-signed only (`driver/sign-package.ps1`, self-signed `CN=EAD Test`). Production signing (Microsoft Attestation) shelved pending an EV cert/Partner Center account; x64-only INF with ARM64 declarations still untested/unbuilt; no installer/license yet. |
+| **Hardware verification** | W820NB: LDAC/SBC, power-cycle reconnect, AVRCP, long soak from 2026-12-21/22. OPPO Enco Free 4: LHDC V5 48/96/192 kHz, format switching, SBC 48 kHz, codec-switch renegotiation, ABR/TX queue (0.112), AVRCP media keys/volume (user confirmed 2026-12-23). Other headsets/Windows 10/ARM64: not tested. |
 | Can we take the A2DP device node from in-box `BthA2dp`? | **YES — measured, not inferred** |
-| Codec availability | LDAC (Apache-2.0) ✅, LHDC V5 (Apache-2.0, hardware verified 2026-12-21) ✅, LC3 (Apache-2.0) ✅, aptX/HD (LGPL) ⚠️, SBC (spec) ✅, aptX LL ❌ |
+| Codec availability | Implemented: SBC (spec) ✅, LDAC (libldac Apache-2.0) ✅, LHDC V5 (Apache-2.0 + KISS FFT BSD-3) ✅. Not implemented: AAC-LC, aptX/aptX HD/aptX LL, LC3 (LE Audio). |
 | LDAC encoder building on Windows | ✅ `ldacBT_enc.lib` |
 | LHDC V5 encoder (2026-12-21) | ✅ kernel build/link + `/analyze` clean; user-mode `test/lhdc_test.c` (NO_MALLOC, 192 kHz cap, 48k/16 400k, 96k/24 1000k, 192k/24 1000k, mid-stream bitrate switch); AVDTP capability/SET_CONFIGURATION and 2-byte media packet byte-literal tests pass. **Hardware 2026-12-21 on OPPO Enco Free 4**: raw GET_CAPABILITIES/GET_ALL_CAPABILITIES bytes are `30 16 11 40 00` (advertises 44.1/48 kHz, 400 kbps max), but the sink accepts an extended SET_CONFIGURATION for 48/96/192 kHz at 1000 kbps; `0.1.0.36` tries the extended candidate first and falls back to the advertised candidate on rejection. Verified 48/96/192 kHz, 24-bit PCM, 1000 kbps: `codec=3`, `failed=0`, steady 199 frames/s, send avg ~270–280 µs after wake-up; 48/96/192 kHz sound normal (user confirmed); 0.1.0.40 AUTO starts at max negotiated bitrate with ABR step-down/step-up. Endpoint now advertises 16/24-bit x 44.1/48/96/192 kHz; LHDC context ~117 KB non-paged. Per-FDO control device: OPPO node is `\.\EadCtl1`/`\.\EadCtl2` (serial increments on restart), old W820NB node is `\.\EadCtl`. |
 | Integer decimation / 192 kHz compatibility (0.1.0.41) | ✅ kernel build/link + `/analyze` clean; `test/resample_test.c` (16/24/32-bit boxcar, negative rounding, 32-bit extremes, in-place, factor 2..8) passes; existing AVDTP/LHDC/IOCTL tests pass. Negotiation picks a codec rate equal to or an integer divisor of the KS stream rate (`EadSelectLdacSf/LhdcSf/SbcSf`, LHDC extended candidate still tried first then advertised-compatible fallback); `AudioPump` decimates by factor 2..8 (`include/pcm_resample.h`), test tone generated at codec rate. **Hardware 2026-12-21**: OPPO SBC-only 192 kHz/24-bit stream → `codec=1 rate=48000 stream=192000/2/24 failed=0 fps=375 resyncs=1` (4:1, two SBC frames/packet); OPPO SBC 96 kHz/24-bit → `rate=48000 failed=0 fps=374` (2:1); OPPO LHDC 192 kHz/24-bit regression → `codec=3 rate=192000 kbps=1000 failed=0 fps=199`; W820NB LDAC 192 kHz/24-bit → `codec=2 rate=96000 kbps=990 stream=192000/2/24 failed=0 fps=750` (2:1). 1 kHz test tone audible normal (user confirmed) after fixing the temporary WASAPI player to feed 20 ms chunks at 192 kHz (480-frame chunks underran at 192 kHz). Note: W820NB connected after boot initially showed `codec=0 attempts` increasing / no sound; after rebooting with the headset powered on, it negotiated and streamed normally. |
@@ -59,7 +65,7 @@ codecs than the in-box stack offers.
 | First live load (M1) | ✅ **PASSED 2026-10-23** — three bugs fixed: miniport→port unknown for `PcRegisterPhysicalConnection`; missing creator `AddRef` on `CAdapterCommon` (the four crashes); portcls's kernel `IID_IUnknown` ≠ COM-standard (fixed by handing out the port pointer + accepting both IUnknown values in our QIs).  Hardware: service **Running**, BthA2dp stopped, endpoint "扬声器 (Enhanced A2DP Driver…)" — `docs/crash-investigation.md` §7 addendum |
 | BRB/L2CAP contract | ✅ documented in `docs/brb-l2cap-contract.md` |
 | Build toolchain | ✅ WDK 10.0.26100 installed |
-| Dev machine | ✅ restored (2026-10-16: `recover-now.ps1` in Safe Mode — verifier reset, package+service deleted, test signing off; audio on in-box BthA2dp). Retest is **user-gated**; re-arm with `instrument.ps1` only when approved |
+| Dev machine | ⚠️ **Currently test-signed, not restored** (2026-12-23): 0.1.0.112 running, `testsigning ON`, `CN=EAD Test` trusted, EadConfig running, `EadCtl/EadCtl1` control devices present; restore with `driver/restore-machine.ps1` + reboot when done. (2026-10-16 restore note kept only as historical.) |
 
 ---
 
@@ -239,78 +245,57 @@ hardware runs they broke. The list is here so it does not repeat.
 
 ```
 EnhancedA2dpDriver/
-  README.md                        scope, codec reality, build & signing path, milestones
-  HANDOFF.md                       this file
-  build.bat                        compiles src/avdtp.c and src/sbc_tables.c
+  README.md                        user-facing overview, features, limitations, preview install
+  HANDOFF.md                       this file (history + current state)
   docs/
-    portcls-skeleton-plan.md       THE recipe: framework decision history, method sets,
-                                   base structs, entry points, sysvad reference, LOSC item
-    brb-l2cap-contract.md          L2CAP/BRB contract from bthddi.h + the A2DP BRB sequence
-    crash-investigation.md         THE crash runbook: armed state, ruled-out list with
-                                   artifacts, cdb analysis recipe, evidence inventory
-                                   (read this first before triggering another load)
+    DEVELOPMENT.md                 developer architecture, build, signing path, milestones
+    audio-pump.md                  pump, codecs, ABR, async TX queue and failure history
+    bth-transport.md               BRB/L2CAP/AVDTP connection and channel lifetime
+    brb-l2cap-contract.md          L2CAP/BRB contract from bthddi.h + A2DP BRB sequence
+    config-app.md                  EadConfig app + control IOCTLs
+    avrcp-review-2026-12-21.md     AVRCP design, verification, §9 conformance/unimplemented list
+    limitations-2026-12-20.md      gaps and improvement order (updated with AVRCP §9)
+    crash-investigation.md         crash runbook / historical investigation
+    code-review-2026-*.md, fix-*.md, portcls-skeleton-plan.md, sbc-implementation.md
   driver/
-    EadA2dp.h                 shared header: includes, pool tag, DPF, pin
-                                   enums, factories, helpers, operator new decl
-    Tables.h                       KS descriptor tables (formats, ranges, pins,
-                                   connections, wave + topology filter descriptors)
-    Adapter.h / Adapter.cpp        PortClassDeviceContext view, CAdapterCommon
-                                   (IAdapterPowerManagement), DriverEntry /
-                                   AddDevice / StartDevice / PnpHandler,
-                                   InstallSubdevice, pool new/delete
-    MiniportWaveRT.h / .cpp        CMiniportWaveRT + CMiniportWaveRTStream —
-                                   software position, ExTimer notification, no DMA
-    MiniportTopology.h / .cpp      CMiniportTopology (bridge pins only)
-    guids.cpp                      IID_*/CLSID_Port* definitions (portcls.h
-                                   declares these without defining them)
-    build-driver.bat               cl/link straight against the WDK km headers
-                                   and libs; see §12 for the flags that matter
-    sign-package.ps1               sign .sys -> Inf2Cat -> sign catalog (no
-                                   elevation); output lands in build\stage
-    run-m1-test.ps1                elevated M1 runtime test phases
-                                   prepare/observe/cleanup/status
-    m1-test.cmd                    self-elevating launcher for the above;
-                                   transcripts at build\m1-<phase>.log
-    instrument.ps1                 arm / verifier / disarm / status — the crash
-                                   instrumentation (Verifier + dump config)
-    recover.ps1 / gather2.ps1      elevated one-shot recovery; read-only forensics
-    EadA2dp.inf               BTHENUM binding, KS interfaces, no vendor
-                                   identifiers.  Contains the measured
-                                   device-tree evidence and the DriverVer
-                                   tie-break note.  Inf2Cat-validated
-                                   (DriverVer kept <= the UTC day).
-  include/
-    avdtp.h                        AVDTP structures + codec capability schema
-    sbc.h                          SBC frame format + encoder interface
-  src/
-    avdtp.c                        AVDTP header/discover/capabilities/SET_CONFIGURATION
-                                   (compiles clean at /W4; vendor + SBC parsing verified)
-    sbc_tables.c                   scale-factor table filled; filter + alloc-offset tables
-                                   DELIBERATELY absent — transcribe from A2DP Annex B
-  test/
-    bindtest.c/.inf                the M1 stub driver (proven)
-    bindtest.ps1                   prepare / observe / cleanup / status harness
-    avdtp_ldac_test.c              user-mode harness (LDAC rate + byte-literal
-                                   conformance: SBC cap/config, LDAC vendor, DISCOVER)
-    build-*.bat, sign-bindtest.ps1, msvc_compat.h, shims/unistd.h
-third_party/libldac/              Sony LDAC, Apache-2.0, AOSP clone (encoder only)
-third_party/lhdcv5/               LHDC V5 C99 encoder, Apache-2.0 + KISS FFT BSD-3
-_tools/specs/                      local copies of public Bluetooth SIG specs (AVDTP 1.3,
-                                   A2DP 1.3.2) used for section citations; not build inputs
+    EadA2dp.h / EadA2dp.inf        shared header / BTHENUM binding + KS interfaces
+    Tables.h                       KS descriptor tables (formats, ranges, pins)
+    Adapter.h / Adapter.cpp        DriverEntry/PnP, CAdapterCommon, control IOCTL, volume bridge
+    MiniportWaveRT.h / .cpp        WaveRT miniport/stream (software position, ExTimer)
+    MiniportTopology.h / .cpp      topology miniport (volume/mute/jack nodes)
+    BthTransport.h / .cpp          BRB/L2CAP transport, PSM server, cancel scopes
+    A2dpSession.h / .cpp           AVDTP initiator + sink-initiated acceptor session
+    AudioPump.h / .cpp             WaveRT pump, codecs, async TX queue, ABR
+    AvrcpSession.h / .cpp          AVCTP/AVRCP CT+TG session
+    VhfButtons.h / .cpp            VHF consumer HID media keys
+    BthDiag.h / .cpp               -diag build registry diagnostics
+    build-driver.bat / build-analyze.bat / sign-package.ps1
+    run-m1-test.ps1 / m1-test.cmd / restore-machine.ps1 / instrument.ps1 / recover*.ps1
+  app/EadConfig/                   WinUI 3 config app (C# .NET 8, self-contained)
+  include/                         avdtp.h, avrcp.h, ead_ioctl.h, sbc.h, pcm_resample.h,
+                                   a2dp_media.h, volume_taper.h
+  src/                             avdtp.c, avrcp.c, sbc_encoder.c, sbc_tables.c, a2dp_media.c
+  test/                            user-mode tests (sbc, a2dp_media, avdtp_ldac, avrcp,
+                                   lhdc, resample, volume_taper, ioctl, acceptor, bindtest)
+  third_party/libldac/             Sony libldac (Apache-2.0 submodule)
+  third_party/lhdcv5/              LHDC V5 C99 encoder (Apache-2.0 + KISS FFT BSD-3 submodule)
+  third_party/ldacBT/              legacy pinned submodule (build not used; see docs/limitations)
 ```
 
 ---
 
 ## 9. Known doc drift (fix when convenient)
 
-- `README.md`'s architecture diagram still says **KMDF + PortCls**. The decision is
-  **PortCls + WaveRT** (PortCls is WDM-based, not KMDF; `bindtest` was plain WDM).
-- `driver/EadA2dp.inf` declares `NTamd64` **and** `NTarm64`. Only the x64 half has
-  been exercised. The archived genuine INF was ARM64-only while shipping an x64 binary —
-  our INF is at least self-consistent, but the ARM64 claim is untested.
-- `src/sbc_tables.c` documents that the filter and allocation-offset tables must be
-  transcribed from A2DP Annex B and must **not** be guessed, derived from another
-  implementation, or extracted from a compiled encoder. Keep that rule.
+- Root `README.md` is now the user-facing document; developer architecture/milestones are
+  in `docs/DEVELOPMENT.md` (original README content kept).
+- `driver/EadA2dp.inf` still declares `NTamd64` **and** `NTarm64`; ARM64 has never been
+  built or tested (x64 only). Remove the ARM64 declarations or build/verify ARM64 before
+  any production signing/submission.
+- Old review/limitations docs keep their original baseline dates (2026-10-24 / 2026-12-20);
+  use `docs/audio-pump.md`, `docs/config-app.md`, `docs/avrcp-review-2026-12-21.md` and
+  `docs/limitations-2026-12-20.md` notes for current 0.1.0.112 behavior.
+- Project license and root `LICENSE` / `THIRD_PARTY_NOTICES` are still undecided/unwritten.
+- Local `main` is ahead of `origin/main`; commits are not yet pushed.
 - The LDAC code is **encode-only**; there is no Apache-2.0 LDAC decoder, so
   encode→decode round-trip verification is not possible. Quality verification has to
   wait for real hardware.
