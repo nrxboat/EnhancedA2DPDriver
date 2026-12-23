@@ -115,7 +115,7 @@ WinUI 3 配置应用，支持浅色/深色主题、系统托盘、开机自动�
   Microsoft Attestation/WHQL 签名；目前测试构建只适用于测试模式/自签名开发环境。
 - 没有正式安装程序/卸载程序/自动更新；需要按文档手动构建、签名和安装。
 - 测试签名证书与测试模式配置需要按机器处理；普通用户安装流程仍在规划中。
-- 项目根目录的 `LICENSE` 与 `THIRD_PARTY_NOTICES` 尚未最终确定（见“许可”）。
+- 项目根目录的 `LICENSE` 尚未最终确定；第三方组件声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ---
 
@@ -185,7 +185,10 @@ WinUI 3 配置应用，支持浅色/深色主题、系统托盘、开机自动�
 - [`docs/config-app.md`](docs/config-app.md)：配置应用与控制 IOCTL
 - [`docs/avrcp-review-2026-12-21.md`](docs/avrcp-review-2026-12-21.md)：AVRCP 架构、验证与限制
 - [`docs/limitations-2026-12-20.md`](docs/limitations-2026-12-20.md)：已知不足与改进路线
-- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)：开发里程碑、架构与阶段记录（原开发者版 README）
+- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)：开发文档、构建、测试与里程碑
+- [`CONTRIBUTING.md`](CONTRIBUTING.md)：贡献指南
+- [`SECURITY.md`](SECURITY.md)：安全问题报告
+- [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)：第三方组件许可声明
 - [`HANDOFF.md`](HANDOFF.md)：开发交接记录
 
 基础要求：Visual Studio（含 C++ 桌面工具链）、Windows SDK/WDK 10.0.26100、
@@ -195,8 +198,8 @@ WinUI 3 配置应用，支持浅色/深色主题、系统托盘、开机自动�
 
 ## 许可与致谢
 
-> **许可证尚未最终确定。** 在正式开源发布前需要补充根目录 `LICENSE` 与
-> `THIRD_PARTY_NOTICES`，并确认各依赖与 LHDC 授权的分发条款。
+> **许可证尚未最终确定。** 正式开源发布前需要补充根目录 `LICENSE`，并确认各依赖
+> 与 LHDC 授权的分发条款；第三方组件声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 本项目使用或参考的第三方组件：
 
