@@ -178,11 +178,17 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
 - 0.1.0.42 解析 sink 发来的 `DELAY_REPORT`（SEID + 16-bit 大端，单位 0.1 ms）并写入
   `EAD_STATUS.SinkDelayTenthMs`，应用状态提示显示“耳机报告延迟”；OPPO/W820NB 实测期间
   未发送延迟报告（字段为 0，解析逻辑有字节字面量单测）；无音画同步/延迟补偿调节。
-- 0.1.0.43 工作区加入 AVRCP（AVCTP 客户端 + 110e/110c stub 抢占 +
-  `IOCTL_EAD_SET_AVRCP_VOLUME`），但真机媒体键与绝对音量均不生效；三层根因
-  （3 字节 AVCTP 头错位、媒体键无系统出口、音量节点缺失）与修复决策见
-  `avrcp-review-2026-12-21.md`（2026-12-21 定：路线 A，放回 in-box
-  AvrcpTransport，EAD 仅保留 Windows→耳机绝对音量）。
+- AVRCP（0.1.0.43 起实现，0.1.0.68 完成，2026-12-23 更新）：驱动内 AVCTP/AVRCP
+  单通道（PSM 0x17）同时提供 CT（Windows→耳机绝对音量）与 TG（耳机媒体键/音量→
+  Windows），媒体键经 VHF consumer HID，音量经 `KSNODETYPE_VOLUME/MUTE` 节点 +
+  `volume_taper.h` 曲线桥接；W820NB（2026-12-21/22）与 OPPO Enco Free 4
+  （2026-12-23 用户实测媒体键与音量双向可用）均已验证。**仍是部分实现**：无元数据/
+  播放状态（`GET_ELEMENT_ATTRIBUTES` 返回空、`GET_PLAY_STATUS` 占位）、无 AVRCP
+  Browsing（PSM 0x1B）、无 AVCTP 分片/重组与 TL 匹配、`PLAYBACK_STATUS_CHANGED`/
+  `TRACK_CHANGED` 只宣告未实现、静音映射为音量 0、仅 PASSTHROUGH 基础按键；默认先发
+  3 字节 AVCTP 头再自适应、单通道双角色、110e/110c stub 独占 in-box 通道对其他设备
+  存在通用性风险；仅两副耳机/Windows 11 验证。标准一致性与完整待办清单见
+  `docs/avrcp-review-2026-12-21.md` §9。
 - 无编码器侧延迟上报，`GetHWLatency` 返回全零（`driver/MiniportWaveRT.cpp:374-385`）。
 
 ### 4.3 音频格式与转换

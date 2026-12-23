@@ -262,8 +262,98 @@ octets 2-3    Profile Identifier (0x110E)          ← PID 在 2-3
 
 ### 8.4 未覆盖 / 后续
 
-- OPPO Enco Free 4 的 AVRCP 与绝对音量尚未真机测试（驱动通道连接失败码
-  `0xC00000B5`/`0xC000009A` 待查，OPPO 节点先接耳机后测）。
+- ~~OPPO Enco Free 4 的 AVRCP 与绝对音量尚未真机测试~~：**2026-12-23 用户实测 OPPO
+  Enco Free 4 的 AVRCP 媒体键与音量（Windows↔耳机两个方向）均正常**；W820NB 与
+  OPPO 两副耳机现已覆盖，但仍没有第三副设备/手机/车机验证通用性。
 - 元数据（`GET_ELEMENT_ATTRIBUTES`）仍返回无属性；mute 仍映射为 AVRCP 音量 0。
 - 0.1.0.65–0.1.0.68 为方案 B 的真机迭代版本（65 排空修复、66 diag 帧追踪、
   67 3 字节头默认、68 空闲流保持 5 分钟）；回退的“纯 A2DP 0.1.0.65”方案未采用。
+- 更完整的标准一致性评估与未完成清单见 §9。
+
+---
+
+## 9. 标准一致性评估与未完成清单（2026-12-23）
+
+### 9.1 与公开规范一致的部分
+
+- 使用标准 L2CAP PSM `0x0017`（AVCTP 控制通道）；AVCTP Transaction Label / Packet
+  Type / C/R / IPID 位布局、Profile Identifier `0x110E`、AV/C Panel Subunit
+  Vendor-Dependent（`0x00` 19 58）和 PASSTHROUGH（`0x7C`）帧格式按公开 AVCTP 1.2/1.3+
+  与 AVRCP 1.3/1.4 规范实现，字节字面量由 `test/avrcp_test.c` 覆盖。
+- 已实现标准 CT 侧流程：`GET_CAPABILITIES(EVENTS_SUPPORTED)`、
+  `REGISTER_NOTIFICATION(VOLUME_CHANGED)`、`SET_ABSOLUTE_VOLUME`（参数 0..127，
+  最高位保留）以及音量通知的 INTERIM/CHANGED 解析与重注册。
+- 已实现标准 TG 侧流程：PASSTHROUGH 的 press/release 识别与 ACCEPTED 应答、
+  `GET_CAPABILITIES` / `REGISTER_NOTIFICATION`（VOLUME_CHANGED 返回当前端点音量）、
+  `SET_ABSOLUTE_VOLUME`（回写 Windows 端点音量）、`GET_PLAY_STATUS`、
+  `GET_ELEMENT_ATTRIBUTES`、`UNITINFO`/`SUBUNITINFO`、未知 AV/C opcode 回
+  NOT_IMPLEMENTED、未知 PDU 回 REJECTED(INVALID_COMMAND)。
+- 媒体键通过 VHF（标准 HID consumer-control usage array）交给 Windows 原生路由；
+  绝对音量通过标准 `KSNODETYPE_VOLUME` / `KSNODETYPE_MUTE` 节点与
+  `KSEVENT_CONTROL_CHANGE` 接通 Windows 音频引擎。
+
+### 9.2 非标准点 / 通用性风险（对其他蓝牙设备）
+
+1. **AVCTP 头长度默认值**：实现默认先发 3 字节旧式头，收到对端帧后才学习为 4 字节
+   （W820NB 只认 3 字节；OPPO 通过自适应也能工作）。标准 AVCTP 1.3+ 应为 4 字节；
+   若某设备只接受 4 字节且不主动先发帧，最初的 `GET_CAPABILITIES` /
+   `REGISTER_NOTIFICATION` 可能被忽略。可考虑“先发 4 字节、超时后回退 3 字节”或
+   按设备能力探测，但需避免破坏 W820NB。
+2. **单条 AVCTP 通道同时承担 CT 与 TG**：当前依赖对端允许同一 PSM 0x17 通道上双向
+   混合 CT/TG 命令；部分设备会为 CT、TG 各建一条 AVCTP 连接（或要求先有
+   AVRCP 连接角色协商），本实现未处理多通道/按角色路由的对端。
+3. **无 AVCTP 分片/重组**：`HandleFrame` 只接受 `AVCTP_PKT_SINGLE`，忽略
+   `START/CONTINUE/END`；发送也不分片。标准允许分片大响应（元数据、浏览列表、
+   大能力响应），其他设备/业务长度超过 MTU 时会失败。
+4. **无 Transaction Label 匹配与超时/重试**：`HandleVendorResponse` 忽略 `Tl`，
+   仅按 PDU ID/Ctype 处理；没有请求超时、重发或重复响应去重，也没有对畸形/非法
+   帧的统一错误应答。单请求同步场景可用，但并发请求或乱序响应时不合规。
+5. **通知语义不完整**：TG `GET_CAPABILITIES(EVENTS_SUPPORTED)` 宣告了
+   `PLAYBACK_STATUS_CHANGED`、`TRACK_CHANGED`、`VOLUME_CHANGED`，但前两者只回
+   INTERIM（`GET_PLAY_STATUS` 恒为 stopped/0xFFFFFFFF，track 全零），从不发送
+   CHANGED；严格依赖这些通知的耳机会一直等到超时/状态错误。要么实现真实播放/
+   曲目通知（需接 Windows SMTC/媒体会话），要么不要把未实现的事件列入能力宣告。
+6. **元数据与浏览通道缺失**：`GET_ELEMENT_ATTRIBUTES` 固定返回 0 个属性；
+   AVRCP 1.4+ Browsing Channel（PSM `0x001B`：`GetFolderItems` /
+   `GetItemAttributes` / `SetAddressedPlayer` 等）完全未实现；AVRCP 1.6 Cover Art
+   也未实现。OPPO/W820 只验证了媒体键和音量，未验证显示曲目信息。
+7. **播放器设置 (Player Application Settings) 不一致**：`LIST_PLAYER_ATTRIBUTES`
+   返回 equalizer/repeat/shuffle/scanning，但 `GET_CURRENT_PLAYER_VALUE` 回
+   INVALID_COMMAND、`SET_PLAYER_VALUE` 回 INVALID_PARAM，容易让对端认为功能残缺；
+   应改成明确 REJECT 未支持或实现真实状态同步。
+8. **RequestContinuing / AbortContinuing 静默忽略**：`HandleVendorCommand` 对两者
+   直接 `return`，不回任何响应；标准流程下对端可能等待超时。
+9. **音量曲线与静音语义**：`volume_taper.h` 是 Windows 11 26100 实测曲线，
+   0..127↔滑条%映射在其它设备/其它 Windows 版本可能不同；静音实现为把 AVRCP 音量
+   设为 0（取消静音恢复原音量），而标准/部分设备更习惯独立 Mute 或保留音量值。
+10. **PASSTHROUGH 支持范围**：只映射 play/pause/next/prev/stop/ff/rewind 与
+    音量/静音；其他 opcode（如 shuffle/repeat/channel、厂商自定义）仍回 ACCEPTED
+    但无动作；不支持 vendor-dependent 帧。
+11. **110e/110c stub 抢占的兼容代价**：为独占 AVCTP 通道，EAD 屏蔽了 in-box
+    `AvrcpTransport`，因此 in-box 免费提供的元数据/SMTC 深度集成被放弃；对其他
+    依赖 in-box 行为的设备/播放器可能出现兼容差异。`AvrcpMode` 只能在注册表按
+    设备地址覆盖（0/1/2），应用里还没有开关/回退入口。
+12. **验证覆盖**：仅 W820NB 与 OPPO Enco Free 4 两副耳机（Windows 11 26100）；
+    没有手机、车机、其他品牌耳机（尤其是只支持 AVRCP 1.3、使用 4 字节头优先、
+    双通道或 Browsing 的设备）以及 Windows 10 验证。
+
+### 9.3 尚未完成 / 待办清单
+
+- [ ] 元数据与播放状态：监听 Windows 媒体会话/SMTC（或引入用户态服务），实现
+      `GET_ELEMENT_ATTRIBUTES`、`GET_PLAY_STATUS`（真实状态/时长/位置）、
+      `PLAYBACK_STATUS_CHANGED`、`TRACK_CHANGED`、`PLAYBACK_POS_CHANGED`；
+      或者至少撤下未实现的 `PLAYBACK_STATUS_CHANGED`/`TRACK_CHANGED` 能力宣告。
+- [ ] AVRCP Browsing（PSM 0x1B）与 AVCTP 分片/重组；`REQUEST_CONTINUING` /
+      `ABORT_CONTINUING` 响应与长响应处理。
+- [ ] Transaction Label 匹配、请求超时/重试、重复/乱序响应、畸形帧错误应答。
+- [ ] 多 AVCTP 通道/双角色设备兼容（CT/TG 分别建链的对端）、4 字节头优先设备探测、
+      AVRCP 版本/角色协商策略。
+- [ ] Player Application Settings 的真实状态或统一拒绝；扩充 PASSTHROUGH 映射或
+      明确回 NOT_IMPLEMENTED。
+- [ ] 静音/音量曲线按设备/系统版本适配（或改用标准绝对音量+系统静音语义），
+      并记录已知差异。
+- [ ] 为其他设备（手机、车机、其他品牌耳机、Windows 10）补兼容测试；在应用里
+      增加 AVRCP 模式/回退 in-box 的开关与诊断展示。
+- [ ] 增加 `avrcp_test.c` 覆盖：4/3 字节混合帧、分片、TL 不匹配、非法长度、
+      通知重注册、播放器设置拒绝等边界向量。
+
