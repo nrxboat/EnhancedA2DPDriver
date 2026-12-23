@@ -2187,11 +2187,12 @@ void CAudioPump::RefreshLhdcQuality()
 }
 
 /* LHDC ABR: when LhdcQuality is AUTO, start at 900 kbps and step down on
- * link trouble (failed enqueue/send, backlog resync, deep TX queue or a
- * send mean near the frame period).  After a downgrade it stays at the
- * lower rate for the rest of the stream; otherwise a marginal link cycles
- * up and glitches every healthy interval.  Without a downgrade it probes
- * the next rate up after 30 healthy seconds. */
+ * real link trouble (failed enqueue/send, deep TX queue, or a send mean near
+ * the frame period).  Host-side pump resyncs are deliberately NOT treated as
+ * link trouble: with the async TX queue a resync comes from scheduling/audio
+ * engine hiccups, and a single such hiccup must not permanently drop quality.
+ * After a downgrade it stays at the lower rate for the rest of the stream;
+ * without a downgrade it probes the next rate up after 30 healthy seconds. */
 void CAudioPump::AbrLhdcTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
 {
     CA2dpSession *session;
@@ -2228,9 +2229,6 @@ void CAudioPump::AbrLhdcTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
     expected = (m_FrameSamples != 0) ? (m_ConfiguredRate / m_FrameSamples) : 0;
     unhealthy = FALSE;
     if (m_Failed > m_LhdcAbrLastFailed) {
-        unhealthy = TRUE;
-    }
-    if (m_Resyncs > m_LhdcAbrLastResyncs) {
         unhealthy = TRUE;
     }
     if (m_TxFifoMaxDepth >= 12u) {
@@ -2300,11 +2298,12 @@ void CAudioPump::AbrLhdcTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
 }
 
 /* LDAC ABR: step the quality down one level when the last one-second window
- * shows link trouble, and (before any downgrade) probe one level up after
- * 30 consecutive healthy seconds.  Trouble = a failed enqueue/send, a
- * backlog resync, a deep TX queue, a mean send near the frame period, or
- * the encoded frame rate below 75% of the stream rate.  The first two
- * windows after (re)configuration are ignored. */
+ * shows real link trouble, and (before any downgrade) probe one level up
+ * after 30 consecutive healthy seconds.  Trouble = a failed enqueue/send, a
+ * deep TX queue, a mean send near the frame period, or the encoded frame
+ * rate below 75% of the stream rate.  A host-side pump resync is not link
+ * trouble (see the LHDC ABR comment).  The first two windows after
+ * (re)configuration are ignored. */
 void CAudioPump::AbrTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
 {
     CA2dpSession *session;
@@ -2338,9 +2337,6 @@ void CAudioPump::AbrTick(_In_ ULONG FramesPerSec, _In_ ULONG AvgSendUs)
     expected = (m_FrameSamples != 0) ? (m_ConfiguredRate / m_FrameSamples) : 0;
     unhealthy = FALSE;
     if (m_Failed > m_AbrLastFailed) {
-        unhealthy = TRUE;
-    }
-    if (m_Resyncs > m_AbrLastResyncs) {
         unhealthy = TRUE;
     }
     if (m_TxFifoMaxDepth >= 12u) {

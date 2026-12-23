@@ -1,6 +1,6 @@
 # HANDOFF — Enhanced A2DP Driver (EAD)
 
-Written 2026-10-16; last updated **2026-12-23** (current code **0.1.0.113**, `origin/main` at `615d6a7`).
+Written 2026-10-16; last updated **2026-12-23** (current code **0.1.0.114**, `origin/main` at `615d6a7`).
 User-facing documentation is now the root `README.md`; developer architecture/milestones
 are in `docs/DEVELOPMENT.md`.
 Read this first, then `docs/portcls-skeleton-plan.md` and `docs/brb-l2cap-contract.md`.
@@ -33,7 +33,7 @@ codecs than the in-box stack offers.
 
 | Thing | Status |
 |---|---|
-| **Current state (2026-12-23, 0.1.0.113)** | ✅ `origin/main` pushed through `615d6a7`; current local fix 0.1.0.113 adds acceptor best-rate renegotiation for 96 kHz LDAC (verified W820NB codec=2 rate=96000 attempts=2 fps=749 fail=0; 192k→96k 2:1 retained). Installed/running on dev machine: **0.1.0.113 test-signed**; testsigning ON; `restore-machine.ps1` pending. Earlier: immediate codec-preference rebuild (0.109), async TX queue + safe ABR + link-stress warning (0.112), user-facing README; OPPO AVRCP media keys/volume confirmed by user 2026-12-23; AVRCP standard-conformance gaps in `docs/avrcp-review-2026-12-21.md` §9. |
+| **Current state (2026-12-23, 0.1.0.114)** | ✅ `origin/main` pushed through `615d6a7`; 0.1.0.113 adds acceptor best-rate renegotiation for 96 kHz LDAC (verified W820NB codec=2 rate=96000 attempts=2 fps=749 fail=0; 192k→96k 2:1 retained). 0.1.0.114 removes host-side `Resyncs` from LDAC/LHDC ABR health checks (a single host hiccup while playing Bilibili at 96 kHz had downgraded HQ 990→SQ 660 despite healthy queue/send stats). Installed/running on dev machine: **0.1.0.113 test-signed**; 0.1.0.114 staged (oem115) and needs a reboot; testsigning ON; `restore-machine.ps1` pending. Earlier: immediate codec-preference rebuild (0.109), async TX queue + safe ABR + link-stress warning (0.112), user-facing README; OPPO AVRCP media keys/volume confirmed by user 2026-12-23; AVRCP standard-conformance gaps in `docs/avrcp-review-2026-12-21.md` §9. |
 | **Signing / release** | Test-signed only (`driver/sign-package.ps1`, self-signed `CN=EAD Test`). Production signing shelved; ARM64 removed from INF (x64-only); code license Apache-2.0 (`LICENSE`/`NOTICE`/`THIRD_PARTY_NOTICES.md`); no installer yet. |
 | **Hardware verification** | W820NB: LDAC/SBC, power-cycle reconnect, AVRCP, long soak from 2026-12-21/22. OPPO Enco Free 4: LHDC V5 48/96/192 kHz, format switching, SBC 48 kHz, codec-switch renegotiation, ABR/TX queue (0.112), AVRCP media keys/volume (user confirmed 2026-12-23). Other headsets/Windows 10/ARM64: not tested. |
 | Can we take the A2DP device node from in-box `BthA2dp`? | **YES — measured, not inferred** |
@@ -65,7 +65,7 @@ codecs than the in-box stack offers.
 | First live load (M1) | ✅ **PASSED 2026-10-23** — three bugs fixed: miniport→port unknown for `PcRegisterPhysicalConnection`; missing creator `AddRef` on `CAdapterCommon` (the four crashes); portcls's kernel `IID_IUnknown` ≠ COM-standard (fixed by handing out the port pointer + accepting both IUnknown values in our QIs).  Hardware: service **Running**, BthA2dp stopped, endpoint "扬声器 (Enhanced A2DP Driver…)" — `docs/crash-investigation.md` §7 addendum |
 | BRB/L2CAP contract | ✅ documented in `docs/brb-l2cap-contract.md` |
 | Build toolchain | ✅ WDK 10.0.26100 installed |
-| Dev machine | ⚠️ **Currently test-signed, not restored** (2026-12-23): 0.1.0.113 running, `testsigning ON`, `CN=EAD Test` trusted, EadConfig running, `EadCtl/EadCtl1` control devices present; restore with `driver/restore-machine.ps1` + reboot when done. (2026-10-16 restore note kept only as historical.) |
+| Dev machine | ⚠️ **Currently test-signed, not restored** (2026-12-23): 0.1.0.113 running, 0.1.0.114 staged (reboot to load), `testsigning ON`, `CN=EAD Test` trusted, EadConfig running, `EadCtl/EadCtl1` control devices present; restore with `driver/restore-machine.ps1` + reboot when done. (2026-10-16 restore note kept only as historical.) |
 
 ---
 

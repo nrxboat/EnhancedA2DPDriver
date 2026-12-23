@@ -1062,3 +1062,14 @@ Hands-Free endpoint when EAD failed to load after a Bluetooth off→on.
   already preferred the best rate from the sink's `GET_CAPABILITIES`
   sampling-frequency masks; this fix makes the sink-initiated acceptor
   path consistent with it.
+- **0.1.0.114 — ABR no longer treats a host resync as link trouble:** while
+  playing a Bilibili video at 96 kHz, W820NB LDAC ABR dropped from HQ
+  (990 kbps) to SQ (660 kbps) after a single cumulative `Resyncs` increment
+  (2→3) even though `sendMax`/`sendAvg` were normal, `fail=0` and the async
+  TX queue was empty.  The pump resync came from host scheduling/audio-engine
+  timing, not link congestion; the sticky downgrade made quality suddenly
+  worse.  Both `AbrTick` (LDAC) and `AbrLhdcTick` (LHDC) now ignore
+  `Resyncs` for link-health decisions and use only failed enqueue/send,
+  deep TX queue (`m_TxFifoMaxDepth >= 12`) or mean send `>4 ms`, plus the
+  frame-rate check; sticky downgrade after real congestion remains.
+  0.1.0.114 is built/signed/staged; verification after reboot is pending.
