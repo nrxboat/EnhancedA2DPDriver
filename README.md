@@ -4,7 +4,7 @@
 
 > **注意：本项目是 vibecoding 项目。**
 > 驱动、配置应用与文档主要通过使用 AI 协作生成、审查和迭代完成；
-> 虽然经过真机验证和用户态测试，但整体工程审计、兼容性与长期维护仍有限。
+> 虽然经过真机验证和用户态测试，但整体工程审计、兼容性与长期维护无法保证。
 > 使用前请自行评估风险并做好备份，不要直接使用。
 > 目前只能作为玩具；需要稳定使用请考虑 Alternative A2DP Driver。
 
@@ -123,10 +123,10 @@ WinUI 3 配置应用，支持浅色/深色主题、系统托盘、开机自动�
 
 ### 安装与分发
 
-- **当前尚未完成正式生产签名，也没有条件为驱动签名**：Windows 10/11 x64 内核驱动正常加载需要
+- **目前只能使用测试签名**：Windows 10/11 x64 内核驱动正常加载需要
   Microsoft Attestation/WHQL 签名；目前测试构建只适用于测试模式/自签名开发环境。
 - 没有正式安装程序/卸载程序/自动更新；需要按文档手动构建、签名和安装。
-- 测试签名证书与测试模式配置需要按机器处理；普通用户安装流程仍在规划中。
+- 测试签名证书与测试模式配置需要按机器处理。
 - 项目根目录的 `LICENSE` 尚未最终确定；第三方组件声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ---
@@ -204,7 +204,8 @@ WinUI 3 配置应用，支持浅色/深色主题、系统托盘、开机自动�
 - [`HANDOFF.md`](HANDOFF.md)：开发交接记录
 
 基础要求：Visual Studio（含 C++ 桌面工具链）、Windows SDK/WDK 10.0.26100、
-.NET 8 SDK。构建脚本目前主要按开发机路径编写，跨机器构建需要按实际环境调整。
+.NET 8 SDK。构建脚本会自动查找 Visual Studio（`vswhere`）；WDK/SDK 路径仍按
+`C:\Program Files (x86)\Windows Kits\10` 假定，环境不同时需调整脚本。
 
 ---
 
@@ -215,14 +216,14 @@ WinUI 3 配置应用，支持浅色/深色主题、系统托盘、开机自动�
 
 本项目使用或参考的第三方组件：
 
-- **libldac**（Sony / AOSP）— Apache-2.0
-- **LHDC-V5-Encoder**（WillyBilly06，基于 AOSP Rust 实现的 C99 移植）— Apache-2.0；
-  其中 KISS FFT 部分 — BSD-3-Clause
-- Microsoft **Windows-driver-samples / sysvad**（PortCls/WaveRT 端点骨架参考）— MIT
-- Microsoft **Fluent UI System Icons**（应用图标造型参考）— MIT
+- [**libldac**](https://android.googlesource.com/platform/external/libldac)（Sony / AOSP）— Apache-2.0
+- [**LHDC-V5-Encoder**](https://github.com/WillyBilly06/LHDC-V5-Encoder)（WillyBilly06，基于 AOSP Rust 实现的 C99 移植）— Apache-2.0；
+  其中 [KISS FFT](https://github.com/mborgerding/kissfft) 部分 — BSD-3-Clause
+- Microsoft [**Windows-driver-samples / sysvad**](https://github.com/microsoft/Windows-driver-samples/tree/main/audio/sysvad)（PortCls/WaveRT 端点骨架参考）— MIT
+- Microsoft [**Fluent UI System Icons**](https://github.com/microsoft/fluentui-system-icons)（应用图标造型参考）— MIT
 
-协议实现依据 Bluetooth SIG 公开规范（A2DP、AVDTP、AVCTP、AVRCP、SBC 等）与
-Microsoft 公开文档/WDK 头文件。
+协议实现依据 [Bluetooth SIG 公开规范](https://www.bluetooth.com/specifications/specs/)（A2DP、AVDTP、AVCTP、AVRCP、SBC 等）与
+[Microsoft 公开文档 / WDK 头文件](https://learn.microsoft.com/windows-hardware/drivers/)。
 
 ---
 

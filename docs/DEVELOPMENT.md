@@ -236,5 +236,10 @@ GitHub-hosted CI，仍需本地 `build-driver.bat` / `build-analyze.bat` 验证�
 | [`portcls-skeleton-plan.md`](portcls-skeleton-plan.md) / [`crash-investigation.md`](crash-investigation.md) / [`sbc-implementation.md`](sbc-implementation.md) | 历史设计与调查记录 |
 | [`code-review-*.md`](code-review-2026-12-20.md) / `fix-*.md` | 历史审核与修复审计 |
 
-第三方组件：`libldac`（Apache-2.0）、`LHDC-V5-Encoder`（Apache-2.0）+ KISS FFT
-（BSD-3-Clause）、Microsoft `sysvad` 参考（MIT）、Fluent UI System Icons（MIT）。
+第三方组件：[`libldac`](https://android.googlesource.com/platform/external/libldac)（Apache-2.0）、
+[`LHDC-V5-Encoder`](https://github.com/WillyBilly06/LHDC-V5-Encoder)（Apache-2.0）+
+[KISS FFT](https://github.com/mborgerding/kissfft)（BSD-3-Clause）、Microsoft
+[`sysvad`](https://github.com/microsoft/Windows-driver-samples/tree/main/audio/sysvad) 参考（MIT）、
+[Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons)（MIT）。
+协议参考：[Bluetooth SIG 规范](https://www.bluetooth.com/specifications/specs/)、
+[Microsoft Learn Windows 驱动文档](https://learn.microsoft.com/windows-hardware/drivers/)。
