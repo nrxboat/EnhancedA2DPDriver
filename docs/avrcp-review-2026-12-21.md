@@ -299,9 +299,13 @@ octets 2-3    Profile Identifier (0x110E)          ← PID 在 2-3
    若某设备只接受 4 字节且不主动先发帧，最初的 `GET_CAPABILITIES` /
    `REGISTER_NOTIFICATION` 可能被忽略。可考虑“先发 4 字节、超时后回退 3 字节”或
    按设备能力探测，但需避免破坏 W820NB。
-2. **单条 AVCTP 通道同时承担 CT 与 TG**：当前依赖对端允许同一 PSM 0x17 通道上双向
-   混合 CT/TG 命令；部分设备会为 CT、TG 各建一条 AVCTP 连接（或要求先有
-   AVRCP 连接角色协商），本实现未处理多通道/按角色路由的对端。
+2. **单条 AVCTP 控制连接同时承担 CT 与 TG**：当前只有一条 PSM 0x17
+   AVCTP 控制连接（`m_Channel`），既发送本机 CT 命令又接收对端 CT 的 TG 命令，
+   依赖对端允许在同一通道上双向混合角色。部分设备/协议栈会为 CT 与 TG 分别建立
+   **两条** PSM 0x17 AVCTP 控制连接，本实现没有维护多连接，也没有按角色路由；
+   这类设备上可能只有其中一条能工作。
+   > 说明：这里的“双通道”指两条 AVCTP 控制连接（CT/TG 分开），不是 A2DP 的
+   > 左右声道。AVRCP Browsing 使用的 PSM 0x1B 是另一条标准定义的信道，见下文第 6 点。
 3. **无 AVCTP 分片/重组**：`HandleFrame` 只接受 `AVCTP_PKT_SINGLE`，忽略
    `START/CONTINUE/END`；发送也不分片。标准允许分片大响应（元数据、浏览列表、
    大能力响应），其他设备/业务长度超过 MTU 时会失败。
@@ -346,8 +350,8 @@ octets 2-3    Profile Identifier (0x110E)          ← PID 在 2-3
 - [ ] AVRCP Browsing（PSM 0x1B）与 AVCTP 分片/重组；`REQUEST_CONTINUING` /
       `ABORT_CONTINUING` 响应与长响应处理。
 - [ ] Transaction Label 匹配、请求超时/重试、重复/乱序响应、畸形帧错误应答。
-- [ ] 多 AVCTP 通道/双角色设备兼容（CT/TG 分别建链的对端）、4 字节头优先设备探测、
-      AVRCP 版本/角色协商策略。
+- [ ] 多 AVCTP 控制连接/双角色设备兼容（对端把 CT、TG 分成两条 PSM 0x17 连接
+      时的维护与角色路由）、4 字节头优先设备探测、AVRCP 版本/角色协商策略。
 - [ ] Player Application Settings 的真实状态或统一拒绝；扩充 PASSTHROUGH 映射或
       明确回 NOT_IMPLEMENTED。
 - [ ] 静音/音量曲线按设备/系统版本适配（或改用标准绝对音量+系统静音语义），

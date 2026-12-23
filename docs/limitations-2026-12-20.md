@@ -186,7 +186,8 @@ bitpool/声道模式），不会在候选组合间重试，直接进入 2 s 退�
   播放状态（`GET_ELEMENT_ATTRIBUTES` 返回空、`GET_PLAY_STATUS` 占位）、无 AVRCP
   Browsing（PSM 0x1B）、无 AVCTP 分片/重组与 TL 匹配、`PLAYBACK_STATUS_CHANGED`/
   `TRACK_CHANGED` 只宣告未实现、静音映射为音量 0、仅 PASSTHROUGH 基础按键；默认先发
-  3 字节 AVCTP 头再自适应、单通道双角色、110e/110c stub 独占 in-box 通道对其他设备
+  3 字节 AVCTP 头再自适应、单条 PSM 0x17 控制连接同时充当 CT/TG（未处理对端把
+  CT/TG 分成两条 AVCTP 控制连接的情况）、110e/110c stub 独占 in-box 通道对其他设备
   存在通用性风险；仅两副耳机/Windows 11 验证。标准一致性与完整待办清单见
   `docs/avrcp-review-2026-12-21.md` §9。
 - 无编码器侧延迟上报，`GetHWLatency` 返回全零（`driver/MiniportWaveRT.cpp:374-385`）。
