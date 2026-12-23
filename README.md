@@ -127,7 +127,7 @@ WinUI 3 配置应用，支持浅色/深色主题、系统托盘、开机自动�
   Microsoft Attestation/WHQL 签名；目前测试构建只适用于测试模式/自签名开发环境。
 - 没有正式安装程序/卸载程序/自动更新；需要按文档手动构建、签名和安装。
 - 测试签名证书与测试模式配置需要按机器处理。
-- 项目根目录的 `LICENSE` 尚未最终确定；第三方组件声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+- 本项目代码采用 [Apache License 2.0](LICENSE)；第三方组件声明与许可见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ---
 
@@ -211,8 +211,9 @@ WinUI 3 配置应用，支持浅色/深色主题、系统托盘、开机自动�
 
 ## 许可与致谢
 
-> **许可证尚未最终确定。** 正式开源发布前需要补充根目录 `LICENSE`，并确认各依赖
-> 与 LHDC 授权的分发条款；第三方组件声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
+> **代码许可证：Apache License 2.0**（见根目录 [`LICENSE`](LICENSE) 与 [`NOTICE`](NOTICE)）。
+> 第三方组件声明/完整许可见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)；
+> LHDC/Savitech 商业授权与 LDAC/Sony 认证要求仍需在商业分发前单独确认。
 
 本项目使用或参考的第三方组件：
 

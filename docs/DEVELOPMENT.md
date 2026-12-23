@@ -42,7 +42,7 @@ EAD 是一个从公开规范独立实现的 Windows 蓝牙 **A2DP Source** 驱�
 | 配置应用 | WinUI 3 `EadConfig`：多设备页头选择、每设备配置、ABR/质量、测试音、实时统计、链路拥塞警告、托盘/自启 |
 | AVRCP | 媒体键（VHF HID）+ 绝对音量双向（W820NB/OPPO 验证）；**部分实现**，标准差距与未完成项见 `avrcp-review-2026-12-21.md` §9 |
 | 连接状态 | 端点存在性跟随 ACL（Jack），断开/关机后端点未插入；radio off→on 驱动干净卸载/重载 |
-| 签名/发布 | 仅测试签名；无生产签名/安装包/卸载/升级；`testsigning` 开启；许可证未定 |
+| 签名/发布 | 仅测试签名；无生产签名/安装包/卸载/升级；`testsigning` 开启；代码许可证 Apache-2.0 |
 | 已知限制 | `docs/limitations-2026-12-20.md`、`README.md`、`avrcp-review` §9 |
 
 ---
@@ -193,10 +193,11 @@ GitHub-hosted CI，仍需本地 `build-driver.bat` / `build-analyze.bat` 验证�
 - 目前只有测试签名：`driver/sign-package.ps1`（`CN=EAD Test` 自签）+
   `testsigning on`；**普通用户正式安装所需的 Microsoft 生产签名/安装包未完成**，
   正式签名相关准备工作已暂时搁置。
-- 未创建根 `LICENSE`；公开开源前需决定许可证并补充 `THIRD_PARTY_NOTICES.md`
-  （libldac Apache-2.0、LHDC-V5-Encoder Apache-2.0 + KISS FFT BSD-3、sysvad MIT、
-  Fluent 图标 MIT 等）以及 LHDC 商业授权评估。
-- 发布前仍需解决：Microsoft 生产签名/安装器、根许可证与合规声明、更多耳机/系统测试
+- 代码许可证已确定：根目录 `LICENSE` / `NOTICE` 为 Apache-2.0；第三方组件与完整许可
+  文本见 `THIRD_PARTY_NOTICES.md`（libldac Apache-2.0 + Sony NOTICE、
+  LHDC-V5-Encoder Apache-2.0 + KISS FFT BSD-3、sysvad MIT、Fluent 图标 MIT）。
+  发布前仍需做 LHDC/Savitech 商业授权与 LDAC/Sony 认证评估。
+- 发布前仍需解决：Microsoft 生产签名/安装器、更多耳机/系统测试
   （Windows 10/其他耳机暂无条件验证）、AVRCP 标准缺口（`avrcp-review` §9）。
 
 ---

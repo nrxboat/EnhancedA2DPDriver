@@ -34,7 +34,7 @@ codecs than the in-box stack offers.
 | Thing | Status |
 |---|---|
 | **Current state (2026-12-23, 0.1.0.112)** | ✅ `main` at `e655240` (local, unpushed; 12 commits ahead of `origin/main` at 0.1.0.42). Installed/running on dev machine: **0.1.0.112 test-signed**; testsigning ON; `restore-machine.ps1` pending. Latest: immediate codec-preference rebuild (0.109), async TX queue + safe ABR + link-stress warning (0.112), user-facing README; OPPO AVRCP media keys/volume confirmed by user 2026-12-23; AVRCP standard-conformance gaps and unimplemented list in `docs/avrcp-review-2026-12-21.md` §9. |
-| **Signing / release** | Test-signed only (`driver/sign-package.ps1`, self-signed `CN=EAD Test`). Production signing shelved; ARM64 removed from INF (x64-only); no installer/root LICENSE yet (`THIRD_PARTY_NOTICES.md` added). |
+| **Signing / release** | Test-signed only (`driver/sign-package.ps1`, self-signed `CN=EAD Test`). Production signing shelved; ARM64 removed from INF (x64-only); code license Apache-2.0 (`LICENSE`/`NOTICE`/`THIRD_PARTY_NOTICES.md`); no installer yet. |
 | **Hardware verification** | W820NB: LDAC/SBC, power-cycle reconnect, AVRCP, long soak from 2026-12-21/22. OPPO Enco Free 4: LHDC V5 48/96/192 kHz, format switching, SBC 48 kHz, codec-switch renegotiation, ABR/TX queue (0.112), AVRCP media keys/volume (user confirmed 2026-12-23). Other headsets/Windows 10/ARM64: not tested. |
 | Can we take the A2DP device node from in-box `BthA2dp`? | **YES — measured, not inferred** |
 | Codec availability | Implemented: SBC (spec) ✅, LDAC (libldac Apache-2.0) ✅, LHDC V5 (Apache-2.0 + KISS FFT BSD-3) ✅. Not implemented: AAC-LC, aptX/aptX HD/aptX LL, LC3 (LE Audio). |
@@ -293,7 +293,8 @@ EnhancedA2dpDriver/
 - Old review/limitations docs keep their original baseline dates (2026-10-24 / 2026-12-20);
   use `docs/audio-pump.md`, `docs/config-app.md`, `docs/avrcp-review-2026-12-21.md` and
   `docs/limitations-2026-12-20.md` notes for current 0.1.0.112 behavior.
-- Project license and root `LICENSE` / `THIRD_PARTY_NOTICES` are still undecided/unwritten.
+- Code license is Apache-2.0 (`LICENSE` / `NOTICE` / `THIRD_PARTY_NOTICES.md`); LHDC
+  (Savitech/HWA) and LDAC (Sony certification) commercial authorization still need evaluation.
 - Local `main` is ahead of `origin/main`; commits are not yet pushed.
 - The LDAC code is **encode-only**; there is no Apache-2.0 LDAC decoder, so
   encode→decode round-trip verification is not possible. Quality verification has to
