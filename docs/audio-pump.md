@@ -1072,7 +1072,7 @@ Hands-Free endpoint when EAD failed to load after a Bluetooth off→on.
   `Resyncs` for link-health decisions and use only failed enqueue/send,
   deep TX queue (`m_TxFifoMaxDepth >= 12`) or mean send `>4 ms`, plus the
   frame-rate check; sticky downgrade after real congestion remains.
-  0.1.0.114 is built/signed/staged; verification after reboot is pending.
+  0.1.0.114 is built/signed/staged (folded into 0.1.0.115; verified on 0.115).
 - **0.1.0.115 — no live LDAC eqmid switching at 96 kHz:** after the 0.1.0.114
   diagnosis, the user still heard noise at 96 kHz even after the driver was
   forced to fixed HQ (990 kbps); power-cycling the W820NB cleared it.  This
@@ -1082,5 +1082,10 @@ Hands-Free endpoint when EAD failed to load after a Bluetooth off→on.
   quality changes to the next stream and `AbrTick` is a no-op (ABR initializes
   and stays at HQ 990); `TryConfigure` selects HQ when ABR is requested at
   96 kHz.  24/48 kHz ABR and manual live switching are unchanged.  0.1.0.115
-  is built/signed/staged (`oem116`); hardware verification after reboot is
-  pending.  At 48 kHz the old ABR live switch remained stable (0.1.0.27).
+  is built/signed/staged (`oem116`, `eada2dp.inf_amd64_12d4b7073ce8cead`).
+  **Hardware verification (2026-12-23, after reboot):** W820NB 96 kHz/24-bit
+  stream stayed `codec=2 rate=96000 kbps=990 ldacUse=0 fps=749 fail=0` with
+  no live quality switch and no noise during video playback; a temporary ABR
+  config (`ldacEq=3`) at 96 kHz also kept `kbps=990 ldacUse=0` without
+  restarting the stream.  At 48 kHz the old ABR live switch remained stable
+  (0.1.0.27).
