@@ -12,7 +12,15 @@
 #
 # Signing works without elevation.  Trusting the certificate (which pnputil
 # requires) is an elevated step: see run-m1-test.ps1 -Phase prepare.
+#
+# Test PFX password: pass -PfxPassword, or set EAD_TEST_PFX_PASS, or let the
+# script generate a random one when creating a fresh PFX (saved in the ignored
+# build\tmp\ead-test-pfx.pass file).  Never commit the PFX or its password.
 #=============================================================================
+
+param(
+    [string]$PfxPassword = ''
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -30,8 +38,16 @@ $sys    = Join-Path $here 'build\EadA2dp.sys'
 $inf    = Join-Path $here 'EadA2dp.inf'
 $pfx    = Join-Path $root 'test\EadTest.pfx'
 $cer    = Join-Path $root 'test\EadTest.cer'
-$pfxPass = 'bindtest'
+$PfxPasswordFile = Join-Path $tmpDir 'ead-test-pfx.pass'
 $subject = 'CN=EAD Test'
+
+if ([string]::IsNullOrEmpty($PfxPassword)) {
+    if (-not [string]::IsNullOrEmpty($env:EAD_TEST_PFX_PASS)) {
+        $PfxPassword = $env:EAD_TEST_PFX_PASS
+    } elseif (Test-Path -LiteralPath $PfxPasswordFile) {
+        $PfxPassword = (Get-Content -Raw -LiteralPath $PfxPasswordFile).Trim()
+    }
+}
 
 $signtool = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe'
 $inf2cat  = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x86\Inf2Cat.exe'
@@ -45,6 +61,13 @@ if (-not (Test-Path -LiteralPath $sys)) { throw 'driver\build\EadA2dp.sys not bu
 #    otherwise create the certificate (same subject the bindtest flow used, so
 #    the elevated step's trust import stays uniform).
 if (-not (Test-Path -LiteralPath $pfx)) {
+    if ([string]::IsNullOrEmpty($PfxPassword)) {
+        $bytes = New-Object byte[] 18
+        [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+        $PfxPassword = ([Convert]::ToBase64String($bytes) -replace '[+/=]', 'x')
+        Set-Content -LiteralPath $PfxPasswordFile -Value $PfxPassword -Encoding utf8
+        Write-Output "generated local test PFX password (stored in build\tmp\ead-test-pfx.pass)"
+    }
     $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $subject } | Select-Object -First 1
     if ($null -eq $cert) {
         $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject $subject `
@@ -52,11 +75,14 @@ if (-not (Test-Path -LiteralPath $pfx)) {
             -KeyAlgorithm RSA -KeyLength 2048 -NotAfter (Get-Date).AddYears(3)
         Write-Output "created certificate : $($cert.Thumbprint)"
     }
-    $secure = ConvertTo-SecureString -String $pfxPass -Force -AsPlainText
+    $secure = ConvertTo-SecureString -String $PfxPassword -Force -AsPlainText
     Export-PfxCertificate -Cert $cert -FilePath $pfx -Password $secure -Force | Out-Null
     Export-Certificate    -Cert $cert -FilePath $cer -Force | Out-Null
     Write-Output "exported pfx + cer  : $pfx"
 } else {
+    if ([string]::IsNullOrEmpty($PfxPassword)) {
+        throw "test PFX already exists ($pfx) but no password was supplied; pass -PfxPassword or set EAD_TEST_PFX_PASS"
+    }
     Write-Output "reusing pfx         : $pfx"
 }
 
@@ -72,7 +98,7 @@ Copy-Item -LiteralPath $sys -Destination $stage -Force
 
 # 3. Sign the image first.
 Write-Output '--- signtool sign (EadA2dp.sys) ---'
-& $signtool sign /v /fd SHA256 /f $pfx /p $pfxPass (Join-Path $stage 'EadA2dp.sys')
+& $signtool sign /v /fd SHA256 /f $pfx /p $PfxPassword (Join-Path $stage 'EadA2dp.sys')
 if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for the .sys: $LASTEXITCODE" }
 
 # 4. Generate the catalog over the signed image.
@@ -85,7 +111,7 @@ if (-not (Test-Path -LiteralPath $cat)) { throw 'Inf2Cat reported success but pr
 
 # 5. Sign the catalog.
 Write-Output '--- signtool sign (catalog) ---'
-& $signtool sign /v /fd SHA256 /f $pfx /p $pfxPass $cat
+& $signtool sign /v /fd SHA256 /f $pfx /p $PfxPassword $cat
 if ($LASTEXITCODE -ne 0) { throw "signtool sign failed for the .cat: $LASTEXITCODE" }
 
 # 6. Report.  Before -Phase prepare has trusted the certificate, the expected

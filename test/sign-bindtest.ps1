@@ -39,7 +39,14 @@ Write-Output "exported public cert: $cerPath"
 #    CurrentUser\My. Signing from an exported PFX sidesteps store and
 #    key-container resolution entirely, and makes the test reproducible.
 $pfxPath = Join-Path (Get-Location) 'EadTest.pfx'
-$pfxPass = 'bindtest'
+# Per-run random PFX password unless explicitly overridden via the environment.
+if (-not [string]::IsNullOrEmpty($env:EAD_TEST_PFX_PASS)) {
+    $pfxPass = $env:EAD_TEST_PFX_PASS
+} else {
+    $bytes = New-Object byte[] 18
+    [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+    $pfxPass = ([Convert]::ToBase64String($bytes) -replace '[+/=]', 'x')
+}
 $secure  = ConvertTo-SecureString -String $pfxPass -Force -AsPlainText
 Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $secure -Force | Out-Null
 Write-Output "exported pfx      : $pfxPath"
