@@ -137,9 +137,9 @@ build-analyze.bat         :: /analyze 静态分析（除 WDK 头文件告警外�
 ```
 
 依赖：Visual Studio（C++ 桌面工具链，含 WDK 集成/头文件）、Windows SDK/WDK
-10.0.26100、`cl`/`link`（脚本直接调用，不依赖 MSBuild）。当前脚本硬编码了开发机的
-VS/WDK 路径（`C:\Program Files\Microsoft Visual Studio\18\Community`、
-`C:\Program Files (x86)\Windows Kits\10`），在其他机器构建前需按实际路径调整。
+10.0.26100、`cl`/`link`（脚本直接调用，不依赖 MSBuild）。脚本优先使用 VS 18
+默认路径，找不到时通过 `vswhere` 自动定位已安装的 Visual Studio；WDK/SDK 路径仍按
+开发机 `C:\Program Files (x86)\Windows Kits\10` 假定，如安装位置不同需调整脚本。
 
 ### 配置应用
 
@@ -216,7 +216,7 @@ GitHub-hosted CI，仍需本地 `build-driver.bat` / `build-analyze.bat` 验证�
 | M4e | sink 主动 A2DP（PSM 0x19 acceptor）+ 通道引用卸载修复 | ✅ 0.1.0.96–0.1.0.106 |
 | M4f | 编码器偏好即时重建 + 配置应用 UI/稳定性 | ✅ 0.1.0.107–0.1.0.109 |
 | M4g | 异步 TX 队列 + 安全 ABR + 链路拥塞提示 | ✅ 0.1.0.110–0.1.0.112 |
-| M5 | LC3（LE Audio 路径） | ⬜ 未开始 |
+| M5 | LC3（LE Audio 路径） | ➖ 不在本驱动范围（LE Audio 由 Windows 系统蓝牙栈处理） |
 
 各版本详细根因、实验数据与验证记录在 `docs/audio-pump.md`；完整改动历史见 `git log`。
 

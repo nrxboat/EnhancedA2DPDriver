@@ -19,8 +19,8 @@
 - Windows SDK / WDK 10.0.26100
 - .NET 8 SDK（配置应用）
 
-当前构建脚本硬编码了开发机路径（`C:\Program Files\Microsoft Visual Studio\18\Community`、
-`C:\Program Files (x86)\Windows Kits\10`）；如你的环境不同，请调整脚本或先在 Issue 说明。
+构建脚本会自动查找 Visual Studio（`vswhere` 回退），但 WDK/SDK 路径仍按
+`C:\Program Files (x86)\Windows Kits\10` 假定；如你的环境不同，请调整脚本或先在 Issue 说明。
 
 ```bat
 driver\build-driver.bat
