@@ -121,7 +121,9 @@ BRB_GET_DEVICE_INTERFACE_STRING           0x0320
 An A2DP **source** needs only the L2CAP block plus the ACL and device-address
 requests. The SCO block is the hands-free / voice path and is not needed unless
 the voice (mSBC/CVSD) path is also implemented. `BRB_L2CA_REGISTER_SERVER` is
-only needed to accept incoming connections — i.e. for the A2DP **sink** role.
+needed for the A2DP **sink** role and also by a source when a headset opens
+the AVDTP L2CAP channels itself after reconnect (see `docs/bth-transport.md`
+and the 0.1.0.96–0.1.0.106 acceptor support).
 
 ---
 

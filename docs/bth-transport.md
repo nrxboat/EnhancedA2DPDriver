@@ -165,3 +165,32 @@ are already in flight (to unblock the session thread) but leaves the sticky
 flag clear so the subsequent AVDTP CLOSE / L2CAP close / server-unregister BRBs
 complete.  Guard fallback opens with `Stopping()` so a cancelled first open
 does not start a fresh 20 s attempt during teardown.
+
+## A2DP sink-initiated connections and channel reference lifetime (0.1.0.96–0.1.0.106)
+
+A2DP headsets commonly open the AVDTP L2CAP signalling channel (PSM 0x19)
+themselves after a power-cycle/reconnect; the sink may also open the media
+channel itself after AVDTP OPEN.  `CA2dpSession` therefore registers an
+address-filtered L2CAP server via `BRB_L2CA_REGISTER_SERVER` (`EnsureServer`
+/ `ServerIndication`), queues incoming `ConnectionHandle`s, accepts signalling
+then media channels through `BRB_L2CA_OPEN_CHANNEL_RESPONSE`
+(`AcceptIncomingChannel`), and services AVDTP commands in acceptor mode
+(`RunAcceptor`).  `BthTransport::RegisterServer` also records successful
+`BRB_REGISTER_PSM` registrations per transport (`m_RegisteredPsms`) and
+`UnregisterServer`/`Uninitialize` pair each with `BRB_UNREGISTER_PSM`.
+`RejectChannel` answers stale queued incoming connects with
+`CONNECT_RSP_RESULT_NO_RESOURCES`.
+
+**ReferenceObject leak on channel close.**  `BRB_L2CA_OPEN_CHANNEL` with
+callbacks takes a `ReferenceObject` reference on its owner (`m_Fdo`).  When a
+stream was active and Bluetooth was switched off, BTHPORT sometimes returned
+success for `BRB_L2CA_CLOSE_CHANNEL` on the A2DP signalling channel but did
+not release that FDO reference, leaving the driver pinned with
+`STATUS_DRIVER_FAILED_PRIOR_UNLOAD` (0xC000038E) on the next load.  The source
+A2DP channels are now opened/accepted with `WithIndications = FALSE` (no
+callback flags, no `ReferenceObject`) while still requesting the MTU/QoS
+configuration; the session polls receive with timeouts and detects link loss
+through `BRB_ACL_GET_MODE` and receive errors.  Teardown also skips sending
+AVDTP CLOSE/ABORT when the attempt ended abnormally/stopped/link-lost, and
+withdraws the PSM 0x19 server before closing channels on stop.  AVRCP keeps
+its event-driven channel callbacks.

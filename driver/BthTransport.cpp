@@ -32,6 +32,7 @@ CA2dpBthTransport::CA2dpBthTransport()
     KeInitializeSpinLock(&m_PendingLock);
     RtlZeroMemory(m_PendingIrps, sizeof(m_PendingIrps));
     RtlZeroMemory(m_PendingScope, sizeof(m_PendingScope));
+    RtlZeroMemory(m_RegisteredPsms, sizeof(m_RegisteredPsms));
     m_CancelAll = FALSE;
     m_CancelMedia = FALSE;
 }
@@ -133,6 +134,7 @@ NTSTATUS CA2dpBthTransport::Initialize(_In_ PDEVICE_OBJECT Fdo, _In_ PDEVICE_OBJ
     m_CancelMedia = FALSE;
     RtlZeroMemory(m_PendingIrps, sizeof(m_PendingIrps));
     RtlZeroMemory(m_PendingScope, sizeof(m_PendingScope));
+    RtlZeroMemory(m_RegisteredPsms, sizeof(m_RegisteredPsms));
     m_Peer = 0;
 
     status = QueryProfileInterface();
@@ -158,6 +160,14 @@ NTSTATUS CA2dpBthTransport::Initialize(_In_ PDEVICE_OBJECT Fdo, _In_ PDEVICE_OBJ
 void CA2dpBthTransport::Uninitialize()
 {
     if (m_InterfaceReady) {
+        USHORT psm;
+
+        while ((psm = m_RegisteredPsms[0]) != 0 ||
+               (psm = m_RegisteredPsms[1]) != 0 ||
+               (psm = m_RegisteredPsms[2]) != 0 ||
+               (psm = m_RegisteredPsms[3]) != 0) {
+            (void)UnregisterPsm(psm);
+        }
         if (m_Interface.Interface.Context != NULL &&
             m_Interface.Interface.InterfaceDereference != NULL) {
             m_Interface.Interface.InterfaceDereference(m_Interface.Interface.Context);
@@ -577,48 +587,44 @@ NTSTATUS CA2dpBthTransport::OpenChannel(_In_ USHORT Psm,
      * not been re-authenticated yet.) */
     open->ChannelFlags = CF_LINK_NOTHING;
 
+    /* Request the MTU/QoS configuration regardless of callback mode: A2DP
+     * needs the larger MTU for LDAC/LHDC, and the session polls with timeouts
+     * instead of relying on receive indications. */
+    open->ConfigOut.Flags = CFG_MTU;
+    open->ConfigOut.Mtu.Min = MtuMin;
+    open->ConfigOut.Mtu.Preferred = MtuMax;
+    open->ConfigOut.Mtu.Max = MtuMax;
+    open->ConfigOut.FlushTO.Min = 0;
+    open->ConfigOut.FlushTO.Preferred = 0;
+    open->ConfigOut.FlushTO.Max = 0;
+    RtlZeroMemory(&open->ConfigOut.Flow, sizeof(open->ConfigOut.Flow));
+    open->ConfigOut.LinkTO = 0;
+    open->ConfigOut.NumExtraOptions = 0;
+    open->ConfigOut.ExtraOptions = NULL;
+    /* The header documents this field as "Must be
+     * L2CAP_FLOW_SERVICE_TYPE_GUARANTEED". */
+    open->ConfigOut.LocalQos.ServiceType = L2CAP_FLOW_SERVICE_TYPE_GUARANTEED;
+    open->ConfigOut.LocalQos.Latency = 0;
+
+    /* ConfigIn.Mtu is a L2CAP_CONFIG_VALUE_RANGE (Min/Preferred/Max), not
+     * a Min/Max pair: leaving Preferred at zero with Min=48 makes the
+     * range inconsistent and the port rejects the BRB with
+     * STATUS_INVALID_PARAMETER (measured on hardware: M2Stage 5,
+     * 0xC000000D). */
+    open->ConfigIn.Flags = CFG_MTU;
+    open->ConfigIn.Mtu.Min = MtuMin;
+    open->ConfigIn.Mtu.Preferred = MtuMax;
+    open->ConfigIn.Mtu.Max = MtuMax;
+
     if (WithIndications) {
-        /* Request MTU only.  Flush timeout / QoS are tuning knobs for the
-         * audio path; asking for them on the signalling channel would make
-         * the open fail on stacks that reject QoS renegotiation. */
-        open->ConfigOut.Flags = CFG_MTU;
-        open->ConfigOut.Mtu.Min = MtuMin;
-        open->ConfigOut.Mtu.Preferred = MtuMax;
-        open->ConfigOut.Mtu.Max = MtuMax;
-        open->ConfigOut.FlushTO.Min = 0;
-        open->ConfigOut.FlushTO.Preferred = 0;
-        open->ConfigOut.FlushTO.Max = 0;
-        RtlZeroMemory(&open->ConfigOut.Flow, sizeof(open->ConfigOut.Flow));
-        open->ConfigOut.LinkTO = 0;
-        open->ConfigOut.NumExtraOptions = 0;
-        open->ConfigOut.ExtraOptions = NULL;
-        /* The header documents this field as "Must be
-         * L2CAP_FLOW_SERVICE_TYPE_GUARANTEED". */
-        open->ConfigOut.LocalQos.ServiceType = L2CAP_FLOW_SERVICE_TYPE_GUARANTEED;
-        open->ConfigOut.LocalQos.Latency = 0;
-
-        /* ConfigIn.Mtu is a L2CAP_CONFIG_VALUE_RANGE (Min/Preferred/Max), not
-         * a Min/Max pair: leaving Preferred at zero with Min=48 makes the
-         * range inconsistent and the port rejects the BRB with
-         * STATUS_INVALID_PARAMETER (measured on hardware: M2Stage 5,
-         * 0xC000000D). */
-        open->ConfigIn.Flags = CFG_MTU;
-        open->ConfigIn.Mtu.Min = MtuMin;
-        open->ConfigIn.Mtu.Preferred = MtuMax;
-        open->ConfigIn.Mtu.Max = MtuMax;
-
         open->CallbackFlags = CALLBACK_DISCONNECT | CALLBACK_RECV_PACKET;
         open->Callback = Callback;
         open->CallbackContext = CallbackContext;
         open->ReferenceObject = ReferenceObject;
         open->IncomingQueueDepth = 1;
     }
-    /* Otherwise the whole configuration block stays zeroed (BthAllocateBrb
-     * returns a zeroed BRB): no MTU request, no callbacks, no reference
-     * object.  Reads still work; the session polls with timeouts. */
 
     status = SubmitBrb(brb, TimeoutMs);
-
     if (NT_SUCCESS(status)) {
         *Handle = brb->BrbL2caOpenChannel.ChannelHandle;
         if (*Handle == NULL) {
@@ -638,27 +644,63 @@ NTSTATUS CA2dpBthTransport::RegisterServer(
 {
     PBRB brb;
     NTSTATUS status;
+    NTSTATUS psmStatus = STATUS_UNSUCCESSFUL;
     struct _BRB_PSM *psm;
+    BOOLEAN psmRegistered = FALSE;
+    KIRQL oldIrql;
+    ULONG i;
 
     if (!m_InterfaceReady || ServerHandle == NULL || Callback == NULL ||
         ReferenceObject == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
     *ServerHandle = NULL;
+    m_Peer = Peer;      /* Send/Receive/Close below need the peer address */
 
     /* Fixed profile PSMs are usually already registered by the stack; a
      * failure here is harmless because the address-filtered server below is
-     * what routes incoming AVCTP connections to this device. */
+     * what routes incoming AVCTP/A2DP connections to this device.  A
+     * successful registration must be paired with BRB_UNREGISTER_PSM during
+     * teardown or the driver cannot unload on radio off/on. */
     brb = m_Interface.BthAllocateBrb(BRB_REGISTER_PSM, EAD_POOLTAG);
     if (brb != NULL) {
         psm = &brb->BrbPsm;
         psm->Psm = Psm;
-        (void)SubmitBrb(brb, EAD_BRB_CONTROL_TIMEOUT_MS);
+        psmStatus = SubmitBrb(brb, EAD_BRB_CONTROL_TIMEOUT_MS);
         m_Interface.BthFreeBrb(brb);
+    }
+    if (NT_SUCCESS(psmStatus)) {
+        KeAcquireSpinLock(&m_PendingLock, &oldIrql);
+        for (i = 0; i < EAD_MAX_REGISTERED_PSMS; i++) {
+            if (m_RegisteredPsms[i] == Psm) {
+                psmRegistered = TRUE;
+                break;
+            }
+            if (m_RegisteredPsms[i] == 0) {
+                m_RegisteredPsms[i] = Psm;
+                psmRegistered = TRUE;
+                break;
+            }
+        }
+        KeReleaseSpinLock(&m_PendingLock, oldIrql);
+        if (!psmRegistered) {
+            /* Table full (more servers than this driver ever opens): release
+             * the registration immediately rather than leaking it. */
+            PBRB unreg = m_Interface.BthAllocateBrb(BRB_UNREGISTER_PSM,
+                                                    EAD_POOLTAG);
+            if (unreg != NULL) {
+                unreg->BrbPsm.Psm = Psm;
+                (void)SubmitBrb(unreg, EAD_BRB_CONTROL_TIMEOUT_MS);
+                m_Interface.BthFreeBrb(unreg);
+            }
+        }
     }
 
     brb = m_Interface.BthAllocateBrb(BRB_L2CA_REGISTER_SERVER, EAD_POOLTAG);
     if (brb == NULL) {
+        if (psmRegistered) {
+            (void)UnregisterPsm(Psm);
+        }
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     brb->BrbL2caRegisterServer.BtAddress = Peer;
@@ -670,7 +712,43 @@ NTSTATUS CA2dpBthTransport::RegisterServer(
     status = SubmitBrb(brb, EAD_BRB_CONTROL_TIMEOUT_MS);
     if (NT_SUCCESS(status)) {
         *ServerHandle = brb->BrbL2caRegisterServer.ServerHandle;
+    } else if (psmRegistered) {
+        (void)UnregisterPsm(Psm);
     }
+    m_Interface.BthFreeBrb(brb);
+    return status;
+}
+
+NTSTATUS CA2dpBthTransport::UnregisterPsm(_In_ USHORT Psm)
+{
+    PBRB brb;
+    NTSTATUS status;
+    KIRQL oldIrql;
+    BOOLEAN found = FALSE;
+    ULONG i;
+
+    if (!m_InterfaceReady || Psm == 0) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    KeAcquireSpinLock(&m_PendingLock, &oldIrql);
+    for (i = 0; i < EAD_MAX_REGISTERED_PSMS; i++) {
+        if (m_RegisteredPsms[i] == Psm) {
+            m_RegisteredPsms[i] = 0;
+            found = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&m_PendingLock, oldIrql);
+    if (!found) {
+        return STATUS_NOT_FOUND;
+    }
+
+    brb = m_Interface.BthAllocateBrb(BRB_UNREGISTER_PSM, EAD_POOLTAG);
+    if (brb == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    brb->BrbPsm.Psm = Psm;
+    status = SubmitBrb(brb, EAD_BRB_CONTROL_TIMEOUT_MS);
     m_Interface.BthFreeBrb(brb);
     return status;
 }
@@ -687,13 +765,17 @@ NTSTATUS CA2dpBthTransport::UnregisterServer(_In_ USHORT Psm,
     }
     brb = m_Interface.BthAllocateBrb(BRB_L2CA_UNREGISTER_SERVER, EAD_POOLTAG);
     if (brb == NULL) {
-        return STATUS_INSUFFICIENT_RESOURCES;
+        status = STATUS_INSUFFICIENT_RESOURCES;
+    } else {
+        brb->BrbL2caUnregisterServer.BtAddress = Peer;
+        brb->BrbL2caUnregisterServer.Psm = Psm;
+        brb->BrbL2caUnregisterServer.ServerHandle = ServerHandle;
+        status = SubmitBrb(brb, EAD_BRB_CONTROL_TIMEOUT_MS);
+        m_Interface.BthFreeBrb(brb);
     }
-    brb->BrbL2caUnregisterServer.BtAddress = Peer;
-    brb->BrbL2caUnregisterServer.Psm = Psm;
-    brb->BrbL2caUnregisterServer.ServerHandle = ServerHandle;
-    status = SubmitBrb(brb, EAD_BRB_CONTROL_TIMEOUT_MS);
-    m_Interface.BthFreeBrb(brb);
+    /* Release the PSM registration even when the address server unregister
+     * failed: this is the reference that otherwise blocks driver unload. */
+    (void)UnregisterPsm(Psm);
     return status;
 }
 
@@ -712,6 +794,7 @@ NTSTATUS CA2dpBthTransport::AcceptChannel(
         return STATUS_INVALID_PARAMETER;
     }
     *Handle = NULL;
+    m_Peer = Peer;      /* all channels in this driver belong to one peer */
     brb = m_Interface.BthAllocateBrb(BRB_L2CA_OPEN_CHANNEL_RESPONSE,
                                      EAD_POOLTAG);
     if (brb == NULL) {
@@ -741,6 +824,29 @@ NTSTATUS CA2dpBthTransport::AcceptChannel(
     if (NT_SUCCESS(status)) {
         *Handle = ConnectionHandle;
     }
+    m_Interface.BthFreeBrb(brb);
+    return status;
+}
+
+NTSTATUS CA2dpBthTransport::RejectChannel(
+    _In_ BTH_ADDR Peer, _In_ L2CAP_CHANNEL_HANDLE ConnectionHandle)
+{
+    PBRB brb;
+    NTSTATUS status;
+
+    if (!m_InterfaceReady || ConnectionHandle == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    m_Peer = Peer;
+    brb = m_Interface.BthAllocateBrb(BRB_L2CA_OPEN_CHANNEL_RESPONSE,
+                                     EAD_POOLTAG);
+    if (brb == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    brb->BrbL2caOpenChannel.ChannelHandle = ConnectionHandle;
+    brb->BrbL2caOpenChannel.BtAddress = Peer;
+    brb->BrbL2caOpenChannel.Response = CONNECT_RSP_RESULT_NO_RESOURCES;
+    status = SubmitBrb(brb, EAD_BRB_CONTROL_TIMEOUT_MS);
     m_Interface.BthFreeBrb(brb);
     return status;
 }

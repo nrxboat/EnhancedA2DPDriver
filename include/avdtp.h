@@ -464,6 +464,11 @@ int avdtp_build_header(uint8_t *buf, size_t len,
 int avdtp_parse_discover_response(const uint8_t *payload, size_t len,
                                   avdtp_discover_result_t *out);
 
+/* Build a DISCOVER response payload (the SEP records accepted by
+ * avdtp_parse_discover_response) from the local SEP list. */
+int avdtp_build_discover_response(uint8_t *out, size_t len,
+                                  const avdtp_sep_info_t *seps, size_t count);
+
 /* Decode a GET_CAPABILITIES / GET_ALL_CAPABILITIES response payload. */
 int avdtp_parse_capabilities(const uint8_t *payload, size_t len,
                              avdtp_capabilities_t *out);
@@ -509,6 +514,20 @@ int avdtp_build_reconfigure_ldac(uint8_t *out, size_t len, uint8_t acp_seid,
                                  const avdtp_ldac_caps_t *ldac);
 int avdtp_build_reconfigure_lhdc(uint8_t *out, size_t len, uint8_t acp_seid,
                                  const avdtp_lhdc_caps_t *lhdc);
+
+/* Build a GET_CAPABILITIES / GET_ALL_CAPABILITIES / GET_CONFIGURATION
+ * response payload for a local source SEP: Media Transport, Media Codec, and
+ * (when with_delay_reporting is non-zero) Delay Reporting.  Capability masks
+ * follow the same conventions as the SET_CONFIGURATION builders above. */
+int avdtp_build_capabilities_sbc(uint8_t *out, size_t len,
+                                 const avdtp_sbc_caps_t *sbc,
+                                 int with_delay_reporting);
+int avdtp_build_capabilities_ldac(uint8_t *out, size_t len,
+                                  const avdtp_ldac_caps_t *ldac,
+                                  int with_delay_reporting);
+int avdtp_build_capabilities_lhdc(uint8_t *out, size_t len,
+                                  const avdtp_lhdc_caps_t *lhdc,
+                                  int with_delay_reporting);
 
 /* Build a command whose whole body is the ACP SEID: GET_CAPABILITIES, OPEN,
  * START, CLOSE, SUSPEND, ABORT.  Writes header + 1 octet, returns 0, or a

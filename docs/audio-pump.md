@@ -883,3 +883,71 @@ left the driver stopped with all six `BTHENUM` nodes in
   again (`stream=1 codec=2 rate=48000 fps=374 frames=1125 fail=0`).
   No-stream off→on had already worked in 0.1.0.73; the fix closes the
   active-stream case.  `/analyze` and builds are clean (WDK headers only).
+
+### 0.1.0.96–0.1.0.106: sink-initiated A2DP (PSM 0x19 server + AVDTP acceptor) and channel-reference unload fix
+
+**Symptoms (2026-12-22/23):** after simply powering W820NB off and back on,
+Windows showed the headset connected and later the EAD audio device appeared
+(~10 s after power-on), but there was no sound and no headset "connected"
+prompt.  The prompt is the headset's own indicator that its audio path is
+ready; it is not a separate feature.  Windows could also fall back to the
+Hands-Free endpoint when EAD failed to load after a Bluetooth off→on.
+
+- **Root cause: the sink opens AVDTP itself on reconnect.**  Reference traces
+  and public real-device notes show that headsets commonly open the AVDTP
+  L2CAP signalling channel (PSM 0x19) themselves after a
+  power-cycle/reconnect; the sink can also open the media L2CAP channel itself
+  after AVDTP OPEN.  EAD only had the source-initiated path (outbound open,
+  DISCOVER -> ... -> START), with no PSM 0x19 L2CAP server and no AVDTP
+  acceptor, so the headset's incoming connection was never answered and A2DP
+  wedged until the radio driver was reset.  The stale-disconnect-event fix
+  from 0.1.0.85 (`KeClearEvent` at the start of every `RunOnce` attempt)
+  remains in place.
+- **Acceptor implementation (0.1.0.96+):** `CA2dpSession::Run` registers an
+  address-filtered L2CAP server for `AVDTP_PSM` (`EnsureServer` /
+  `ServerIndication`, queued in `m_PendingConnects` and woken by
+  `m_ConnectEvent`), accepts incoming signalling/media channels with
+  `AcceptIncomingChannel`, and runs `RunAcceptor`.  The acceptor advertises
+  local source SEPs SEID 1 = SBC, 2 = LDAC, 3 = LHDC V5 in preference order
+  (honouring `PreferredCodec`), with sampling-rate capabilities chosen from
+  the current KS stream format or the 48 kHz Windows default.  It answers
+  DISCOVER, GET_CAPABILITIES/GET_ALL_CAPABILITIES, SET_CONFIGURATION (validating
+  single-bit configs and rate/channel compatibility), GET_CONFIGURATION, OPEN,
+  START/SUSPEND/CLOSE/ABORT, DELAY_REPORT, SECURITY_CONTROL and unknown
+  commands; when audio becomes active it sends START and waits for the
+  response.  An accepted stream whose codec config is incompatible with a
+  later KS format change closes and lets the outer loop renegotiate as
+  initiator.  `avdtp.c` gained clean-room builders for DISCOVER responses and
+  SBC/LDAC/LHDC capability responses; the initiator path uses the matching
+  local SEIDs (1/2/3) and is otherwise unchanged.  `BthTransport` also tracks
+  successful `BRB_REGISTER_PSM` registrations per transport and pairs them
+  with `BRB_UNREGISTER_PSM` on unregister/teardown.
+- **Unload regression found while cleaning up diagnostics (0.1.0.97–0.1.0.105):**
+  the new A2DP listener/channels exposed a `0xC000038E
+  STATUS_DRIVER_FAILED_PRIOR_UNLOAD` after "active playback -> Bluetooth
+  off -> on".  FDO `OBJECT_HEADER.PointerCount` tracing showed every server
+  and channel close BRB returned success, but the **A2DP signalling channel's
+  `ReferenceObject` (the adapter FDO) was not released** by BTHPORT when the
+  channel was closed during link-loss teardown, leaving the DriverObject
+  pinned.  Fixes: (a) source-opened and sink-accepted A2DP L2CAP channels no
+  longer request receive/disconnect callbacks or a `ReferenceObject` at all
+  (`WithIndications=FALSE`; MTU/QoS configuration is still requested, and the
+  session already polls with timeouts and detects link loss via
+  `BRB_ACL_GET_MODE` / receive errors); (b) `CloseListener()` unregisters the
+  PSM 0x19 server before channels are closed during `Stopping()`, and
+  `Stop()` always unregisters it after the thread exits; (c) abnormal
+  teardown (stopping, non-success attempt status, link down, or disconnect
+  event) skips sending AVDTP CLOSE/ABORT on the dying signalling channel;
+  (d) stale queued incoming connections are rejected via `RejectChannel`.
+  The AVRCP path keeps its channel callbacks (it needs event-driven wakes).
+- **Hardware verification (W820NB, 0.1.0.106, 2026-12-23):** user
+  power-off→on of W820NB: `attempts` incremented to 2 and the stream reached
+  LDAC 48 kHz (`stream=1 codec=2 rate=48000 pumpCfg=1 frames=3380 fail=0
+  link=1`), user confirmed sound ("已试，有声音"); exclusive LDAC 48 kHz
+  test-tone playback (`frames=1877 fail=0 fps=375`); active-stream
+  Bluetooth off→on cleanly stopped and reloaded the driver (`service
+  Stopped -> Running`, all 6 `BTHENUM` nodes `OK/CM_PROB_NONE`, zero
+  Event 219).  Unit tests (`build/tmp/acceptor_test.c` builder round-trips
+  plus the existing `avdtp_ldac_test`) and `/analyze` pass.  OPPO Enco Free
+  4 was powered off during this session, so its initiator path (unchanged
+  except matching local SEIDs) was not re-run; W820NB covers LDAC+SBC.

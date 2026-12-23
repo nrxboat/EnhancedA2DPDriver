@@ -42,9 +42,22 @@
  * not cooperating and the session should fail visibly. */
 #define EAD_AVDTP_TIMEOUT_MS         3000
 
-/* Our stream-endpoint id for the source role.  Only used in
- * SET_CONFIGURATION; SEID 0 is reserved. */
-#define EAD_LOCAL_SEID               1
+/* Local source SEP ids advertised by DISCOVER when the sink opens the
+ * signalling channel itself (typical after a headset power-cycle/reconnect).
+ * The source keeps one SEP per codec it can encode; the initiator path uses
+ * the matching id as the INT SEID in SET_CONFIGURATION.  SEID 0 is reserved. */
+#define EAD_SEID_SBC                 1
+#define EAD_SEID_LDAC                2
+#define EAD_SEID_LHDC                3
+#define EAD_LOCAL_SEID               EAD_SEID_SBC
+
+/* Sink-initiated L2CAP connections queued between the port indication and the
+ * session thread accepting them (signalling, then media). */
+#define EAD_MAX_PENDING_CONNECTS     4
+
+/* How long an accepted OPEN waits for the sink to connect the media channel
+ * before the acceptor gives up and releases the stream. */
+#define EAD_ACCEPTOR_MEDIA_WAIT_MS   6000
 
 /* How long the session keeps a started stream alive after the audio pump
  * stops asking for it (pause, track change) before sending CLOSE (review R5,
@@ -63,6 +76,12 @@ typedef enum {
     EAD_CODEC_LDAC = 2,
     EAD_CODEC_LHDC = 3
 } EAD_CODEC;
+
+/* One local source SEP advertised to a sink that opened AVDTP itself. */
+typedef struct _EAD_LOCAL_SEP {
+    uint8_t   Seid;
+    EAD_CODEC Codec;
+} EAD_LOCAL_SEP;
 
 /* Consistent snapshot of the session state published to the pump and the
  * control-status path (all fields copied under m_StateLock). */
@@ -156,10 +175,41 @@ private:
                                    _In_ PINDICATION_PARAMETERS Parameters);
     void OnIndication(_In_ INDICATION_CODE Indication,
                       _In_ PINDICATION_PARAMETERS Parameters);
+    static void ServerIndication(_In_opt_ PVOID Context,
+                                 _In_ INDICATION_CODE Indication,
+                                 _In_ PINDICATION_PARAMETERS Parameters);
 
     void     Run();
     void     RunOnce(_Out_ BOOLEAN *PeerClosedOut,
                      _Out_ BOOLEAN *FormatChangedOut);
+    void     RunAcceptor(_In_ L2CAP_CHANNEL_HANDLE SignallingHandle);
+    NTSTATUS EnsureServer();
+    void     CloseListener();
+    BOOLEAN  HasPendingConnect() const;
+    BOOLEAN  PopPendingConnect(_Out_ L2CAP_CHANNEL_HANDLE *Handle,
+                               _Out_ BTH_ADDR *Address);
+    NTSTATUS AcceptIncomingChannel(_In_ BTH_ADDR Address,
+                                   _In_ L2CAP_CHANNEL_HANDLE ConnectionHandle,
+                                   _In_ BOOLEAN Media,
+                                   _Out_ L2CAP_CHANNEL_HANDLE *Accepted);
+    NTSTATUS SendResponse(_In_ uint8_t Signal, _In_ uint8_t Tl,
+                          _In_ avdtp_msg_type_t Type,
+                          _In_reads_opt_(Length) const uint8_t *Payload,
+                          _In_ size_t Length);
+    NTSTATUS SendReject(_In_ uint8_t Signal, _In_ uint8_t Tl,
+                        _In_reads_opt_(Length) const uint8_t *Payload,
+                        _In_ size_t Length);
+    NTSTATUS SendStart();
+    BOOLEAN  AcceptorConfigCompatible() const;
+    void     ResetStreamState();
+    ULONG    BuildLocalSeps(_Out_writes_(Capacity) EAD_LOCAL_SEP *Seps,
+                            _In_ ULONG Capacity) const;
+    int      BuildLocalCaps(_In_ EAD_CODEC Codec, _In_ BOOLEAN WithDelay,
+                            _Out_writes_(Capacity) uint8_t *Out,
+                            _In_ size_t Capacity) const;
+    BOOLEAN  HandleSetConfiguration(
+                 _In_reads_bytes_(Length) const uint8_t *Payload,
+                 _In_ size_t Length, _In_ uint8_t Tl);
     NTSTATUS OpenSignalling();
     NTSTATUS OpenMedia();
     NTSTATUS Negotiate();
@@ -197,8 +247,21 @@ private:
     KEVENT               m_ReceiveEvent;
     KEVENT               m_DisconnectEvent;
     KEVENT               m_AudioEvent;  /* set while the pump wants a stream */
+    KEVENT               m_ConnectEvent; /* sink-initiated L2CAP connection */
     volatile LONG        m_Stop;
     volatile LONG        m_AudioActive; /* R5: the pump's KS stream is RUN */
+
+    /* Sink-initiated A2DP server (PSM 0x19) and its pending connections. */
+    PVOID                m_ServerHandle;
+    BTH_ADDR             m_ServerPeer;
+    KSPIN_LOCK           m_ConnectLock;
+    struct {
+        L2CAP_CHANNEL_HANDLE Handle;
+        BTH_ADDR             Address;
+    }                    m_PendingConnects[EAD_MAX_PENDING_CONNECTS];
+    ULONG                m_PendingHead;
+    ULONG                m_PendingTail;
+    ULONG                m_PendingCount;
 
     /* Everything below that the pump or the control-status path reads is
      * protected by m_StateLock; the session thread updates it only under the
@@ -232,6 +295,9 @@ private:
                                           * or RECONFIGURE */
     BOOLEAN              m_Configured;  /* SET_CONFIGURATION was accepted */
     BOOLEAN              m_Streaming;
+    BOOLEAN              m_StartPending;   /* our AVDTP START awaits response */
+    uint8_t              m_PendingStartTl;
+    ULONGLONG            m_StartRetryTick;
     ULONG                m_Attempt;     /* negotiation attempts so far */
     ULONG                m_OpenVariant; /* 1 = configured, 2 = minimal fallback */
     ULONG                m_SigVariant;  /* open form used per channel: the diag
@@ -243,6 +309,7 @@ private:
     ULONG                m_LastRxSignal;
     ULONG                m_LastRxType;
     ULONGLONG            m_LastLinkPoll;
+    BOOLEAN              m_LinkUp;
 
     uint8_t              m_Rx[1024];    /* signalling reassembly / PDU buffer */
 };

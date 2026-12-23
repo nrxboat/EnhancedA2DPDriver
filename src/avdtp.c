@@ -132,6 +132,33 @@ int avdtp_parse_discover_response(const uint8_t *payload, size_t len,
     return 0;
 }
 
+int avdtp_build_discover_response(uint8_t *out, size_t len,
+                                  const avdtp_sep_info_t *seps, size_t count)
+{
+    size_t i;
+
+    if (out == NULL || (seps == NULL && count != 0)) {
+        return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+    }
+    if (count > AVDTP_MAX_SEIDS || len < count * 2u) {
+        return -AVDTP_ERR_BAD_LENGTH;
+    }
+
+    for (i = 0; i < count; i++) {
+        if (seps[i].seid == 0 || seps[i].seid > 62u) {
+            return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+        }
+        out[i * 2u] = (uint8_t)(((seps[i].seid & 0x3Fu) << SEID_SHIFT) |
+                                (seps[i].in_use ? SEPREC_INUSE_BIT : 0u));
+        out[i * 2u + 1u] =
+            (uint8_t)((((uint8_t)seps[i].media_type) & SEPREC_MEDIA_MASK)
+                          << SEPREC_MEDIA_SHIFT) |
+                      ((((uint8_t)seps[i].sep_type) & SEPREC_TSEP_MASK)
+                          << SEPREC_TSEP_SHIFT);
+    }
+    return (int)(count * 2u);
+}
+
 /*-----------------------------------------------------------------------------
  * Capabilities: a sequence of TLV elements.
  *   octet 0: Service Category (full octet, Table 8.47)
@@ -648,6 +675,85 @@ int avdtp_build_reconfigure_lhdc(uint8_t *out, size_t len, uint8_t acp_seid,
         return rc;
     }
     return (int)(1u + (size_t)rc);
+}
+
+/* GET_CAPABILITIES / GET_ALL_CAPABILITIES / GET_CONFIGURATION responses for
+ * a local source SEP.  Media Transport (empty) and Media Codec are always
+ * present; Delay Reporting is appended when the caller asks for it (the
+ * GET_ALL_CAPABILITIES response and GET_CONFIGURATION on a stream that has
+ * delay reporting).  [V] AVDTP 1.3 §8.21.1/§8.21.2/§8.21.4/§8.21.5. */
+static int build_local_capabilities(uint8_t *out, size_t len,
+                                    int (*BuildCodec)(uint8_t *, size_t,
+                                                      const void *),
+                                    const void *CodecCaps,
+                                    int WithDelayReporting)
+{
+    size_t off = 0;
+    int rc;
+
+    if (out == NULL || CodecCaps == NULL || BuildCodec == NULL) {
+        return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+    }
+    /* Media Transport, no capability data. */
+    if (len < 2u) {
+        return -AVDTP_ERR_BAD_LENGTH;
+    }
+    out[off++] = (uint8_t)AVDTP_CAT_MEDIA_TRANSPORT;
+    out[off++] = 0u;
+
+    rc = BuildCodec(out + off, len - off, CodecCaps);
+    if (rc < 0) {
+        return rc;
+    }
+    off += (size_t)rc;
+
+    if (WithDelayReporting) {
+        if (len - off < 2u) {
+            return -AVDTP_ERR_BAD_LENGTH;
+        }
+        out[off++] = (uint8_t)AVDTP_CAT_DELAY_REPORTING;
+        out[off++] = 0u;
+    }
+    return (int)off;
+}
+
+static int build_caps_codec_sbc(uint8_t *out, size_t len, const void *Caps)
+{
+    return build_media_codec_sbc(out, len, (const avdtp_sbc_caps_t *)Caps);
+}
+
+static int build_caps_codec_ldac(uint8_t *out, size_t len, const void *Caps)
+{
+    return build_media_codec_ldac(out, len, (const avdtp_ldac_caps_t *)Caps);
+}
+
+static int build_caps_codec_lhdc(uint8_t *out, size_t len, const void *Caps)
+{
+    return build_media_codec_lhdc(out, len, (const avdtp_lhdc_caps_t *)Caps);
+}
+
+int avdtp_build_capabilities_sbc(uint8_t *out, size_t len,
+                                 const avdtp_sbc_caps_t *sbc,
+                                 int with_delay_reporting)
+{
+    return build_local_capabilities(out, len, build_caps_codec_sbc, sbc,
+                                    with_delay_reporting);
+}
+
+int avdtp_build_capabilities_ldac(uint8_t *out, size_t len,
+                                  const avdtp_ldac_caps_t *ldac,
+                                  int with_delay_reporting)
+{
+    return build_local_capabilities(out, len, build_caps_codec_ldac, ldac,
+                                    with_delay_reporting);
+}
+
+int avdtp_build_capabilities_lhdc(uint8_t *out, size_t len,
+                                  const avdtp_lhdc_caps_t *lhdc,
+                                  int with_delay_reporting)
+{
+    return build_local_capabilities(out, len, build_caps_codec_lhdc, lhdc,
+                                    with_delay_reporting);
 }
 
 /*-----------------------------------------------------------------------------

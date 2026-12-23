@@ -431,8 +431,15 @@ CA2dpSession::CA2dpSession()
     KeInitializeEvent(&m_ReceiveEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&m_DisconnectEvent, NotificationEvent, FALSE);
     KeInitializeEvent(&m_AudioEvent, NotificationEvent, FALSE);
+    KeInitializeEvent(&m_ConnectEvent, NotificationEvent, FALSE);
+    KeInitializeSpinLock(&m_ConnectLock);
     m_Stop = 0;
     m_AudioActive = 0;
+    m_ServerHandle = NULL;
+    m_ServerPeer = 0;
+    m_PendingHead = 0;
+    m_PendingTail = 0;
+    m_PendingCount = 0;
     m_FormatRate = 0;
     m_FormatChannels = 0;
     m_FormatBits = 0;
@@ -458,6 +465,9 @@ CA2dpSession::CA2dpSession()
     m_ConfigSerial = 0;
     m_Configured = FALSE;
     m_Streaming = FALSE;
+    m_StartPending = FALSE;
+    m_PendingStartTl = 0;
+    m_StartRetryTick = 0;
     m_Attempt = 0;
     m_OpenVariant = 0;
     m_SigVariant = 0;
@@ -466,6 +476,7 @@ CA2dpSession::CA2dpSession()
     m_LastRxSignal = 0;
     m_LastRxType = 0;
     m_LastLinkPoll = 0;
+    m_LinkUp = FALSE;
     RtlZeroMemory(m_Rx, sizeof(m_Rx));
 }
 
@@ -615,6 +626,7 @@ NTSTATUS CA2dpSession::Start()
     KeClearEvent(&m_ReceiveEvent);
     KeClearEvent(&m_DisconnectEvent);
     KeClearEvent(&m_AudioEvent);
+    KeClearEvent(&m_ConnectEvent);
 
     status = PsCreateSystemThread(&threadHandle,
                                   THREAD_ALL_ACCESS,
@@ -639,12 +651,14 @@ NTSTATUS CA2dpSession::Start()
         KeSetEvent(&m_StopEvent, IO_NO_INCREMENT, FALSE);
         KeSetEvent(&m_ReceiveEvent, IO_NO_INCREMENT, FALSE);
         KeSetEvent(&m_DisconnectEvent, IO_NO_INCREMENT, FALSE);
+        KeSetEvent(&m_ConnectEvent, IO_NO_INCREMENT, FALSE);
         (void)ZwWaitForSingleObject(threadHandle, FALSE, NULL);
         ZwClose(threadHandle);
         InterlockedExchange(&m_Stop, 0);
         KeClearEvent(&m_StopEvent);
         KeClearEvent(&m_ReceiveEvent);
         KeClearEvent(&m_DisconnectEvent);
+        KeClearEvent(&m_ConnectEvent);
         return status;
     }
     ZwClose(threadHandle);
@@ -673,6 +687,10 @@ void CA2dpSession::Stop()
     KeWaitForSingleObject(m_Thread, Executive, KernelMode, FALSE, NULL);
     ObDereferenceObject(m_Thread);
     m_Thread = NULL;
+
+    /* Withdraw the PSM 0x19 listener only after the session thread has
+     * stopped, so a late IndicationRemoteConnect cannot race the teardown. */
+    CloseListener();
 }
 
 /*=============================================================================
@@ -707,6 +725,123 @@ void CA2dpSession::OnIndication(_In_ INDICATION_CODE Indication,
     }
 }
 
+/* A2DP L2CAP server callback (PSM 0x19).  Sinks commonly open the AVDTP
+ * signalling channel themselves after a power-cycle/reconnect; the callback
+ * runs at the port's IRQL, so it only queues the connection handle and wakes
+ * the session thread, which accepts it as an acceptor session. */
+void CA2dpSession::ServerIndication(_In_opt_ PVOID Context,
+                                    _In_ INDICATION_CODE Indication,
+                                    _In_ PINDICATION_PARAMETERS Parameters)
+{
+    CA2dpSession *session = (CA2dpSession *)Context;
+    KIRQL oldIrql;
+
+    if (session == NULL || Parameters == NULL) {
+        return;
+    }
+    if (Indication != IndicationRemoteConnect) {
+        return;
+    }
+
+    KeAcquireSpinLock(&session->m_ConnectLock, &oldIrql);
+    if (Parameters->ConnectionHandle != NULL &&
+        session->m_PendingCount < EAD_MAX_PENDING_CONNECTS) {
+        ULONG slot = session->m_PendingTail;
+
+        session->m_PendingConnects[slot].Handle =
+            Parameters->ConnectionHandle;
+        session->m_PendingConnects[slot].Address = Parameters->BtAddress;
+        session->m_PendingTail = (slot + 1) % EAD_MAX_PENDING_CONNECTS;
+        session->m_PendingCount++;
+        /* Signal under the lock so PopPendingConnect cannot clear the event
+         * between the enqueue and the wake (a stale signal would spin the
+         * wait loop). */
+        KeSetEvent(&session->m_ConnectEvent, IO_NO_INCREMENT, FALSE);
+    }
+    KeReleaseSpinLock(&session->m_ConnectLock, oldIrql);
+}
+
+BOOLEAN CA2dpSession::HasPendingConnect() const
+{
+    KIRQL oldIrql;
+    BOOLEAN pending;
+
+    CA2dpSession *self = const_cast<CA2dpSession *>(this);
+    KeAcquireSpinLock(&self->m_ConnectLock, &oldIrql);
+    pending = (self->m_PendingCount > 0) ? TRUE : FALSE;
+    KeReleaseSpinLock(&self->m_ConnectLock, oldIrql);
+    return pending;
+}
+
+BOOLEAN CA2dpSession::PopPendingConnect(_Out_ L2CAP_CHANNEL_HANDLE *Handle,
+                                        _Out_ BTH_ADDR *Address)
+{
+    KIRQL oldIrql;
+    BOOLEAN ok = FALSE;
+
+    if (Handle == NULL || Address == NULL) {
+        return FALSE;
+    }
+    *Handle = NULL;
+    *Address = 0;
+    KeAcquireSpinLock(&m_ConnectLock, &oldIrql);
+    if (m_PendingCount > 0) {
+        *Handle = m_PendingConnects[m_PendingHead].Handle;
+        *Address = m_PendingConnects[m_PendingHead].Address;
+        m_PendingHead = (m_PendingHead + 1) % EAD_MAX_PENDING_CONNECTS;
+        m_PendingCount--;
+        if (m_PendingCount == 0) {
+            KeClearEvent(&m_ConnectEvent);
+        }
+        ok = TRUE;
+    }
+    KeReleaseSpinLock(&m_ConnectLock, oldIrql);
+    return ok;
+}
+
+NTSTATUS CA2dpSession::EnsureServer()
+{
+    NTSTATUS status;
+    BTH_ADDR peer = 0;
+    PVOID serverHandle = NULL;
+
+    if (m_ServerHandle != NULL) {
+        return STATUS_SUCCESS;
+    }
+    if (m_Transport == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (!m_Transport->IsReady()) {
+        status = m_Transport->Initialize(m_Fdo, m_Pdo);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+    status = m_Transport->GetPeerAddress(&peer);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = m_Transport->RegisterServer(AVDTP_PSM, peer, ServerIndication,
+                                         this, m_Fdo, &serverHandle);
+    if (NT_SUCCESS(status) && serverHandle == NULL) {
+        status = STATUS_INVALID_HANDLE;
+    }
+    if (NT_SUCCESS(status)) {
+        m_ServerHandle = serverHandle;
+        m_ServerPeer = peer;
+    }
+    return status;
+}
+
+void CA2dpSession::CloseListener()
+{
+    if (m_ServerHandle != NULL && m_Transport != NULL) {
+        (void)m_Transport->UnregisterServer(AVDTP_PSM, m_ServerPeer,
+                                            m_ServerHandle);
+        m_ServerHandle = NULL;
+    }
+}
+
 /*=============================================================================
  * Thread body
  *===========================================================================*/
@@ -729,28 +864,75 @@ void CA2dpSession::Run()
 
     (void)KeQueryPerformanceCounter(&freq);
 
-    /* One attempt is "open the signalling channel, negotiate, stream, idle
-     * until the link, the sink or the audio stream ends it".  Review R5: the
-     * thread only negotiates while someone is actually playing (the pump
-     * signals demand through SetAudioActive), and RunOnce closes the stream
-     * after EAD_STREAM_IDLE_CLOSE_MS of silence.  A sink that closes an
-     * idle stream is therefore not re-opened immediately; a stream lost while
-     * audio is still playing (link drop) is retried after a back-off. */
+    /* Two session forms share this thread:
+     *  - sink-initiated (acceptor): the headset opens the AVDTP signalling
+     *    channel itself after reconnect; AcceptIncomingChannel + RunAcceptor.
+     *  - source-initiated (initiator): the audio pump demands a stream and
+     *    nobody opened signalling; RunOnce opens it and negotiates. */
     for (;;) {
+        NTSTATUS srvStatus;
         BOOLEAN peerClosed = FALSE;
         BOOLEAN formatChanged = FALSE;
+        KIRQL oldIrql;
+
+        if (Stopping()) {
+            break;
+        }
+
+        srvStatus = EnsureServer();
+        if (!NT_SUCCESS(srvStatus)) {
+            /* Registration is best effort: a stack that refuses the PSM
+             * listener must not break source-initiated playback.  Retry on
+             * the next loop while audio works through RunOnce. */
+        }
+
+        if (HasPendingConnect()) {
+            L2CAP_CHANNEL_HANDLE conn = NULL;
+            L2CAP_CHANNEL_HANDLE accepted = NULL;
+            BTH_ADDR addr = 0;
+
+            if (PopPendingConnect(&conn, &addr)) {
+                KeClearEvent(&m_DisconnectEvent);
+                srvStatus = AcceptIncomingChannel(addr, conn, FALSE, &accepted);
+                if (NT_SUCCESS(srvStatus) && accepted != NULL) {
+                    RunAcceptor(accepted);
+                } else {
+                    LARGE_INTEGER interval;
+
+                    interval.QuadPart = -(LONGLONG)50 * 10000LL;
+                    (void)KeWaitForSingleObject(&m_StopEvent, Executive,
+                                                KernelMode, FALSE, &interval);
+                }
+            }
+            continue;
+        }
 
         if (!WaitForAudio()) {
             break;
         }
+        if (Stopping()) {
+            break;
+        }
+        if (HasPendingConnect()) {
+            continue;   /* prefer the headset-initiated session */
+        }
 
         {
-            KIRQL oldIrql;
+            /* A power-off/out-of-range disconnect leaves this event signaled;
+             * it belongs to the previous channel, not the new attempt.  Without
+             * clearing it every later attempt opened the signalling channel
+             * and then immediately failed DISCOVER with STATUS_CANCELLED
+             * (0xC0000120), so the headset reconnected (AVRCP/link up) but
+             * A2DP never negotiated again until the driver reloaded. */
+            KeClearEvent(&m_DisconnectEvent);
 
             KeAcquireSpinLock(&m_StateLock, &oldIrql);
             m_Attempt++;
             m_Streaming = FALSE;
             m_Configured = FALSE;
+            m_StartPending = FALSE;
+            m_PendingStartTl = 0;
+            m_StartRetryTick = 0;
             m_Signalling = NULL;
             m_Media = NULL;
             m_RemoteSeid = 0;
@@ -789,7 +971,7 @@ void CA2dpSession::Run()
                 ULONGLONG     elapsedMs;
 
                 PollLink();
-                if (Stopping() || m_AudioActive <= 0) {
+                if (Stopping() || m_AudioActive <= 0 || HasPendingConnect()) {
                     break;
                 }
                 interval.QuadPart = -(LONGLONG)100 * 10000LL;   /* 100 ms */
@@ -808,6 +990,1140 @@ void CA2dpSession::Run()
     }
 
     EadDiagRecord(EAD_DIAG_THREAD_EXIT, STATUS_SUCCESS, m_Attempt, 0);
+}
+
+static BOOLEAN EadIsSingleBitValue(uint8_t Value)
+{
+    return (Value != 0 && (Value & (uint8_t)(Value - 1u)) == 0) ? TRUE : FALSE;
+}
+
+NTSTATUS CA2dpSession::AcceptIncomingChannel(_In_ BTH_ADDR Address,
+                                             _In_ L2CAP_CHANNEL_HANDLE ConnectionHandle,
+                                             _In_ BOOLEAN Media,
+                                             _Out_ L2CAP_CHANNEL_HANDLE *Accepted)
+{
+    USHORT minMtu = Media ? EAD_L2CAP_MTU_MIN : 48u;
+    USHORT maxMtu = EAD_L2CAP_MTU_PREF;
+    NTSTATUS status;
+
+    if (Accepted != NULL) {
+        *Accepted = NULL;
+    }
+    if (m_Transport == NULL || Accepted == NULL ||
+        ConnectionHandle == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (Media && Codec() == EAD_CODEC_LDAC) {
+        maxMtu = EAD_L2CAP_MTU_LDAC;
+    }
+    status = m_Transport->AcceptChannel(Address, ConnectionHandle, minMtu,
+                                        maxMtu, FALSE, NULL, NULL, NULL,
+                                        Accepted);
+    if (NT_SUCCESS(status) && *Accepted == NULL) {
+        status = STATUS_INVALID_HANDLE;
+    }
+    return status;
+}
+
+NTSTATUS CA2dpSession::SendResponse(_In_ uint8_t Signal, _In_ uint8_t Tl,
+                                    _In_ avdtp_msg_type_t Type,
+                                    _In_reads_opt_(Length) const uint8_t *Payload,
+                                    _In_ size_t Length)
+{
+    uint8_t frame[512];
+
+    if (Length + AVDTP_HDR_LEN > sizeof(frame)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (avdtp_build_header(frame, sizeof(frame), Tl, AVDTP_PKT_SINGLE, Type,
+                           (avdtp_signal_id_t)Signal) != 0) {
+        return STATUS_INTERNAL_ERROR;
+    }
+    if (Length > 0) {
+        if (Payload == NULL) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        RtlCopyMemory(frame + AVDTP_HDR_LEN, Payload, Length);
+    }
+    return SendCommand(frame, Length + AVDTP_HDR_LEN);
+}
+
+NTSTATUS CA2dpSession::SendReject(_In_ uint8_t Signal, _In_ uint8_t Tl,
+                                  _In_reads_opt_(Length) const uint8_t *Payload,
+                                  _In_ size_t Length)
+{
+    return SendResponse(Signal, Tl, AVDTP_MSG_RESPONSE_REJECT, Payload, Length);
+}
+
+NTSTATUS CA2dpSession::SendStart()
+{
+    uint8_t cmd[8];
+    uint8_t tl;
+    int built;
+    NTSTATUS status;
+
+    if (m_RemoteSeid == 0) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    tl = (uint8_t)((m_Tl + 1) & 0x0F);
+    built = avdtp_build_seid_command(cmd, sizeof(cmd), tl, AVDTP_SIG_START,
+                                     m_RemoteSeid);
+    if (built <= 0) {
+        return STATUS_INTERNAL_ERROR;
+    }
+    m_Tl = tl;
+    status = SendCommand(cmd, (size_t)built);
+    if (NT_SUCCESS(status)) {
+        m_StartPending = TRUE;
+        m_PendingStartTl = tl;
+    }
+    m_StartRetryTick = KeQueryInterruptTime();
+    return status;
+}
+
+void CA2dpSession::ResetStreamState()
+{
+    KIRQL oldIrql;
+
+    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+    m_Configured = FALSE;
+    m_Streaming = FALSE;
+    m_StartPending = FALSE;
+    m_RemoteSeid = 0;
+    m_Codec = EAD_CODEC_NONE;
+    RtlZeroMemory(&m_Config, sizeof(m_Config));
+    RtlZeroMemory(&m_LdacConfig, sizeof(m_LdacConfig));
+    RtlZeroMemory(&m_LhdcConfig, sizeof(m_LhdcConfig));
+    KeReleaseSpinLock(&m_StateLock, oldIrql);
+    m_StartRetryTick = 0;
+}
+
+ULONG CA2dpSession::BuildLocalSeps(_Out_writes_(Capacity) EAD_LOCAL_SEP *Seps,
+                                   _In_ ULONG Capacity) const
+{
+    static const EAD_LOCAL_SEP autoOrder[] = {
+        { EAD_SEID_LDAC, EAD_CODEC_LDAC },
+        { EAD_SEID_LHDC, EAD_CODEC_LHDC },
+        { EAD_SEID_SBC,  EAD_CODEC_SBC  }
+    };
+    static const EAD_LOCAL_SEP ldacOrder[] = {
+        { EAD_SEID_LDAC, EAD_CODEC_LDAC },
+        { EAD_SEID_SBC,  EAD_CODEC_SBC  }
+    };
+    static const EAD_LOCAL_SEP lhdcOrder[] = {
+        { EAD_SEID_LHDC, EAD_CODEC_LHDC },
+        { EAD_SEID_SBC,  EAD_CODEC_SBC  }
+    };
+    static const EAD_LOCAL_SEP sbcOrder[] = {
+        { EAD_SEID_SBC, EAD_CODEC_SBC }
+    };
+    const EAD_LOCAL_SEP *order;
+    ULONG orderCount;
+    ULONG pref;
+    ULONG n = 0;
+    ULONG i;
+
+    if (Seps == NULL || Capacity == 0) {
+        return 0;
+    }
+    pref = (m_Adapter != NULL) ? m_Adapter->GetPreferredCodec()
+                               : (ULONG)EAD_CODEC_PREF_AUTO;
+    switch (pref) {
+    case EAD_CODEC_PREF_LDAC:
+        order = ldacOrder;
+        orderCount = sizeof(ldacOrder) / sizeof(ldacOrder[0]);
+        break;
+    case EAD_CODEC_PREF_LHDC:
+        order = lhdcOrder;
+        orderCount = sizeof(lhdcOrder) / sizeof(lhdcOrder[0]);
+        break;
+    case EAD_CODEC_PREF_SBC:
+        order = sbcOrder;
+        orderCount = sizeof(sbcOrder) / sizeof(sbcOrder[0]);
+        break;
+    default:
+        order = autoOrder;
+        orderCount = sizeof(autoOrder) / sizeof(autoOrder[0]);
+        break;
+    }
+    for (i = 0; i < orderCount && n < Capacity; i++) {
+        Seps[n++] = order[i];
+    }
+    return n;
+}
+
+int CA2dpSession::BuildLocalCaps(_In_ EAD_CODEC Codec, _In_ BOOLEAN WithDelay,
+                                 _Out_writes_(Capacity) uint8_t *Out,
+                                 _In_ size_t Capacity) const
+{
+    ULONG targetRate = 48000;
+    KIRQL oldIrql;
+    CA2dpSession *self = const_cast<CA2dpSession *>(this);
+
+    if (Out == NULL || Codec == EAD_CODEC_NONE) {
+        return -AVDTP_ERR_BAD_PAYLOAD_FORMAT;
+    }
+    KeAcquireSpinLock(&self->m_StateLock, &oldIrql);
+    if (self->m_FormatRate != 0) {
+        targetRate = self->m_FormatRate;
+    }
+    KeReleaseSpinLock(&self->m_StateLock, oldIrql);
+
+    if (Codec == EAD_CODEC_SBC) {
+        avdtp_sbc_caps_t sbc;
+        uint8_t sf;
+
+        RtlZeroMemory(&sbc, sizeof(sbc));
+        sf = EadSelectSbcSf(targetRate,
+                            AVDTP_SBC_SF_44100 | AVDTP_SBC_SF_48000);
+        if (sf == 0) {
+            sf = AVDTP_SBC_SF_48000;
+        }
+        sbc.sampling_freq = sf;
+        sbc.channel_mode = (uint8_t)(AVDTP_SBC_CM_STEREO |
+                                     AVDTP_SBC_CM_JOINT_STEREO);
+        sbc.block_length = (uint8_t)(AVDTP_SBC_BL_4 | AVDTP_SBC_BL_8 |
+                                     AVDTP_SBC_BL_12 | AVDTP_SBC_BL_16);
+        sbc.subbands = (uint8_t)(AVDTP_SBC_SUBBANDS_4 |
+                                 AVDTP_SBC_SUBBANDS_8);
+        sbc.allocation = (uint8_t)(AVDTP_SBC_ALLOC_SNR |
+                                   AVDTP_SBC_ALLOC_LOUDNESS);
+        sbc.min_bitpool = 2;
+        sbc.max_bitpool = 53;
+        return avdtp_build_capabilities_sbc(Out, Capacity, &sbc,
+                                            WithDelay ? 1 : 0);
+    }
+
+    if (Codec == EAD_CODEC_LDAC) {
+        avdtp_ldac_caps_t ldac;
+        uint8_t sf;
+
+        RtlZeroMemory(&ldac, sizeof(ldac));
+        sf = EadSelectLdacSf(targetRate,
+                             AVDTP_LDAC_SF_44100 | AVDTP_LDAC_SF_48000 |
+                             AVDTP_LDAC_SF_96000);
+        if (sf == 0) {
+            sf = AVDTP_LDAC_SF_48000;
+        }
+        ldac.sampling_freq = sf;
+        ldac.channel_mode = AVDTP_LDAC_CM_STEREO;
+        return avdtp_build_capabilities_ldac(Out, Capacity, &ldac,
+                                             WithDelay ? 1 : 0);
+    }
+
+    if (Codec == EAD_CODEC_LHDC) {
+        avdtp_lhdc_caps_t lhdc;
+        uint8_t sf;
+
+        RtlZeroMemory(&lhdc, sizeof(lhdc));
+        sf = EadSelectLhdcSf(targetRate,
+                             AVDTP_LHDC_SF_44100 | AVDTP_LHDC_SF_48000 |
+                             AVDTP_LHDC_SF_96000 | AVDTP_LHDC_SF_192000);
+        if (sf == 0) {
+            sf = AVDTP_LHDC_SF_48000;
+        }
+        lhdc.sampling_freq = sf;
+        lhdc.bitrate_and_depth =
+            (uint8_t)(AVDTP_LHDC_MIN_BITRATE_400K |
+                      AVDTP_LHDC_MAX_BITRATE_1000K |
+                      AVDTP_LHDC_DEPTH_24);
+        lhdc.frame_len_and_version = AVDTP_LHDC_FRAME_CONFIG;
+        lhdc.features = AVDTP_LHDC_FEATURE_LL;
+        lhdc.reserved = 0;
+        return avdtp_build_capabilities_lhdc(Out, Capacity, &lhdc,
+                                             WithDelay ? 1 : 0);
+    }
+
+    return -AVDTP_ERR_INVALID_CAPABILITIES;
+}
+
+BOOLEAN CA2dpSession::AcceptorConfigCompatible() const
+{
+    KIRQL oldIrql;
+    CA2dpSession *self = const_cast<CA2dpSession *>(this);
+    EAD_CODEC codec;
+    avdtp_sbc_caps_t sbcCfg;
+    avdtp_ldac_caps_t ldacCfg;
+    avdtp_lhdc_caps_t lhdcCfg;
+    ULONG fmtRate;
+    ULONG fmtChannels;
+    ULONG fmtBits;
+    ULONG codecRate = 0;
+
+    KeAcquireSpinLock(&self->m_StateLock, &oldIrql);
+    codec = self->m_Codec;
+    sbcCfg = self->m_Config;
+    ldacCfg = self->m_LdacConfig;
+    lhdcCfg = self->m_LhdcConfig;
+    fmtRate = self->m_FormatRate;
+    fmtChannels = self->m_FormatChannels;
+    fmtBits = self->m_FormatBits;
+    KeReleaseSpinLock(&self->m_StateLock, oldIrql);
+
+    if (fmtRate == 0) {
+        /* The audio engine has not opened a stream yet; SET_CONFIGURATION
+         * was validated against the default 48 kHz target at accept time. */
+        return TRUE;
+    }
+    if (fmtChannels != 2 ||
+        (fmtBits != 16 && fmtBits != 24 && fmtBits != 32)) {
+        return FALSE;
+    }
+
+    if (codec == EAD_CODEC_SBC) {
+        if (avdtp_sbc_channels(sbcCfg.channel_mode) != 2) {
+            return FALSE;
+        }
+        codecRate = avdtp_sbc_sf_hz(sbcCfg.sampling_freq);
+    } else if (codec == EAD_CODEC_LDAC) {
+        if (avdtp_ldac_channels(ldacCfg.channel_mode) != 2) {
+            return FALSE;
+        }
+        codecRate = avdtp_ldac_sf_hz(ldacCfg.sampling_freq);
+    } else if (codec == EAD_CODEC_LHDC) {
+        uint8_t depth = (uint8_t)(lhdcCfg.bitrate_and_depth &
+                                  AVDTP_LHDC_DEPTH_MASK);
+
+        if (depth != AVDTP_LHDC_DEPTH_16 && depth != AVDTP_LHDC_DEPTH_24) {
+            return FALSE;
+        }
+        codecRate = avdtp_lhdc_sf_hz(lhdcCfg.sampling_freq);
+    } else {
+        return FALSE;
+    }
+    return (codecRate != 0 && EadDecimationFactor(fmtRate, codecRate) != 0)
+               ? TRUE
+               : FALSE;
+}
+
+BOOLEAN CA2dpSession::HandleSetConfiguration(
+    _In_reads_bytes_(Length) const uint8_t *Payload,
+    _In_ size_t Length, _In_ uint8_t Tl)
+{
+    uint8_t acpSeid;
+    uint8_t peerSeid;
+    EAD_LOCAL_SEP seps[3];
+    ULONG sepCount;
+    EAD_LOCAL_SEP *sep = NULL;
+    avdtp_capabilities_t caps;
+    BOOLEAN haveMt = FALSE;
+    BOOLEAN badMt = FALSE;
+    ULONG i;
+    KIRQL oldIrql;
+    EAD_CODEC codec;
+    avdtp_sbc_caps_t sbcCfg;
+    avdtp_ldac_caps_t ldacCfg;
+    avdtp_lhdc_caps_t lhdcCfg;
+    ULONG targetRate;
+    ULONG codecRate = 0;
+
+    RtlZeroMemory(&caps, sizeof(caps));
+    RtlZeroMemory(&sbcCfg, sizeof(sbcCfg));
+    RtlZeroMemory(&ldacCfg, sizeof(ldacCfg));
+    RtlZeroMemory(&lhdcCfg, sizeof(lhdcCfg));
+
+    if (Payload == NULL || Length < 2) {
+        uint8_t rej[2] = { 0, (uint8_t)AVDTP_ERR_BAD_LENGTH };
+        (void)SendReject(AVDTP_SIG_SET_CONFIGURATION, Tl, rej, 2);
+        return FALSE;
+    }
+    acpSeid = (uint8_t)((Payload[0] >> 2) & 0x3Fu);
+    peerSeid = (uint8_t)((Payload[1] >> 2) & 0x3Fu);
+    sepCount = BuildLocalSeps(seps, 3);
+    for (i = 0; i < sepCount; i++) {
+        if (seps[i].Seid == acpSeid) {
+            sep = &seps[i];
+            break;
+        }
+    }
+    if (sep == NULL || peerSeid == 0) {
+        uint8_t rej[2] = { 0, (uint8_t)AVDTP_ERR_BAD_ACP_SEID };
+        (void)SendReject(AVDTP_SIG_SET_CONFIGURATION, Tl, rej, 2);
+        return FALSE;
+    }
+
+    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+    if (m_Configured) {
+        KeReleaseSpinLock(&m_StateLock, oldIrql);
+        {
+            uint8_t rej[2] = { 0, (uint8_t)AVDTP_ERR_SEP_IN_USE };
+            (void)SendReject(AVDTP_SIG_SET_CONFIGURATION, Tl, rej, 2);
+        }
+        return FALSE;
+    }
+    targetRate = (m_FormatRate != 0) ? m_FormatRate : 48000u;
+    KeReleaseSpinLock(&m_StateLock, oldIrql);
+
+    if (avdtp_parse_capabilities(Payload + 2, Length - 2, &caps) != 0) {
+        uint8_t rej[2] = { 0, (uint8_t)AVDTP_ERR_BAD_PAYLOAD_FORMAT };
+        (void)SendReject(AVDTP_SIG_SET_CONFIGURATION, Tl, rej, 2);
+        return FALSE;
+    }
+    for (i = 0; i < caps.count; i++) {
+        if (caps.caps[i].category == AVDTP_CAT_MEDIA_TRANSPORT) {
+            haveMt = TRUE;
+            if (caps.caps[i].raw_len != 0) {
+                badMt = TRUE;
+            }
+        }
+    }
+    if (!haveMt || badMt) {
+        uint8_t rej[2] = { (uint8_t)AVDTP_CAT_MEDIA_TRANSPORT,
+                           (uint8_t)AVDTP_ERR_BAD_MEDIA_TRANSPORT };
+        (void)SendReject(AVDTP_SIG_SET_CONFIGURATION, Tl, rej, 2);
+        return FALSE;
+    }
+
+    codec = sep->Codec;
+    if (codec == EAD_CODEC_SBC) {
+        const avdtp_sbc_caps_t *sbc = avdtp_find_sbc(&caps);
+
+        if (sbc == NULL) {
+            goto invalid_codec_caps;
+        }
+        if (!EadIsSingleBitValue(sbc->sampling_freq) ||
+            (sbc->sampling_freq != AVDTP_SBC_SF_44100 &&
+             sbc->sampling_freq != AVDTP_SBC_SF_48000) ||
+            !EadIsSingleBitValue(sbc->channel_mode) ||
+            avdtp_sbc_channels(sbc->channel_mode) != 2 ||
+            !EadIsSingleBitValue(sbc->block_length) ||
+            (sbc->block_length & (AVDTP_SBC_BL_4 | AVDTP_SBC_BL_8 |
+                                  AVDTP_SBC_BL_12 | AVDTP_SBC_BL_16)) == 0 ||
+            !EadIsSingleBitValue(sbc->subbands) ||
+            (sbc->subbands & (AVDTP_SBC_SUBBANDS_4 |
+                              AVDTP_SBC_SUBBANDS_8)) == 0 ||
+            !EadIsSingleBitValue(sbc->allocation) ||
+            (sbc->allocation & (AVDTP_SBC_ALLOC_SNR |
+                                AVDTP_SBC_ALLOC_LOUDNESS)) == 0 ||
+            sbc->min_bitpool < 2 || sbc->max_bitpool > 53 ||
+            sbc->min_bitpool > sbc->max_bitpool) {
+            goto invalid_codec_caps;
+        }
+        codecRate = avdtp_sbc_sf_hz(sbc->sampling_freq);
+        sbcCfg = *sbc;
+    } else if (codec == EAD_CODEC_LDAC) {
+        const avdtp_ldac_caps_t *ldac = avdtp_find_ldac(&caps);
+
+        if (ldac == NULL) {
+            goto invalid_codec_caps;
+        }
+        if (!EadIsSingleBitValue(ldac->sampling_freq) ||
+            (ldac->sampling_freq != AVDTP_LDAC_SF_44100 &&
+             ldac->sampling_freq != AVDTP_LDAC_SF_48000 &&
+             ldac->sampling_freq != AVDTP_LDAC_SF_96000) ||
+            !EadIsSingleBitValue(ldac->channel_mode) ||
+            avdtp_ldac_channels(ldac->channel_mode) != 2) {
+            goto invalid_codec_caps;
+        }
+        codecRate = avdtp_ldac_sf_hz(ldac->sampling_freq);
+        ldacCfg = *ldac;
+    } else if (codec == EAD_CODEC_LHDC) {
+        const avdtp_lhdc_caps_t *lhdc = avdtp_find_lhdc(&caps);
+        uint8_t depth;
+        ULONG minKbps;
+        ULONG maxKbps;
+
+        if (lhdc == NULL) {
+            goto invalid_codec_caps;
+        }
+        depth = (uint8_t)(lhdc->bitrate_and_depth & AVDTP_LHDC_DEPTH_MASK);
+        minKbps = EadLhdcMinBitrateKbps(lhdc->bitrate_and_depth);
+        maxKbps = EadLhdcMaxBitrateKbps(lhdc->bitrate_and_depth);
+        if (!EadIsSingleBitValue(lhdc->sampling_freq) ||
+            lhdc->sampling_freq == 0 ||
+            (lhdc->frame_len_and_version & AVDTP_LHDC_FRAME_CONFIG) !=
+                AVDTP_LHDC_FRAME_CONFIG ||
+            (depth & (AVDTP_LHDC_DEPTH_24 | AVDTP_LHDC_DEPTH_16)) == 0 ||
+            (depth & (uint8_t)~(AVDTP_LHDC_DEPTH_24 | AVDTP_LHDC_DEPTH_16)) != 0 ||
+            minKbps == 0 || maxKbps == 0 || minKbps > maxKbps) {
+            goto invalid_codec_caps;
+        }
+        lhdcCfg = *lhdc;
+        lhdcCfg.bitrate_and_depth =
+            (uint8_t)((lhdc->bitrate_and_depth &
+                       (uint8_t)~AVDTP_LHDC_DEPTH_MASK) |
+                      (((depth & AVDTP_LHDC_DEPTH_24) != 0)
+                           ? AVDTP_LHDC_DEPTH_24
+                           : AVDTP_LHDC_DEPTH_16));
+        lhdcCfg.frame_len_and_version = AVDTP_LHDC_FRAME_CONFIG;
+        lhdcCfg.features = (uint8_t)(lhdc->features & AVDTP_LHDC_FEATURE_LL);
+        lhdcCfg.reserved = 0;
+        codecRate = avdtp_lhdc_sf_hz(lhdcCfg.sampling_freq);
+    } else {
+        goto invalid_codec_caps;
+    }
+
+    if (codecRate == 0 || EadDecimationFactor(targetRate, codecRate) == 0) {
+        uint8_t rej[2] = { (uint8_t)AVDTP_CAT_MEDIA_CODEC,
+                           (uint8_t)AVDTP_ERR_UNSUPPORTED_CONFIGURATION };
+        (void)SendReject(AVDTP_SIG_SET_CONFIGURATION, Tl, rej, 2);
+        return FALSE;
+    }
+
+    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+    m_LocalSeid = acpSeid;
+    m_RemoteSeid = peerSeid;
+    m_Codec = codec;
+    if (codec == EAD_CODEC_SBC) {
+        m_Config = sbcCfg;
+    } else if (codec == EAD_CODEC_LDAC) {
+        m_LdacConfig = ldacCfg;
+    } else {
+        m_LhdcConfig = lhdcCfg;
+    }
+    m_Configured = TRUE;
+    m_ConfigSerial++;
+    m_ConfigFormatSerial = m_FormatSerial;
+    m_StartPending = FALSE;
+    KeReleaseSpinLock(&m_StateLock, oldIrql);
+
+    if (!NT_SUCCESS(SendResponse(AVDTP_SIG_SET_CONFIGURATION, Tl,
+                                 AVDTP_MSG_RESPONSE_ACCEPT, NULL, 0))) {
+        ResetStreamState();
+        return FALSE;
+    }
+    EadDiagRecord(EAD_DIAG_SET_CONFIGURATION, STATUS_SUCCESS,
+                  ((ULONG)acpSeid << 16) | ((ULONG)peerSeid << 8) |
+                      (ULONG)codec,
+                  ((ULONG)codecRate << 8));
+    EadDiagCodec((ULONG)codec, codecRate,
+                 (codec == EAD_CODEC_LHDC)
+                     ? (((ULONG)lhdcCfg.bitrate_and_depth << 8) |
+                        (ULONG)lhdcCfg.sampling_freq)
+                     : (ULONG)codec);
+    return TRUE;
+
+invalid_codec_caps:
+    {
+        uint8_t rej[2] = { (uint8_t)AVDTP_CAT_MEDIA_CODEC,
+                           (uint8_t)AVDTP_ERR_INVALID_CAPABILITIES };
+        (void)SendReject(AVDTP_SIG_SET_CONFIGURATION, Tl, rej, 2);
+    }
+    return FALSE;
+}
+
+/*=============================================================================
+ * Acceptor session (sink opened the AVDTP signalling channel itself)
+ *===========================================================================*/
+
+void CA2dpSession::RunAcceptor(_In_ L2CAP_CHANNEL_HANDLE SignallingHandle)
+{
+    KIRQL oldIrql;
+    NTSTATUS status = STATUS_SUCCESS;
+    BOOLEAN waitingMedia = FALSE;
+    ULONGLONG mediaDeadline = 0;
+
+    if (SignallingHandle == NULL || m_Transport == NULL) {
+        return;
+    }
+
+    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+    m_Attempt++;
+    m_Signalling = SignallingHandle;
+    m_Media = NULL;
+    m_Configured = FALSE;
+    m_Streaming = FALSE;
+    m_StartPending = FALSE;
+    m_PendingStartTl = 0;
+    m_StartRetryTick = 0;
+    m_LocalSeid = EAD_LOCAL_SEID;
+    m_RemoteSeid = 0;
+    m_Codec = EAD_CODEC_NONE;
+    m_SigVariant = 3;
+    m_MediaVariant = 3;
+    m_RxCount = 0;
+    m_LastRxSignal = 0;
+    m_LastRxType = 0;
+    m_SinkDelayTenthMs = 0;
+    m_ConfigFormatSerial = m_FormatSerial;
+    RtlZeroMemory(&m_Config, sizeof(m_Config));
+    RtlZeroMemory(&m_LdacConfig, sizeof(m_LdacConfig));
+    RtlZeroMemory(&m_LhdcConfig, sizeof(m_LhdcConfig));
+    RtlZeroMemory(&m_SbcAdvertised, sizeof(m_SbcAdvertised));
+    RtlZeroMemory(&m_LdacAdvertised, sizeof(m_LdacAdvertised));
+    RtlZeroMemory(&m_LhdcAdvertised, sizeof(m_LhdcAdvertised));
+    m_HaveSbcAdvertised = FALSE;
+    m_HaveLdacAdvertised = FALSE;
+    m_HaveLhdcAdvertised = FALSE;
+    KeReleaseSpinLock(&m_StateLock, oldIrql);
+
+    EadDiagRecord(EAD_DIAG_SIGNALLING_OPEN, STATUS_SUCCESS,
+                  (ULONG)(ULONG_PTR)SignallingHandle, 3);
+    EadDiagChannels((ULONG)(ULONG_PTR)SignallingHandle, 0, 3, 3);
+
+    while (!Stopping() && KeReadStateEvent(&m_DisconnectEvent) == 0) {
+        PollLink();
+        if (Stopping()) {
+            break;
+        }
+
+        /* A pump stream-format change can invalidate the configuration the
+         * sink picked.  OPPO/W820 keep decoding the old codec if RECONFIGURE
+         * is used blindly, so close this session and let the outer loop
+         * negotiate as initiator for the new format. */
+        {
+            ULONG fmtSerial;
+            ULONG fmtRate;
+            BOOLEAN configured;
+
+            KeAcquireSpinLock(&m_StateLock, &oldIrql);
+            fmtSerial = m_FormatSerial;
+            fmtRate = m_FormatRate;
+            configured = m_Configured;
+            KeReleaseSpinLock(&m_StateLock, oldIrql);
+            if (configured && fmtRate != 0 &&
+                fmtSerial != m_ConfigFormatSerial) {
+                if (AcceptorConfigCompatible()) {
+                    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                    m_ConfigFormatSerial = fmtSerial;
+                    KeReleaseSpinLock(&m_StateLock, oldIrql);
+                } else {
+                    uint8_t cmd[8];
+                    uint8_t tl;
+                    int built;
+
+                    EAD_DPF("AVDTP: acceptor config incompatible with stream format\n");
+                    tl = (uint8_t)((m_Tl + 1) & 0x0F);
+                    built = avdtp_build_seid_command(cmd, sizeof(cmd), tl,
+                                                     AVDTP_SIG_ABORT,
+                                                     m_RemoteSeid);
+                    if (built > 0 && m_RemoteSeid != 0) {
+                        m_Tl = tl;
+                        (void)SendCommand(cmd, (size_t)built);
+                    }
+                    m_StartPending = FALSE;
+                    break;
+                }
+            }
+        }
+
+        /* Sink-initiated flow: the sink opens the media channel itself once
+         * AVDTP OPEN has been accepted. */
+        if (waitingMedia) {
+            L2CAP_CHANNEL_HANDLE conn = NULL;
+            L2CAP_CHANNEL_HANDLE accepted = NULL;
+            BTH_ADDR addr = 0;
+
+            if (PopPendingConnect(&conn, &addr)) {
+                NTSTATUS st = AcceptIncomingChannel(addr, conn, TRUE,
+                                                    &accepted);
+                if (NT_SUCCESS(st) && accepted != NULL) {
+                    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                    m_Media = accepted;
+                    KeReleaseSpinLock(&m_StateLock, oldIrql);
+                    waitingMedia = FALSE;
+                    EadDiagRecord(EAD_DIAG_MEDIA_CHANNEL, STATUS_SUCCESS,
+                                  (ULONG)(ULONG_PTR)accepted, 3);
+                    EadDiagChannels((ULONG)(ULONG_PTR)SignallingHandle,
+                                    (ULONG)(ULONG_PTR)accepted, 3, 3);
+                }
+            }
+            if (waitingMedia && KeQueryInterruptTime() >= mediaDeadline) {
+                EAD_DPF("AVDTP: sink never opened the media channel\n");
+                break;
+            }
+        }
+
+        /* Start the stream when audio is actually being played. */
+        {
+            BOOLEAN configured;
+            BOOLEAN streaming;
+            BOOLEAN hasMedia;
+            ULONG fmtRate;
+
+            KeAcquireSpinLock(&m_StateLock, &oldIrql);
+            configured = m_Configured;
+            streaming = m_Streaming;
+            hasMedia = (m_Media != NULL) ? TRUE : FALSE;
+            fmtRate = m_FormatRate;
+            KeReleaseSpinLock(&m_StateLock, oldIrql);
+
+            if (m_StartPending &&
+                KeQueryInterruptTime() - m_StartRetryTick > 20000000ULL) {
+                m_StartPending = FALSE;
+            }
+            if (configured && hasMedia && !streaming && !m_StartPending &&
+                m_AudioActive > 0 && fmtRate != 0 &&
+                AcceptorConfigCompatible()) {
+                ULONGLONG now = KeQueryInterruptTime();
+
+                if (m_StartRetryTick == 0 ||
+                    now - m_StartRetryTick >= 5000000ULL) {
+                    (void)SendStart();
+                }
+            }
+        }
+
+        {
+            uint8_t payload[256];
+            size_t payloadLength = 0;
+            uint8_t signal = 0;
+            uint8_t tl = 0;
+            avdtp_msg_type_t type = AVDTP_MSG_COMMAND;
+            uint8_t localSeid;
+            BOOLEAN endSession = FALSE;
+
+            status = ReceiveMessage(payload, sizeof(payload), &payloadLength,
+                                    &signal, &tl, &type, 100);
+            if (status == STATUS_IO_TIMEOUT || status == STATUS_TIMEOUT ||
+                status == STATUS_TOO_LATE) {
+                continue;
+            }
+            if (!NT_SUCCESS(status)) {
+                break;
+            }
+            m_RxCount++;
+            m_LastRxSignal = signal;
+            m_LastRxType = (ULONG)type;
+
+            if (type != AVDTP_MSG_COMMAND) {
+                if (m_StartPending && signal == AVDTP_SIG_START &&
+                    tl == m_PendingStartTl) {
+                    m_StartPending = FALSE;
+                    if (type == AVDTP_MSG_RESPONSE_ACCEPT) {
+                        KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                        m_Streaming = TRUE;
+                        KeReleaseSpinLock(&m_StateLock, oldIrql);
+                        EadDiagRecord(EAD_DIAG_START_STREAM, STATUS_SUCCESS,
+                                      m_RemoteSeid, (ULONG)m_Codec);
+                        EadDiagRecord(EAD_DIAG_STREAMING, STATUS_SUCCESS,
+                                      m_RemoteSeid, (ULONG)m_Codec);
+                    } else {
+                        EadDiagRecord(EAD_DIAG_START_STREAM,
+                                      STATUS_UNSUCCESSFUL,
+                                      m_RemoteSeid, (ULONG)m_Codec);
+                    }
+                }
+                continue;
+            }
+
+            KeAcquireSpinLock(&m_StateLock, &oldIrql);
+            localSeid = m_LocalSeid;
+            KeReleaseSpinLock(&m_StateLock, oldIrql);
+
+            switch ((avdtp_signal_id_t)signal) {
+            case AVDTP_SIG_DISCOVER: {
+                EAD_LOCAL_SEP seps[3];
+                avdtp_sep_info_t infos[3];
+                uint8_t resp[16];
+                ULONG count;
+                ULONG j;
+                BOOLEAN configured = FALSE;
+                uint8_t configuredSeid = 0;
+                int n;
+
+                count = BuildLocalSeps(seps, 3);
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                configured = m_Configured;
+                configuredSeid = m_LocalSeid;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+                for (j = 0; j < count; j++) {
+                    RtlZeroMemory(&infos[j], sizeof(infos[j]));
+                    infos[j].seid = seps[j].Seid;
+                    infos[j].media_type = AVDTP_MEDIA_TYPE_AUDIO;
+                    infos[j].sep_type = AVDTP_SEP_SRC;
+                    infos[j].in_use =
+                        (configured && configuredSeid == seps[j].Seid) ? 1u : 0u;
+                }
+                n = avdtp_build_discover_response(resp, sizeof(resp), infos,
+                                                  count);
+                if (n >= 0) {
+                    (void)SendResponse(signal, tl, AVDTP_MSG_RESPONSE_ACCEPT,
+                                       resp, (size_t)n);
+                } else {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_STATE;
+                    (void)SendReject(signal, tl, &err, 1);
+                }
+                break;
+            }
+
+            case AVDTP_SIG_GET_CAPABILITIES:
+            case AVDTP_SIG_GET_ALL_CAPABILITIES: {
+                EAD_LOCAL_SEP seps[3];
+                EAD_LOCAL_SEP *sep = NULL;
+                uint8_t resp[64];
+                uint8_t seid;
+                ULONG count;
+                ULONG j;
+                int n;
+
+                if (payloadLength < 1) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_LENGTH;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                seid = (uint8_t)((payload[0] >> 2) & 0x3Fu);
+                count = BuildLocalSeps(seps, 3);
+                for (j = 0; j < count; j++) {
+                    if (seps[j].Seid == seid) {
+                        sep = &seps[j];
+                        break;
+                    }
+                }
+                if (sep == NULL) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_ACP_SEID;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                n = BuildLocalCaps(sep->Codec,
+                                   (signal == AVDTP_SIG_GET_ALL_CAPABILITIES)
+                                       ? TRUE
+                                       : FALSE,
+                                   resp, sizeof(resp));
+                if (n >= 0) {
+                    (void)SendResponse(signal, tl,
+                                       AVDTP_MSG_RESPONSE_ACCEPT, resp,
+                                       (size_t)n);
+                } else {
+                    uint8_t err = (uint8_t)AVDTP_ERR_INVALID_CAPABILITIES;
+                    (void)SendReject(signal, tl, &err, 1);
+                }
+                break;
+            }
+
+            case AVDTP_SIG_SET_CONFIGURATION:
+                (void)HandleSetConfiguration(payload, payloadLength, tl);
+                break;
+
+            case AVDTP_SIG_GET_CONFIGURATION: {
+                uint8_t seid;
+                BOOLEAN configured;
+                EAD_CODEC codec;
+                avdtp_sbc_caps_t sbcCfg;
+                avdtp_ldac_caps_t ldacCfg;
+                avdtp_lhdc_caps_t lhdcCfg;
+                uint8_t resp[64];
+                int n = -1;
+
+                if (payloadLength < 1) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_LENGTH;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                seid = (uint8_t)((payload[0] >> 2) & 0x3Fu);
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                configured = m_Configured;
+                codec = m_Codec;
+                sbcCfg = m_Config;
+                ldacCfg = m_LdacConfig;
+                lhdcCfg = m_LhdcConfig;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+                if (!configured || seid != localSeid) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_ACP_SEID;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                if (codec == EAD_CODEC_SBC) {
+                    n = avdtp_build_capabilities_sbc(resp, sizeof(resp),
+                                                     &sbcCfg, 1);
+                } else if (codec == EAD_CODEC_LDAC) {
+                    n = avdtp_build_capabilities_ldac(resp, sizeof(resp),
+                                                      &ldacCfg, 1);
+                } else if (codec == EAD_CODEC_LHDC) {
+                    n = avdtp_build_capabilities_lhdc(resp, sizeof(resp),
+                                                      &lhdcCfg, 1);
+                }
+                if (n >= 0) {
+                    (void)SendResponse(signal, tl, AVDTP_MSG_RESPONSE_ACCEPT,
+                                       resp, (size_t)n);
+                } else {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_STATE;
+                    (void)SendReject(signal, tl, &err, 1);
+                }
+                break;
+            }
+
+            case AVDTP_SIG_RECONFIGURE: {
+                uint8_t rej[2] = {
+                    (uint8_t)AVDTP_CAT_MEDIA_CODEC,
+                    (uint8_t)AVDTP_ERR_UNSUPPORTED_CONFIGURATION
+                };
+                (void)SendReject(signal, tl, rej, 2);
+                break;
+            }
+
+            case AVDTP_SIG_OPEN: {
+                uint8_t seid = (payloadLength >= 1)
+                                   ? (uint8_t)((payload[0] >> 2) & 0x3Fu)
+                                   : 0;
+                BOOLEAN configured;
+                BOOLEAN streaming;
+                BOOLEAN mediaOpen;
+
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                configured = m_Configured;
+                streaming = m_Streaming;
+                mediaOpen = (m_Media != NULL) ? TRUE : FALSE;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+
+                if (payloadLength < 1) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_LENGTH;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                if (seid != localSeid) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_ACP_SEID;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                if (!configured || streaming || mediaOpen || waitingMedia) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_STATE;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                if (NT_SUCCESS(SendResponse(signal, tl,
+                                            AVDTP_MSG_RESPONSE_ACCEPT,
+                                            NULL, 0))) {
+                    waitingMedia = TRUE;
+                    mediaDeadline = KeQueryInterruptTime() +
+                        (ULONGLONG)EAD_ACCEPTOR_MEDIA_WAIT_MS * 10000ULL;
+                    EadDiagRecord(EAD_DIAG_OPEN, STATUS_SUCCESS, localSeid,
+                                  (ULONG)m_Codec);
+                }
+                break;
+            }
+
+            case AVDTP_SIG_START: {
+                uint8_t seid = (payloadLength >= 1)
+                                   ? (uint8_t)((payload[0] >> 2) & 0x3Fu)
+                                   : 0;
+                BOOLEAN configured;
+                BOOLEAN streaming;
+                BOOLEAN mediaOpen;
+
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                configured = m_Configured;
+                streaming = m_Streaming;
+                mediaOpen = (m_Media != NULL) ? TRUE : FALSE;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+
+                if (payloadLength < 1) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_LENGTH;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                if (seid != localSeid || !configured || !mediaOpen ||
+                    streaming) {
+                    uint8_t rej[2] = {
+                        (uint8_t)((seid & 0x3Fu) << 2),
+                        (uint8_t)((seid != localSeid)
+                                      ? AVDTP_ERR_BAD_ACP_SEID
+                                      : AVDTP_ERR_BAD_STATE)
+                    };
+                    (void)SendReject(signal, tl, rej, 2);
+                    break;
+                }
+                if (NT_SUCCESS(SendResponse(signal, tl,
+                                            AVDTP_MSG_RESPONSE_ACCEPT,
+                                            NULL, 0))) {
+                    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                    m_Streaming = TRUE;
+                    m_StartPending = FALSE;
+                    KeReleaseSpinLock(&m_StateLock, oldIrql);
+                    EadDiagRecord(EAD_DIAG_START_STREAM, STATUS_SUCCESS,
+                                  m_RemoteSeid, (ULONG)m_Codec);
+                    EadDiagRecord(EAD_DIAG_STREAMING, STATUS_SUCCESS,
+                                  m_RemoteSeid, (ULONG)m_Codec);
+                }
+                break;
+            }
+
+            case AVDTP_SIG_SUSPEND: {
+                uint8_t seid = (payloadLength >= 1)
+                                   ? (uint8_t)((payload[0] >> 2) & 0x3Fu)
+                                   : 0;
+                BOOLEAN configured;
+                BOOLEAN streaming;
+
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                configured = m_Configured;
+                streaming = m_Streaming;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+
+                if (payloadLength < 1) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_LENGTH;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                if (seid != localSeid || !configured || !streaming) {
+                    uint8_t rej[2] = {
+                        (uint8_t)((seid & 0x3Fu) << 2),
+                        (uint8_t)((seid != localSeid)
+                                      ? AVDTP_ERR_BAD_ACP_SEID
+                                      : AVDTP_ERR_BAD_STATE)
+                    };
+                    (void)SendReject(signal, tl, rej, 2);
+                    break;
+                }
+                if (NT_SUCCESS(SendResponse(signal, tl,
+                                            AVDTP_MSG_RESPONSE_ACCEPT,
+                                            NULL, 0))) {
+                    KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                    m_Streaming = FALSE;
+                    m_StartPending = FALSE;
+                    KeReleaseSpinLock(&m_StateLock, oldIrql);
+                }
+                break;
+            }
+
+            case AVDTP_SIG_CLOSE: {
+                uint8_t seid = (payloadLength >= 1)
+                                   ? (uint8_t)((payload[0] >> 2) & 0x3Fu)
+                                   : 0;
+                L2CAP_CHANNEL_HANDLE media = NULL;
+                BOOLEAN configured;
+                BOOLEAN mediaOpen;
+
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                configured = m_Configured;
+                mediaOpen = (m_Media != NULL) ? TRUE : FALSE;
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+
+                if (payloadLength < 1) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_LENGTH;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                if (seid != localSeid || (!configured && !mediaOpen)) {
+                    uint8_t err = (uint8_t)((seid != localSeid)
+                                                ? AVDTP_ERR_BAD_ACP_SEID
+                                                : AVDTP_ERR_BAD_STATE);
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                (void)SendResponse(signal, tl, AVDTP_MSG_RESPONSE_ACCEPT,
+                                   NULL, 0);
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                media = m_Media;
+                m_Media = NULL;
+                m_Streaming = FALSE;
+                m_Configured = FALSE;
+                m_StartPending = FALSE;
+                m_RemoteSeid = 0;
+                m_Codec = EAD_CODEC_NONE;
+                RtlZeroMemory(&m_Config, sizeof(m_Config));
+                RtlZeroMemory(&m_LdacConfig, sizeof(m_LdacConfig));
+                RtlZeroMemory(&m_LhdcConfig, sizeof(m_LhdcConfig));
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+                waitingMedia = FALSE;
+                if (media != NULL) {
+                    (void)m_Transport->CloseChannel(media);
+                }
+                if (m_AudioActive > 0) {
+                    endSession = TRUE;
+                }
+                break;
+            }
+
+            case AVDTP_SIG_ABORT: {
+                L2CAP_CHANNEL_HANDLE media = NULL;
+
+                (void)SendResponse(signal, tl, AVDTP_MSG_RESPONSE_ACCEPT,
+                                   NULL, 0);
+                KeAcquireSpinLock(&m_StateLock, &oldIrql);
+                media = m_Media;
+                m_Media = NULL;
+                m_Streaming = FALSE;
+                m_Configured = FALSE;
+                m_StartPending = FALSE;
+                m_RemoteSeid = 0;
+                m_Codec = EAD_CODEC_NONE;
+                RtlZeroMemory(&m_Config, sizeof(m_Config));
+                RtlZeroMemory(&m_LdacConfig, sizeof(m_LdacConfig));
+                RtlZeroMemory(&m_LhdcConfig, sizeof(m_LhdcConfig));
+                KeReleaseSpinLock(&m_StateLock, oldIrql);
+                waitingMedia = FALSE;
+                if (media != NULL) {
+                    (void)m_Transport->CloseChannel(media);
+                }
+                if (m_AudioActive > 0) {
+                    endSession = TRUE;
+                }
+                break;
+            }
+
+            case AVDTP_SIG_DELAY_REPORT: {
+                uint8_t seid;
+
+                if (payloadLength < 3) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_LENGTH;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                seid = (uint8_t)((payload[0] >> 2) & 0x3Fu);
+                if (seid != localSeid) {
+                    uint8_t err = (uint8_t)AVDTP_ERR_BAD_ACP_SEID;
+                    (void)SendReject(signal, tl, &err, 1);
+                    break;
+                }
+                NoteDelayReport(payload, payloadLength);
+                (void)SendResponse(signal, tl, AVDTP_MSG_RESPONSE_ACCEPT,
+                                   NULL, 0);
+                break;
+            }
+
+            case AVDTP_SIG_SECURITY_CONTROL: {
+                uint8_t err = (uint8_t)AVDTP_ERR_BAD_STATE;
+                (void)SendReject(signal, tl, &err, 1);
+                break;
+            }
+
+            default: {
+                uint8_t frame[AVDTP_HDR_LEN];
+
+                if (avdtp_build_header(frame, sizeof(frame), tl,
+                                       AVDTP_PKT_SINGLE,
+                                       AVDTP_MSG_GENERAL_REJECT,
+                                       (avdtp_signal_id_t)signal) == 0) {
+                    (void)SendCommand(frame, AVDTP_HDR_LEN);
+                }
+                break;
+            }
+            }
+            if (endSession) {
+                break;
+            }
+        }
+    }
+
+    {
+        L2CAP_CHANNEL_HANDLE media = NULL;
+        L2CAP_CHANNEL_HANDLE sig = NULL;
+
+        KeAcquireSpinLock(&m_StateLock, &oldIrql);
+        media = m_Media;
+        sig = m_Signalling;
+        m_Media = NULL;
+        m_Signalling = NULL;
+        m_Streaming = FALSE;
+        m_Configured = FALSE;
+        m_StartPending = FALSE;
+        m_RemoteSeid = 0;
+        m_Codec = EAD_CODEC_NONE;
+        KeReleaseSpinLock(&m_StateLock, oldIrql);
+
+        EadDiagRecord(EAD_DIAG_TEARDOWN, status, m_Attempt, 0);
+
+        if (Stopping()) {
+            CloseListener();
+        }
+        if (media != NULL) {
+            (void)m_Transport->CloseChannel(media);
+        }
+        if (sig != NULL) {
+            (void)m_Transport->CloseChannel(sig);
+        }
+        {
+            L2CAP_CHANNEL_HANDLE stale = NULL;
+            BTH_ADDR staleAddr = 0;
+
+            while (PopPendingConnect(&stale, &staleAddr)) {
+                if (m_Transport != NULL && stale != NULL) {
+                    (void)m_Transport->RejectChannel(staleAddr, stale);
+                }
+            }
+        }
+    }
 }
 
 static BOOLEAN EadSbcCfgEqual(const avdtp_sbc_caps_t *A,
@@ -1208,14 +2524,28 @@ done:
         KeReleaseSpinLock(&m_StateLock, oldIrql);
     }
 
-    if (sigHandle != NULL && m_RemoteSeid != 0 && teardownSignal != 0) {
-        uint8_t cmd[8];
-        int     built = avdtp_build_seid_command(cmd, sizeof(cmd),
-                                                 (uint8_t)((m_Tl + 1) & 0x0F),
-                                                 (avdtp_signal_id_t)teardownSignal,
-                                                 m_RemoteSeid);
-        if (built > 0) {
-            (void)m_Transport->Send(sigHandle, cmd, (ULONG)built);
+    if (Stopping()) {
+        CloseListener();
+    }
+    {
+        BOOLEAN linkLost = (Stopping() ||
+                            !NT_SUCCESS(status) ||
+                            !m_LinkUp ||
+                            KeReadStateEvent(&m_DisconnectEvent) != 0)
+                               ? TRUE
+                               : FALSE;
+
+        if (sigHandle != NULL && m_RemoteSeid != 0 && teardownSignal != 0 &&
+            !linkLost) {
+            uint8_t cmd[8];
+            int     built = avdtp_build_seid_command(cmd, sizeof(cmd),
+                                                     (uint8_t)((m_Tl + 1) & 0x0F),
+                                                     (avdtp_signal_id_t)teardownSignal,
+                                                     m_RemoteSeid);
+            if (built > 0) {
+                (void)m_Transport->Send(sigHandle, cmd, (ULONG)built, 1000,
+                                        EAD_BRB_SCOPE_CONTROL);
+            }
         }
     }
 
@@ -1226,10 +2556,6 @@ done:
         (void)m_Transport->CloseChannel(sigHandle);
     }
 
-    /* The teardown record keeps the failure status and why the attempt ended;
-     * with the end-of-run values in the diag (M2End*), the main M2Stage value
-     * stays at the last real step, which is what a failure has to be read
-     * from. */
     EadDiagRecord(EAD_DIAG_TEARDOWN, status, m_Attempt, peerClosed);
     *PeerClosedOut = peerClosed;
 }
@@ -1315,20 +2641,29 @@ BOOLEAN CA2dpSession::WaitForAudio()
 {
     for (;;) {
         LARGE_INTEGER timeout;
-        PVOID         objects[2];
+        PVOID         objects[3];
         NTSTATUS      status;
 
         PollLink();
         if (Stopping()) {
             return FALSE;
         }
+        if (m_ServerHandle == NULL) {
+            /* The radio may not be ready when the device starts; keep trying
+             * while idle so a sink-initiated connection always has a listener. */
+            (void)EnsureServer();
+        }
         if (m_AudioActive > 0) {
             return TRUE;
         }
+        if (HasPendingConnect()) {
+            return TRUE;    /* Run() accepts the incoming channel first */
+        }
         objects[0] = &m_StopEvent;
         objects[1] = &m_AudioEvent;
+        objects[2] = &m_ConnectEvent;
         timeout.QuadPart = -10000000LL;     /* 1 s */
-        status = KeWaitForMultipleObjects(2, objects, WaitAny, Executive,
+        status = KeWaitForMultipleObjects(3, objects, WaitAny, Executive,
                                           KernelMode, FALSE, &timeout, NULL);
         if (status == STATUS_WAIT_0) {
             return FALSE;
@@ -1366,12 +2701,22 @@ void CA2dpSession::PollLink()
     }
     status = m_Transport->GetAclMode(peer, &mode, 200);
     if (NT_SUCCESS(status)) {
-        m_Adapter->SetLinkConnected(mode != ACL_DISCONNECTED);
+        BOOLEAN connected = (mode != ACL_DISCONNECTED);
+
+        m_Adapter->SetLinkConnected(connected);
+        if (!connected && m_LinkUp) {
+            KeSetEvent(&m_DisconnectEvent, IO_NO_INCREMENT, FALSE);
+        }
+        m_LinkUp = connected;
     } else if (status == STATUS_DEVICE_NOT_CONNECTED ||
                status == STATUS_CONNECTION_DISCONNECTED ||
                status == STATUS_DEVICE_NOT_READY ||
                status == STATUS_INVALID_DEVICE_STATE) {
         m_Adapter->SetLinkConnected(FALSE);
+        if (m_LinkUp) {
+            KeSetEvent(&m_DisconnectEvent, IO_NO_INCREMENT, FALSE);
+        }
+        m_LinkUp = FALSE;
     }
 }
 
@@ -1385,34 +2730,11 @@ NTSTATUS CA2dpSession::OpenSignalling()
     L2CAP_CHANNEL_HANDLE handle = NULL;
     KIRQL oldIrql;
 
-    /* Variant 1: the configured channel (MTU range + indications). */
-    status = m_Transport->OpenChannel(AVDTP_PSM,
-                                      m_Peer,
-                                      48,
-                                      EAD_L2CAP_MTU_PREF,
-                                      TRUE,
-                                      IndicationCallback,
-                                      this,
-                                      m_Fdo,
-                                      &handle);
-    if (NT_SUCCESS(status)) {
-        KeAcquireSpinLock(&m_StateLock, &oldIrql);
-        m_Signalling = handle;
-        KeReleaseSpinLock(&m_StateLock, oldIrql);
-        m_OpenVariant = 1;
-        m_SigVariant = 1;
-        return status;
-    }
-
-    /* Variant 2: the smallest legal open - no configuration block, no
-     * callbacks.  BTHPORT rejected the configured BRB on the first hardware
-     * run (0xC000000D); reads still work on a bare channel (the session polls
-     * with timeouts), so this keeps the bring-up moving and the diag records
-     * which form the stack accepted. */
-    if (Stopping()) {
-        return STATUS_CANCELLED;
-    }
-    handle = NULL;
+    /* A2DP polls receive with timeouts and detects link loss through ACL
+     * polling / receive errors, so the L2CAP channels do not register a
+     * callback ReferenceObject on the adapter FDO.  BTHPORT occasionally
+     * fails to release that reference when a channel closes during link loss,
+     * which blocks driver unload (0xC000038E). */
     status = m_Transport->OpenChannel(AVDTP_PSM,
                                       m_Peer,
                                       48,
@@ -1427,8 +2749,8 @@ NTSTATUS CA2dpSession::OpenSignalling()
         m_Signalling = handle;
         KeReleaseSpinLock(&m_StateLock, oldIrql);
     }
-    m_OpenVariant = 2;
-    m_SigVariant = 2;
+    m_OpenVariant = 1;
+    m_SigVariant = 1;
     return status;
 }
 
@@ -1445,28 +2767,6 @@ NTSTATUS CA2dpSession::OpenMedia()
                                       m_Peer,
                                       EAD_L2CAP_MTU_MIN,
                                       mtuMax,
-                                      TRUE,
-                                      IndicationCallback,
-                                      this,
-                                      m_Fdo,
-                                      &handle);
-    if (NT_SUCCESS(status)) {
-        KeAcquireSpinLock(&m_StateLock, &oldIrql);
-        m_Media = handle;
-        KeReleaseSpinLock(&m_StateLock, oldIrql);
-        m_OpenVariant = 1;
-        m_MediaVariant = 1;
-        return status;
-    }
-
-    if (Stopping()) {
-        return STATUS_CANCELLED;
-    }
-    handle = NULL;
-    status = m_Transport->OpenChannel(AVDTP_PSM,
-                                      m_Peer,
-                                      EAD_L2CAP_MTU_MIN,
-                                      mtuMax,
                                       FALSE,
                                       NULL,
                                       NULL,
@@ -1477,8 +2777,8 @@ NTSTATUS CA2dpSession::OpenMedia()
         m_Media = handle;
         KeReleaseSpinLock(&m_StateLock, oldIrql);
     }
-    m_OpenVariant = 2;
-    m_MediaVariant = 2;
+    m_OpenVariant = 1;
+    m_MediaVariant = 1;
     return status;
 }
 
@@ -1522,7 +2822,10 @@ NTSTATUS CA2dpSession::ReceiveMessage(_Out_writes_bytes_(Capacity) uint8_t *Payl
         ULONG   received = 0;
         avdtp_msg_t msg;
 
-        if (Stopping() || KeReadStateEvent(&m_DisconnectEvent) != 0) {
+        if (Stopping()) {
+            return STATUS_CANCELLED;
+        }
+        if (KeReadStateEvent(&m_DisconnectEvent) != 0) {
             return STATUS_CANCELLED;
         }
 
@@ -2129,7 +3432,7 @@ NTSTATUS CA2dpSession::Negotiate()
                 built = avdtp_build_set_configuration_ldac(
                             command + AVDTP_HDR_LEN,
                             sizeof(command) - AVDTP_HDR_LEN,
-                            ldacSeid, m_LocalSeid, &ldacChosen);
+                            ldacSeid, EAD_SEID_LDAC, &ldacChosen);
                 if (built > 0 &&
                     avdtp_build_header(command, sizeof(command), m_Tl,
                                        AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
@@ -2187,7 +3490,7 @@ NTSTATUS CA2dpSession::Negotiate()
                     built = avdtp_build_set_configuration_lhdc(
                                 command + AVDTP_HDR_LEN,
                                 sizeof(command) - AVDTP_HDR_LEN,
-                                lhdcSeid, m_LocalSeid, &tries[ti]);
+                                lhdcSeid, EAD_SEID_LHDC, &tries[ti]);
                     if (built > 0 &&
                         avdtp_build_header(command, sizeof(command), m_Tl,
                                            AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,
@@ -2257,7 +3560,7 @@ NTSTATUS CA2dpSession::Negotiate()
             built = avdtp_build_set_configuration_sbc(
                         command + AVDTP_HDR_LEN,
                         sizeof(command) - AVDTP_HDR_LEN,
-                        sbcSeid, m_LocalSeid, candidate);
+                        sbcSeid, EAD_SEID_SBC, candidate);
             if (built > 0 &&
                 avdtp_build_header(command, sizeof(command), m_Tl,
                                    AVDTP_PKT_SINGLE, AVDTP_MSG_COMMAND,

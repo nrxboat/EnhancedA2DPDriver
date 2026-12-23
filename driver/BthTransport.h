@@ -66,6 +66,12 @@
  * spare; CancelPending walks the table (review R4, 2026-12-20). */
 #define EAD_MAX_PENDING_BRBS     8
 
+/* Profile PSMs registered with BRB_REGISTER_PSM (A2DP 0x19 and AVRCP 0x17
+ * share the transport).  Each successful registration must be matched by
+ * BRB_UNREGISTER_PSM during teardown; otherwise BTHPORT keeps a reference on
+ * the profile driver and the next load fails with 0xC000038E. */
+#define EAD_MAX_REGISTERED_PSMS  4
+
 /* Cancellation scope: control-path BRBs (signalling/open/close) are only
  * cancelled on full teardown; the pump's emergency unblock cancels media
  * transfers only, so a live session's signalling read/reply is not aborted. */
@@ -143,6 +149,10 @@ public:
                            _In_opt_ PVOID CallbackContext,
                            _In_opt_ PVOID ReferenceObject,
                            _Out_ L2CAP_CHANNEL_HANDLE *Handle);
+    /* Answer an IndicationRemoteConnect with a non-success L2CAP response
+     * (used to reject stale/queued connections when a session is torn down). */
+    NTSTATUS RejectChannel(_In_ BTH_ADDR Peer,
+                           _In_ L2CAP_CHANNEL_HANDLE ConnectionHandle);
 
     /* BRB_L2CA_ACL_TRANSFER, direction out.  Synchronous: returns after the
      * port has accepted the whole buffer for transmission.  The media path
@@ -188,6 +198,7 @@ private:
                        _In_ EAD_BRB_SCOPE Scope = EAD_BRB_SCOPE_CONTROL);
     NTSTATUS QueryProfileInterface();
     NTSTATUS QueryLocalAddress();
+    NTSTATUS UnregisterPsm(_In_ USHORT Psm);
 
     BTH_PROFILE_DRIVER_INTERFACE m_Interface;
     BOOLEAN                      m_InterfaceReady;
@@ -207,6 +218,7 @@ private:
     EAD_BRB_SCOPE                m_PendingScope[EAD_MAX_PENDING_BRBS];
     BOOLEAN                      m_CancelAll;
     BOOLEAN                      m_CancelMedia;
+    USHORT                       m_RegisteredPsms[EAD_MAX_REGISTERED_PSMS];
 };
 
 #endif /* _EAD_BTHTRANSPORT_H_ */
