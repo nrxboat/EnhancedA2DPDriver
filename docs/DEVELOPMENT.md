@@ -33,7 +33,7 @@ EAD 是一个从公开规范独立实现的 Windows 蓝牙 **A2DP Source** 驱�
 
 | 项目 | 状态 |
 |---|---|
-| 平台 | Windows 11 x64（26100）已验证；Windows 10 暂无条件测试；ARM64 暂不支持（x64-only，INF 已移除 ARM64 声明） |
+| 平台 | Windows 11 26H2 x64 已验证；Windows 10 暂无条件测试；ARM64 暂不支持（x64-only，INF 已移除 ARM64 声明） |
 | 编码器 | SBC ✅、LDAC ✅、LHDC V5 ✅；AAC-LC / aptX / aptX LL / LC3 未实现 |
 | 端采样率/位深 | 16/24-bit × 44.1/48/96/192 kHz；整数 2..8 倍盒式抽取（LDAC 最高 96 kHz，LHDC 最高 192 kHz，SBC 最高 48 kHz） |
 | 已验证耳机 | EDIFIER W820NB 双金标版（LDAC/SBC）、OPPO Enco Free 4（LHDC V5/SBC） |
