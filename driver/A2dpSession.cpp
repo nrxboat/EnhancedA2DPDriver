@@ -489,6 +489,9 @@ CA2dpSession::CA2dpSession()
     m_HaveLdacAdvertised = FALSE;
     m_HaveLhdcAdvertised = FALSE;
     m_SinkDelayTenthMs = 0;
+    m_SinkSbcRateMask = 0;
+    m_SinkLdacRateMask = 0;
+    m_SinkLhdcRateMask = 0;
     m_ConfigSerial = 0;
     m_Configured = FALSE;
     m_Streaming = FALSE;
@@ -538,6 +541,9 @@ void CA2dpSession::GetState(_Out_ EAD_SESSION_STATE *State) const
     State->StreamChannels = self->m_FormatChannels;
     State->StreamBits = self->m_FormatBits;
     State->SinkDelayTenthMs = self->m_SinkDelayTenthMs;
+    State->SinkSbcRateMask = self->m_SinkSbcRateMask;
+    State->SinkLdacRateMask = self->m_SinkLdacRateMask;
+    State->SinkLhdcRateMask = self->m_SinkLhdcRateMask;
     State->Media = self->m_Media;
     KeReleaseSpinLock(&self->m_StateLock, oldIrql);
 }
@@ -980,6 +986,9 @@ void CA2dpSession::Run()
             m_HaveLdacAdvertised = FALSE;
             m_HaveLhdcAdvertised = FALSE;
             m_SinkDelayTenthMs = 0;
+            m_SinkSbcRateMask = 0;
+            m_SinkLdacRateMask = 0;
+            m_SinkLhdcRateMask = 0;
             KeReleaseSpinLock(&m_StateLock, oldIrql);
         }
 
@@ -1582,6 +1591,9 @@ void CA2dpSession::RunAcceptor(_In_ L2CAP_CHANNEL_HANDLE SignallingHandle)
     m_LastRxSignal = 0;
     m_LastRxType = 0;
     m_SinkDelayTenthMs = 0;
+    m_SinkSbcRateMask = 0;
+    m_SinkLdacRateMask = 0;
+    m_SinkLhdcRateMask = 0;
     m_ConfigFormatSerial = m_FormatSerial;
     m_NegotiatedPref = PreferredCodec();
     RtlZeroMemory(&m_Config, sizeof(m_Config));
@@ -3144,6 +3156,9 @@ NTSTATUS CA2dpSession::Negotiate()
     ULONG                   diagLhdcBd = 0;
     ULONG                   diagLhdcFf = 0;
     BOOLEAN                 diagLhdcSeen = FALSE;
+    ULONG                   advSbcMask = 0;
+    ULONG                   advLdacMask = 0;
+    ULONG                   advLhdcMask = 0;
 #ifdef EAD_BRINGUP_DIAG
     uint8_t                 diagCapDump[512];
     uint8_t                 diagCapAllDump[512];
@@ -3322,6 +3337,25 @@ NTSTATUS CA2dpSession::Negotiate()
             continue;
         }
         lastCapsStatus = STATUS_SUCCESS;
+
+        /* Record announced sampling-rate masks for every codec the sink
+         * exposes, even when the current preference disables a codec; the
+         * app shows what the headset advertises. */
+        {
+            const avdtp_ldac_caps_t *anyLdac = avdtp_find_ldac(&capabilities);
+            const avdtp_lhdc_caps_t *anyLhdc = avdtp_find_lhdc(&capabilities);
+            const avdtp_sbc_caps_t *anySbc = avdtp_find_sbc(&capabilities);
+
+            if (anyLdac != NULL) {
+                advLdacMask |= (ULONG)anyLdac->sampling_freq;
+            }
+            if (anyLhdc != NULL) {
+                advLhdcMask |= (ULONG)anyLhdc->sampling_freq;
+            }
+            if (anySbc != NULL) {
+                advSbcMask |= (ULONG)anySbc->sampling_freq;
+            }
+        }
 
         if (allowLdac && wantChannels == 2 &&
             (wantBits == 16 || wantBits == 24 || wantBits == 32)) {
@@ -3535,6 +3569,11 @@ NTSTATUS CA2dpSession::Negotiate()
                     m_Codec = EAD_CODEC_LDAC;
                     m_LdacConfig = ldacChosen;
                     m_RemoteSeid = ldacSeid;
+                    m_SinkSbcRateMask = m_HaveSbcAdvertised
+                                            ? (ULONG)m_SbcAdvertised.sampling_freq : advSbcMask;
+                    m_SinkLdacRateMask = (ULONG)m_LdacAdvertised.sampling_freq;
+                    m_SinkLhdcRateMask = m_HaveLhdcAdvertised
+                                             ? (ULONG)m_LhdcAdvertised.sampling_freq : advLhdcMask;
                     m_ConfigSerial++;
                     m_Configured = TRUE;
                     m_ConfigFormatSerial = wantSerial;
@@ -3593,6 +3632,11 @@ NTSTATUS CA2dpSession::Negotiate()
                         m_Codec = EAD_CODEC_LHDC;
                         m_LhdcConfig = tries[ti];
                         m_RemoteSeid = lhdcSeid;
+                        m_SinkSbcRateMask = m_HaveSbcAdvertised
+                                                ? (ULONG)m_SbcAdvertised.sampling_freq : advSbcMask;
+                        m_SinkLdacRateMask = m_HaveLdacAdvertised
+                                                 ? (ULONG)m_LdacAdvertised.sampling_freq : advLdacMask;
+                        m_SinkLhdcRateMask = (ULONG)m_LhdcAdvertised.sampling_freq;
                         m_ConfigSerial++;
                         m_Configured = TRUE;
                         m_ConfigFormatSerial = wantSerial;
@@ -3660,6 +3704,11 @@ NTSTATUS CA2dpSession::Negotiate()
                 m_Codec = EAD_CODEC_SBC;
                 m_Config = *candidate;
                 m_RemoteSeid = sbcSeid;
+                m_SinkSbcRateMask = (ULONG)m_SbcAdvertised.sampling_freq;
+                m_SinkLdacRateMask = m_HaveLdacAdvertised
+                                         ? (ULONG)m_LdacAdvertised.sampling_freq : advLdacMask;
+                m_SinkLhdcRateMask = m_HaveLhdcAdvertised
+                                         ? (ULONG)m_LhdcAdvertised.sampling_freq : advLhdcMask;
                 m_ConfigSerial++;
                 m_Configured = TRUE;
                 m_ConfigFormatSerial = wantSerial;

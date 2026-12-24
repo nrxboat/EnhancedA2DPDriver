@@ -29,7 +29,7 @@ static int failures;
 static void test_contract(void)
 {
     printf("sizeof EAD_CONFIG        = %u (expected 48)\n", (unsigned)sizeof(EAD_CONFIG));
-    printf("sizeof EAD_STATUS        = %u (expected 200)\n", (unsigned)sizeof(EAD_STATUS));
+    printf("sizeof EAD_STATUS        = %u (expected 212)\n", (unsigned)sizeof(EAD_STATUS));
     printf("sizeof EAD_PUMP_SNAPSHOT = %u (expected 76)\n", (unsigned)sizeof(EAD_PUMP_SNAPSHOT));
     printf("sizeof EAD_DEVICE_INFO   = %u (expected 148)\n", (unsigned)sizeof(EAD_DEVICE_INFO));
     printf("sizeof EAD_AVRCP_VOLUME  = %u (expected 12)\n", (unsigned)sizeof(EAD_AVRCP_VOLUME));
@@ -40,7 +40,7 @@ static void test_contract(void)
     printf("IOCTL_EAD_SET_AVRCP_VOLUME = 0x%08X\n", (unsigned)IOCTL_EAD_SET_AVRCP_VOLUME);
 
     CHECK(sizeof(EAD_CONFIG) == 48, "EAD_CONFIG size drifted");
-    CHECK(sizeof(EAD_STATUS) == 200, "EAD_STATUS size drifted");
+    CHECK(sizeof(EAD_STATUS) == 212, "EAD_STATUS size drifted");
     CHECK(sizeof(EAD_PUMP_SNAPSHOT) == 76, "EAD_PUMP_SNAPSHOT size drifted");
     CHECK(sizeof(EAD_DEVICE_INFO) == 148, "EAD_DEVICE_INFO size drifted");
     CHECK(sizeof(EAD_AVRCP_VOLUME) == 12, "EAD_AVRCP_VOLUME size drifted");

@@ -1,8 +1,9 @@
-# 配置应用与控制接口（0.1.0.24 起，2026-12-23 更新至 0.1.0.112）
+# 配置应用与控制接口（0.1.0.24 起，2026-12-24 更新至 0.1.0.116）
 
 目标：不看注册表诊断值，也能在普通用户权限下查看当前码流状态并切换编码器偏好、
 LDAC/LHDC 质量档和测试音。当前应用界面/行为：页头右上角控制设备选择、多设备独立
-配置、即时生效、实时统计、链路拥塞警告、托盘/单实例恢复（详见下文 2026-12-23 条目）。
+配置、即时生效、实时统计、链路拥塞警告、耳机公告采样率显示、>48 kHz LDAC 质量切换提示、
+托盘/单实例恢复（详见下文 2026-12-24 条目）。
 
 ## 驱动控制接口
 
@@ -31,11 +32,13 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
   （KS 滤波器、PortCls 内部对象）仍链到原处理函数。
 - 接口契约在 `include/ead_ioctl.h`（驱动与 C 测试共用；C# 应用在
   `app/EadConfig/EadNative.cs` 中镜像同样的布局和常量）。
-  `test/ioctl_contract_test.c` 校验结构大小（CONFIG 48 / STATUS 124 / 内部
+  `test/ioctl_contract_test.c` 校验结构大小（CONFIG 48 / STATUS 212 / 内部
   snapshot 76 / DEVICE_INFO 148 字节）和四个 `CTL_CODE` 数值（0.1.0.25 起 STATUS 增加
   `BitsPerSample` 字段，占用原 Reserved 槽位，结构大小不变；LHDC V5 增加
-  `EAD_CONFIG.LhdcQuality` 与 `EAD_STATUS.LhdcQualityInUse`，同样使用保留槽位，
-  CONFIG/STATUS 大小仍为 48/124；内部 `EAD_PUMP_SNAPSHOT` 增加 `LhdcQuality` 到 76 字节）。
+  `EAD_CONFIG.LhdcQuality` 与 `EAD_STATUS.LhdcQualityInUse`，同样使用保留槽位；
+  0.1.0.116 在 STATUS 末尾追加 `SinkSbcRateMask` / `SinkLdacRateMask` /
+  `SinkLhdcRateMask`（AVDTP 公告采样率掩码），STATUS 从 200 增至 212 字节，
+  内部 `EAD_PUMP_SNAPSHOT` 保持 76 字节）。
 
 | IOCTL | 代码 | 输入 | 输出 |
 |---|---|---|---|
@@ -94,8 +97,19 @@ SDDL          D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)
   切换，应用提示会显示“PCM x Hz 按 N:1 抽取到 y Hz”及耳机报告延迟。
 - 驱动当前配置：`PreferredCodec`、`LdacEqmidConfig`、`LhdcQualityConfig`、`TestTone`。
 - 连接状态（0.1.0.71+）：`LinkConnected`（1 = `BRB_ACL_GET_MODE` 报告 ACL 已连接，0 = 断开）。
-  `EAD_STATUS` 因此从 196 字节增至 200 字节；`EadNative.GetStatus` 用 512 字节缓冲区读取并只
-  拷贝当前已知前缀，旧应用/旧驱动组合仍可工作。
+  0.1.0.116 末尾追加 `SinkSbcRateMask` / `SinkLdacRateMask` / `SinkLhdcRateMask`：
+  从 sink 的 AVDTP `GET_ALL_CAPABILITIES`/`GET_CAPABILITIES` 解析到的公告采样率掩码
+  （0 = 尚未获取；公告值不等于全部会被接受，如 OPPO LHDC 公告 44.1/48 但扩展模式接受 96/192）。
+  `EAD_STATUS` 因此从 196→200→212 字节；`EadNative.GetStatus` 用 512 字节缓冲区读取并只
+  拷贝 min(返回长度, 应用已知大小)，新应用配旧驱动（200 字节）时新增字段补 0，旧应用配新驱动
+  也仍可工作。
+- 应用在状态卡显示“耳机公告采样率（AVDTP 能力）”；当 LDAC 流采样率 >48 kHz 时，
+  若配置为 ABR，提示当前保持 HQ 990；若手动配置与使用中档位不同，提示切换将在下一次
+  建立流时生效（0.1.0.116，W820NB 96 kHz 已实测）。
+- 链路拥塞提示启动基线（0.1.0.116）：`Frames`/`Resyncs` 按流累计，但播放刚开始时泵的
+  首次读取位置对齐会产生一次 Resync；应用在 idle→active 时重置基线，并忽略流开始阶段
+  （首 2 秒或 `Frames <= 2000`）的单次 Resync，避免把启动对齐误报为“蓝牙链路拥塞”而
+  盖住正常状态/质量提示（W820NB 96 kHz 启动实测不再误报）。
 - 泵/编码器：`PumpConfigured`、`EncoderCodec`、`BitrateKbps`、`LdacEqmidInUse`、
   `LhdcQualityInUse`、`Frames`、`PacketsSent`、`PacketsFailed`、`FramesPerSec`、
   `MaxLagMs`、`Resyncs`、`SendMaxUs`、`SendAvgUs`、`WakesPerSec`、`ConfigStatus`

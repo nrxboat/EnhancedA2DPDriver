@@ -840,6 +840,9 @@ static NTSTATUS EadHandleControlIoctl(_In_ CAdapterCommon *Adapter,
                 st.StreamChannels = state.StreamChannels;
                 st.StreamBits = state.StreamBits;
                 st.SinkDelayTenthMs = state.SinkDelayTenthMs;
+                st.SinkSbcRateMask = state.SinkSbcRateMask;
+                st.SinkLdacRateMask = state.SinkLdacRateMask;
+                st.SinkLhdcRateMask = state.SinkLhdcRateMask;
                 if (state.Codec == EAD_CODEC_SBC)
                 {
                     st.SampleRate = avdtp_sbc_sf_hz(state.SbcConfig.sampling_freq);

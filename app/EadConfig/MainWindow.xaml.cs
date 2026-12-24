@@ -41,6 +41,8 @@ public sealed partial class MainWindow : Window
     private string _deviceListSignature = "";
     private DeviceSettings _currentDeviceSettings = new();
     private string _stressKey = "";
+    private bool _wasActive;
+    private DateTime _activeSince = DateTime.MinValue;
     private uint _lastResyncs;
     private uint _lastFailedPackets;
     private DateTime _stressUntil = DateTime.MinValue;
@@ -231,6 +233,49 @@ public sealed partial class MainWindow : Window
         3 => "仅 LHDC V5",
         _ => "自动（LDAC / LHDC 同级，回退 SBC）",
     };
+
+    // AVDTP media-codec sampling-frequency masks.  The app decodes the raw
+    // advertised bits (see include/avdtp.h); advertised rates are not a
+    // guarantee that every rate is accepted (LHDC extended mode on OPPO).
+    private static string MaskRates(uint mask, params (uint Bit, string Name)[] rates)
+    {
+        var names = new List<string>();
+        foreach (var rate in rates)
+        {
+            if ((mask & rate.Bit) != 0)
+            {
+                names.Add(rate.Name);
+            }
+        }
+        return string.Join("/", names);
+    }
+
+    private static string SinkSupportedRates(uint sbcMask, uint ldacMask, uint lhdcMask)
+    {
+        var parts = new List<string>();
+        string sbc = MaskRates(sbcMask,
+            (0x08u, "16"), (0x04u, "32"), (0x02u, "44.1"), (0x01u, "48"));
+        if (sbc.Length != 0)
+        {
+            parts.Add($"SBC {sbc} kHz");
+        }
+        string ldac = MaskRates(ldacMask,
+            (0x20u, "44.1"), (0x10u, "48"), (0x08u, "88.2"),
+            (0x04u, "96"), (0x02u, "176.4"), (0x01u, "192"));
+        if (ldac.Length != 0)
+        {
+            parts.Add($"LDAC {ldac} kHz");
+        }
+        string lhdc = MaskRates(lhdcMask,
+            (0x20u, "44.1"), (0x10u, "48"), (0x04u, "96"), (0x01u, "192"));
+        if (lhdc.Length != 0)
+        {
+            parts.Add($"LHDC V5 {lhdc} kHz");
+        }
+        return parts.Count != 0
+            ? string.Join("；", parts)
+            : "—（尚未读取到耳机的 AVDTP 能力，建立流后显示）";
+    }
 
     private static string FormatAddress(uint low, uint high)
     {
@@ -786,19 +831,41 @@ public sealed partial class MainWindow : Window
         if (stressKey != _stressKey)
         {
             _stressKey = stressKey;
+            _wasActive = false;
             _lastResyncs = st.Resyncs;
             _lastFailedPackets = st.PacketsFailed;
             _stressUntil = DateTime.MinValue;
             _stressMessage = "";
+        }
+        // Frames/Resyncs are cumulative across streams, so the pump's first
+        // read-position resync when playback starts can look like a new
+        // counter increment even though the frame counter is already large.
+        // Re-baseline whenever the pump transitions idle -> active.
+        if (active && !_wasActive)
+        {
+            _wasActive = true;
+            _activeSince = DateTime.UtcNow;
+            _lastResyncs = st.Resyncs;
+            _lastFailedPackets = st.PacketsFailed;
+            _stressUntil = DateTime.MinValue;
+            _stressMessage = "";
+        }
+        else if (!active)
+        {
+            _wasActive = false;
         }
         uint resyncDelta = st.Resyncs >= _lastResyncs ? st.Resyncs - _lastResyncs : 0;
         uint failDelta = st.PacketsFailed >= _lastFailedPackets
             ? st.PacketsFailed - _lastFailedPackets : 0;
         _lastResyncs = st.Resyncs;
         _lastFailedPackets = st.PacketsFailed;
-        bool startupResyncOnly = resyncDelta == 1 && st.Frames <= 400;
+        // The pump's first read-position resync can arrive a poll or two
+        // after it starts encoding; ignore a single resync near the start.
+        bool startupWindow = (DateTime.UtcNow - _activeSince) < TimeSpan.FromSeconds(2);
+        bool startupResyncOnly = resyncDelta == 1 &&
+                                 (st.Frames <= 2000 || startupWindow);
         if (active && (st.SendMaxUs >= 5000 || failDelta > 0 ||
-                       (resyncDelta > 0 && !startupResyncOnly)))
+                       (resyncDelta > 0 && !startupResyncOnly && !startupWindow)))
         {
             var parts = new List<string>();
             if (st.SendMaxUs != 0)
@@ -879,6 +946,13 @@ public sealed partial class MainWindow : Window
 
         DriverConfigValue.Text =
             $"首选编码器：{PreferredName(st.PreferredCodec)}；LDAC 质量：{QualityName(st.LdacEqmidConfig)}；LHDC 质量：{LhdcQualityConfigName(st.LhdcQualityConfig)}；测试音：{(st.TestTone != 0 ? "开" : "关")}";
+        SupportedRatesValue.Text =
+            SinkSupportedRates(st.SinkSbcRateMask, st.SinkLdacRateMask, st.SinkLhdcRateMask);
+
+        bool ldacHighRate = active && st.EncoderCodec == 2 && st.SampleRate > 48000;
+        bool ldacHighRateAbr = ldacHighRate && st.LdacEqmidConfig == 3;
+        bool ldacDeferredManual = ldacHighRate && st.LdacEqmidConfig != 3 &&
+                                  st.LdacEqmidConfig != st.LdacEqmidInUse;
 
         string resample = (st.StreamRate != 0 && st.SampleRate != 0 &&
                            st.StreamRate != st.SampleRate &&
@@ -910,6 +984,16 @@ public sealed partial class MainWindow : Window
         else if (DateTime.UtcNow < _stressUntil)
         {
             SetStreamHint(InfoBarSeverity.Warning, _stressMessage);
+        }
+        else if (ldacHighRateAbr)
+        {
+            SetStreamHint(InfoBarSeverity.Informational,
+                $"当前 {rateText} LDAC 流处于 ABR：高于 48 kHz 时保持 HQ（{st.BitrateKbps} kbps），不在播放中切换质量档。{delay}");
+        }
+        else if (ldacDeferredManual)
+        {
+            SetStreamHint(InfoBarSeverity.Warning,
+                $"当前采样率高于 48 kHz：LDAC 质量设置 {QualityName(st.LdacEqmidConfig)} 将在下一次建立流时生效，当前仍为 {QualityName(st.LdacEqmidInUse)}。{delay}");
         }
         else if (st.NegotiatedCodec == 2)
         {
@@ -961,6 +1045,7 @@ public sealed partial class MainWindow : Window
         ConfigStatusValue.Text = "—";
         ConfigStatusValue.ClearValue(TextBlock.ForegroundProperty);
         DriverConfigValue.Text = "—";
+        SupportedRatesValue.Text = "—";
         if (error != null && error != "未找到驱动控制设备")
         {
             SetStreamHint(InfoBarSeverity.Warning,

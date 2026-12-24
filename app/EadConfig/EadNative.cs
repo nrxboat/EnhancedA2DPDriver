@@ -6,7 +6,7 @@ using Microsoft.Win32.SafeHandles;
 namespace EadConfig;
 
 // Mirrors include/ead_ioctl.h.  All fields are 32-bit; keep the layout and
-// the sizes (48 / 200 / 148 / 12) in sync with test/ioctl_contract_test.c.
+// the sizes (48 / 212 / 148 / 12) in sync with test/ioctl_contract_test.c.
 [StructLayout(LayoutKind.Sequential)]
 internal struct EadConfigData
 {
@@ -75,6 +75,9 @@ internal struct EadStatusData
     public uint VhfSubmits;       // HID reports submitted to VHF
     public uint VhfDrops;         // reports overwritten before submit
     public uint LinkConnected;    // 1 = Bluetooth ACL link connected
+    public uint SinkSbcRateMask;  // advertised AVDTP SBC sampling mask (0 = unknown)
+    public uint SinkLdacRateMask; // advertised AVDTP LDAC sampling mask (0 = unknown)
+    public uint SinkLhdcRateMask; // advertised AVDTP LHDC V5 sampling mask (0 = unknown)
 }
 
 [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -182,8 +185,11 @@ internal static class EadNative
         // Ask for a generous output buffer and copy the known prefix: future
         // drivers may append fields to the end of EAD_STATUS (the Size field
         // identifies the struct), and an older app must keep working with
-        // them instead of failing with "device not connected".
+        // them instead of failing with "device not connected".  Conversely a
+        // newer app talking to a pre-0.1.0.116 driver (200-byte status) zero
+        // fills the appended capability masks.
         const int BufferSize = 512;
+        const int LegacyStatusSize = 200;
         byte[] buffer = new byte[BufferSize];
         using SafeFileHandle h = Open(path);
         if (!DeviceIoControlStatus(h, IoctlGetStatus, IntPtr.Zero, 0,
@@ -193,22 +199,25 @@ internal static class EadNative
             throw new Win32Exception(Marshal.GetLastWin32Error());
         }
         int knownSize = Marshal.SizeOf<EadStatusData>();
-        if (returned < 8 || returned > BufferSize)
+        if (returned < LegacyStatusSize || returned > BufferSize)
         {
             throw new InvalidOperationException(
                 $"驱动返回的状态长度异常（{returned} 字节）");
         }
         uint size = BitConverter.ToUInt32(buffer, 0);
         uint version = BitConverter.ToUInt32(buffer, 4);
-        if (version != IoctlVersion || size < 8 || returned < knownSize)
+        if (version != IoctlVersion || size < LegacyStatusSize || returned < LegacyStatusSize)
         {
             throw new InvalidOperationException(
                 $"驱动返回的状态结构不匹配（size={size}, version={version}, returned={returned}, app={knownSize}）");
         }
+        byte[] padded = new byte[knownSize];
+        int copySize = returned < (uint)knownSize ? (int)returned : knownSize;
+        Buffer.BlockCopy(buffer, 0, padded, 0, copySize);
         IntPtr native = Marshal.AllocHGlobal(knownSize);
         try
         {
-            Marshal.Copy(buffer, 0, native, knownSize);
+            Marshal.Copy(padded, 0, native, knownSize);
             return Marshal.PtrToStructure<EadStatusData>(native);
         }
         finally

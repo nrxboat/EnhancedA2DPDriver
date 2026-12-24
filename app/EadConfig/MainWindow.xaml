@@ -93,6 +93,7 @@
                             <Grid.RowDefinitions>
                                 <RowDefinition Height="Auto" />
                                 <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
                             </Grid.RowDefinitions>
 
                             <StackPanel Grid.Row="0" Grid.Column="0" Spacing="2">
@@ -124,6 +125,15 @@
                                            Style="{ThemeResource CaptionTextBlockStyle}"
                                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 <TextBlock x:Name="DriverConfigValue" Text="—"
+                                           Style="{ThemeResource BodyTextBlockStyle}"
+                                           TextWrapping="Wrap" />
+                            </StackPanel>
+
+                            <StackPanel Grid.Row="2" Grid.Column="0" Grid.ColumnSpan="2" Spacing="2">
+                                <TextBlock Text="耳机公告采样率（AVDTP 能力）"
+                                           Style="{ThemeResource CaptionTextBlockStyle}"
+                                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                <TextBlock x:Name="SupportedRatesValue" Text="—"
                                            Style="{ThemeResource BodyTextBlockStyle}"
                                            TextWrapping="Wrap" />
                             </StackPanel>
@@ -171,7 +181,7 @@
                                 </Grid.ColumnDefinitions>
                                 <StackPanel Spacing="2" VerticalAlignment="Center">
                                     <TextBlock Text="LDAC 质量" Style="{ThemeResource BodyTextBlockStyle}" />
-                                    <TextBlock Text="HQ 909/990、SQ 606/660、MQ 303/330 kbps（随采样率变化）；ABR 从 SQ 起步按链路质量自动调整。实时生效；若出现细碎杂音建议选 ABR 或 SQ（HQ 990 kbps 在部分链路会超过上限）。"
+                                    <TextBlock Text="HQ 909/990、SQ 606/660、MQ 303/330 kbps（随采样率变化）；≤48 kHz 时 ABR 从 SQ 起步按链路质量自动调整，>48 kHz 时保持 HQ 990 且质量切换推迟到下次建流。若出现细碎杂音建议选 ABR 或 SQ（HQ 990 kbps 在部分链路会超过上限）。"
                                                Style="{ThemeResource CaptionTextBlockStyle}"
                                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                                                TextWrapping="Wrap" />

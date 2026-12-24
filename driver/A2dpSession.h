@@ -97,6 +97,9 @@ typedef struct _EAD_SESSION_STATE {
     ULONG                StreamChannels;
     ULONG                StreamBits;
     ULONG                SinkDelayTenthMs; /* last DELAY_REPORT, 0.1 ms units */
+    ULONG                SinkSbcRateMask;  /* advertised AVDTP SBC SF mask */
+    ULONG                SinkLdacRateMask; /* advertised AVDTP LDAC SF mask */
+    ULONG                SinkLhdcRateMask; /* advertised AVDTP LHDC SF mask */
     L2CAP_CHANNEL_HANDLE Media;
 } EAD_SESSION_STATE;
 
@@ -294,6 +297,9 @@ private:
     BOOLEAN              m_HaveLdacAdvertised;
     BOOLEAN              m_HaveLhdcAdvertised;
     ULONG                m_SinkDelayTenthMs; /* last DELAY_REPORT, under lock */
+    ULONG                m_SinkSbcRateMask;  /* advertised masks, under lock */
+    ULONG                m_SinkLdacRateMask;
+    ULONG                m_SinkLhdcRateMask;
     ULONG                m_ConfigSerial; /* bumped on each accepted SET_CONFIG
                                           * or RECONFIGURE */
     BOOLEAN              m_Configured;  /* SET_CONFIGURATION was accepted */

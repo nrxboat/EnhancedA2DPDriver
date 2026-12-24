@@ -1089,3 +1089,21 @@ Hands-Free endpoint when EAD failed to load after a Bluetooth off→on.
   config (`ldacEq=3`) at 96 kHz also kept `kbps=990 ldacUse=0` without
   restarting the stream.  At 48 kHz the old ABR live switch remained stable
   (0.1.0.27).
+- **0.1.0.116 — capability masks in status + app hints:** `EAD_SESSION_STATE`
+  and `EAD_STATUS` append `SinkSbcRateMask` / `SinkLdacRateMask` /
+  `SinkLhdcRateMask` (raw AVDTP sampling-frequency masks captured from the
+  initiator's GET_ALL_CAPABILITIES/GET_CAPABILITIES search and published under
+  the state lock when SET_CONFIGURATION is accepted; reset on each attempt and
+  on acceptor sessions).  `EAD_STATUS` grows 200→212 bytes; the app reads the
+  min(returned, known) prefix so new app + old 200-byte driver still works.
+  The app shows “耳机公告采样率（AVDTP 能力）”, and above 48 kHz explains
+  that LDAC ABR stays at HQ 990 and that a manual quality change is deferred
+  to the next stream.  0.1.0.116 is built/signed/staged (`oem117`,
+  `eada2dp.inf_amd64_31a23f973e58f342`).
+  **Hardware verification (2026-12-24, after reboot):** service image
+  `eada2dp.inf_amd64_31a23f973e58f342\EadA2dp.sys`; `ioctl_contract_test
+  --live` reports `size=212`, W820NB 96 kHz LDAC `kbps=990 eqUse=0
+  fps=749 fail=0`; app shows `SBC 44.1/48 kHz; LDAC 44.1/48/96 kHz`
+  (matches W820NB's advertised mask — no 88.2 kHz); temporary ABR/SQ
+  settings during 96 kHz playback showed the new ABR/deferred-switch hints
+  without restarting the stream.
